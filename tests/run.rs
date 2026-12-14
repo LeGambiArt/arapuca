@@ -795,15 +795,22 @@ fn seccomp_baseline_blocks_ptrace() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    // EPERM tier: strace reports the refused PTRACE_TRACEME and exits 1.
+    // The old kill tier would surface as signal exits (137/159) instead,
+    // and a bare exit code also matches unrelated strace failures, so
+    // pin the refusal message itself, not just the code.
+    assert!(
+        stdout.contains("PTRACE_TRACEME: Operation not permitted"),
+        "baseline should refuse ptrace with EPERM: {stdout}"
+    );
     let exit_code = stdout
         .lines()
         .find_map(|line| line.strip_prefix("exit="))
-        .and_then(|value| value.trim().parse::<i32>().ok())
-        .expect("baseline ptrace test should report an exit code");
-    // 1 = EPERM (current tier); 137/159 = signal kill (older behavior).
-    assert!(
-        matches!(exit_code, 1 | 137 | 159),
-        "baseline should block ptrace (strace), got exit {exit_code}: {stdout}"
+        .and_then(|value| value.trim().parse::<i32>().ok());
+    assert_eq!(
+        exit_code,
+        Some(1),
+        "baseline should block ptrace with EPERM (exit 1): {stdout}"
     );
 }
 

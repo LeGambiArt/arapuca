@@ -816,6 +816,38 @@ fn tier2_eperm_syscalls() -> Vec<i64> {
     v
 }
 
+/// Syscalls denied unconditionally with EPERM in the baseline profile.
+/// `build_baseline_filter` installs exactly this list, and `summary`
+/// derives `tier2_eperm_count` from its length, so the audit record
+/// cannot drift from the installed filter.
+fn baseline_eperm_syscalls() -> Vec<i64> {
+    vec![
+        // ptrace stays denied; EPERM lets a caller handle the refusal
+        // instead of being killed. Never allowed.
+        libc::SYS_ptrace,
+        // tkill — deprecated, block unconditionally
+        libc::SYS_tkill,
+        // perf_event_open — may be probed by profiling libraries
+        libc::SYS_perf_event_open,
+    ]
+}
+
+/// Probe-friendly syscalls denied with ENOSYS in the baseline profile,
+/// beyond `clone3`/`io_uring_*` (which have dedicated summary fields):
+/// libraries probe them at startup and fall back on ENOSYS, whereas
+/// the kill tier surfaces as an unexplained crash. The syscalls stay
+/// denied — no capability is granted. `build_baseline_filter` installs
+/// exactly this list, and `summary` derives `probe_enosys_count` from
+/// its length.
+fn baseline_probe_enosys_syscalls() -> Vec<i64> {
+    vec![
+        libc::SYS_memfd_create,
+        libc::SYS_landlock_create_ruleset,
+        libc::SYS_landlock_add_rule,
+        libc::SYS_landlock_restrict_self,
+    ]
+}
+
 /// Summary of the seccomp filter policy for audit reporting.
 pub(crate) struct SeccompSummary {
     pub tier1_kill_count: usize,
@@ -830,6 +862,10 @@ pub(crate) struct SeccompSummary {
     pub clone_ns_filter: bool,
     pub clone3_enosys: bool,
     pub io_uring_enosys: bool,
+    /// Baseline probe syscalls denied with ENOSYS beyond
+    /// clone3/io_uring_* (memfd_create, landlock_*). Zero in Strict,
+    /// where those syscalls are in the kill tier.
+    pub probe_enosys_count: usize,
     pub execveat_filter: bool,
     pub kill_filter: bool,
 }
@@ -845,18 +881,20 @@ pub(crate) fn summary(profile: &crate::SeccompProfile, deny_unix_sockets: bool) 
             clone_ns_filter: true,
             clone3_enosys: true,
             io_uring_enosys: true,
+            probe_enosys_count: 0,
             execveat_filter: true,
             kill_filter: true,
         },
         crate::SeccompProfile::Baseline => SeccompSummary {
             tier1_kill_count: baseline_kill_syscalls().len(),
-            tier2_eperm_count: 2, // tkill + perf_event_open
+            tier2_eperm_count: baseline_eperm_syscalls().len(),
             socket_filter: false,
             deny_unix_sockets,
             prctl_filter: true,
             clone_ns_filter: true,
             clone3_enosys: true,
             io_uring_enosys: true,
+            probe_enosys_count: baseline_probe_enosys_syscalls().len(),
             execveat_filter: true,
             kill_filter: true,
         },
@@ -1026,10 +1064,9 @@ fn build_baseline_filter(
     enosys_rules.insert(libc::SYS_io_uring_register, vec![]);
     // Probe-friendly denials: libraries fall back on ENOSYS instead of
     // being killed. The syscalls stay denied — no capability is granted.
-    enosys_rules.insert(libc::SYS_memfd_create, vec![]);
-    enosys_rules.insert(libc::SYS_landlock_create_ruleset, vec![]);
-    enosys_rules.insert(libc::SYS_landlock_add_rule, vec![]);
-    enosys_rules.insert(libc::SYS_landlock_restrict_self, vec![]);
+    for nr in baseline_probe_enosys_syscalls() {
+        enosys_rules.insert(nr, vec![]);
+    }
     let enosys_filter = SeccompFilter::new(
         enosys_rules.into_iter().collect(),
         SeccompAction::Allow,
@@ -1054,9 +1091,9 @@ fn build_baseline_filter(
     // Consolidated EPERM filter for all argument-filtered rules.
     // A single stacked filter reduces BPF evaluation overhead.
     let mut eperm_rules: HashMap<i64, Vec<SeccompRule>> = HashMap::new();
-    // ptrace stays denied in the baseline profile; EPERM lets a caller
-    // handle the refusal instead of being killed. Never allowed.
-    eperm_rules.insert(libc::SYS_ptrace, vec![]);
+    for nr in baseline_eperm_syscalls() {
+        eperm_rules.insert(nr, vec![]);
+    }
     if deny_unix_sockets {
         add_unix_socket_rules(&mut eperm_rules)?;
     }
@@ -1165,12 +1202,6 @@ fn build_baseline_filter(
     ])
     .map_err(|e| Error::Seccomp(format!("baseline kill negative rule: {e}")))?;
     eperm_rules.insert(libc::SYS_kill, vec![kill_zero, kill_negative]);
-
-    // tkill — deprecated, block unconditionally
-    eperm_rules.insert(libc::SYS_tkill, vec![]);
-
-    // perf_event_open — may be probed by profiling libraries
-    eperm_rules.insert(libc::SYS_perf_event_open, vec![]);
 
     let eperm_filter = SeccompFilter::new(
         eperm_rules.into_iter().collect(),
@@ -2213,6 +2244,128 @@ mod tests {
         });
         assert!(exited, "io_uring_setup should return ENOSYS, not kill");
         assert_eq!(code, 42, "baseline: io_uring_setup should return ENOSYS");
+    }
+
+    #[test]
+    fn baseline_memfd_create_returns_enosys() {
+        let (exited, code) = run_in_baseline_child(|| {
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_memfd_create,
+                    std::ptr::null::<libc::c_char>(),
+                    0u32,
+                )
+            };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if ret < 0 && errno == libc::ENOSYS {
+                unsafe { libc::_exit(42) };
+            }
+            unsafe { libc::_exit(1) };
+        });
+        assert!(exited, "memfd_create should return ENOSYS, not kill");
+        assert_eq!(code, 42, "baseline: memfd_create should return ENOSYS");
+    }
+
+    #[test]
+    fn baseline_landlock_create_ruleset_returns_enosys() {
+        let (exited, code) = run_in_baseline_child(|| {
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    std::ptr::null::<libc::c_void>(),
+                    0u32,
+                )
+            };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if ret < 0 && errno == libc::ENOSYS {
+                unsafe { libc::_exit(42) };
+            }
+            unsafe { libc::_exit(1) };
+        });
+        assert!(
+            exited,
+            "landlock_create_ruleset should return ENOSYS, not kill"
+        );
+        assert_eq!(
+            code, 42,
+            "baseline: landlock_create_ruleset should return ENOSYS"
+        );
+    }
+
+    #[test]
+    fn baseline_landlock_add_rule_returns_enosys() {
+        let (exited, code) = run_in_baseline_child(|| {
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    0i32,
+                    0i64,
+                    std::ptr::null::<libc::c_void>(),
+                    0u32,
+                )
+            };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if ret < 0 && errno == libc::ENOSYS {
+                unsafe { libc::_exit(42) };
+            }
+            unsafe { libc::_exit(1) };
+        });
+        assert!(exited, "landlock_add_rule should return ENOSYS, not kill");
+        assert_eq!(code, 42, "baseline: landlock_add_rule should return ENOSYS");
+    }
+
+    #[test]
+    fn baseline_landlock_restrict_self_returns_enosys() {
+        let (exited, code) = run_in_baseline_child(|| {
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_restrict_self,
+                    std::ptr::null::<libc::c_void>(),
+                    0u32,
+                )
+            };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if ret < 0 && errno == libc::ENOSYS {
+                unsafe { libc::_exit(42) };
+            }
+            unsafe { libc::_exit(1) };
+        });
+        assert!(
+            exited,
+            "landlock_restrict_self should return ENOSYS, not kill"
+        );
+        assert_eq!(
+            code, 42,
+            "baseline: landlock_restrict_self should return ENOSYS"
+        );
+    }
+
+    #[test]
+    fn baseline_summary_counts_match_installed_tiers() {
+        let baseline = summary(&crate::SeccompProfile::Baseline, false);
+        assert_eq!(
+            baseline.tier2_eperm_count,
+            baseline_eperm_syscalls().len(),
+            "baseline tier2 count must derive from the installed EPERM list"
+        );
+        assert_eq!(
+            baseline.tier2_eperm_count, 3,
+            "ptrace + tkill + perf_event_open"
+        );
+        assert_eq!(
+            baseline.probe_enosys_count,
+            baseline_probe_enosys_syscalls().len(),
+            "baseline probe ENOSYS count must derive from the installed list"
+        );
+        assert_eq!(
+            baseline.probe_enosys_count, 4,
+            "memfd_create + landlock_create_ruleset/add_rule/restrict_self"
+        );
+        let strict = summary(&crate::SeccompProfile::Strict, false);
+        assert_eq!(
+            strict.probe_enosys_count, 0,
+            "strict denies memfd/landlock in the kill tier, not ENOSYS"
+        );
     }
 
     #[test]

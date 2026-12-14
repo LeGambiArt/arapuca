@@ -135,6 +135,7 @@ pub enum AuditEvent {
         clone_ns_filter: bool,
         clone3_enosys: bool,
         io_uring_enosys: bool,
+        probe_enosys_count: usize,
         execveat_filter: bool,
         kill_filter: bool,
         allow_exec: bool,
