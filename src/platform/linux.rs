@@ -1380,6 +1380,7 @@ impl Sandbox for Linux {
                     clone_ns_filter: seccomp.clone_ns_filter,
                     clone3_enosys: seccomp.clone3_enosys,
                     io_uring_enosys: seccomp.io_uring_enosys,
+                    probe_enosys_count: seccomp.probe_enosys_count,
                     execveat_filter: seccomp.execveat_filter,
                     kill_filter: seccomp.kill_filter,
                     allow_exec: cfg.profile.allow_exec,
