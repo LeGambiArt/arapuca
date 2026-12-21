@@ -797,6 +797,15 @@ void arapuca_profile_add_mach_lookup_service(struct arapuca_ArapucaProfile *prof
  * work. FD scanning cannot establish their absence; use fresh-exec launch
  * when these preconditions cannot be guaranteed.
  *
+ * Direct apply installs two hardcoded seccomp blocks that the launch
+ * topology derives from its namespaces (there are none here, so both
+ * always install): cross-process resource control (prlimit64/
+ * setpriority/sched_*/ioprio_set with a pid argument other than 0) in
+ * BOTH seccomp profiles, and the SysV IPC syscall set
+ * (shm*/sem*/msg*) under Strict only — Baseline embedders keep SysV.
+ * Workloads that manage child processes' resource limits through
+ * arapuca_apply will EPERM those calls.
+ *
  * # Safety
  * `profile` must be a valid pointer.
  */

@@ -309,6 +309,21 @@ On Linux (kernel 5.13+), **arapuca** enforces:
     migrate_pages with a pid argument other than 0; pid 0 — the
     kernel's self-target spelling — stays legal).
 
+    Under **strict**, whenever the launch does NOT isolate the IPC
+    namespace (plain launches), the whole SysV IPC syscall set
+    (shmget/shmat/shmctl/shmdt, semget/semctl/semop/semtimedop,
+    msgget/msgctl/msgsnd/msgrcv) is denied with EPERM: `shmat` by
+    ID reaches any same-uid segment outside every other confinement
+    layer. Workloads that need SysV under a plain strict launch
+    (PostgreSQL shared buffers, X11 MIT-SHM clients) must use a
+    namespace launch shape (`--deny-network`, `--userns`) or
+    **baseline**. Namespace launch shapes (netns/pidns/userns)
+    isolate SysV IPC instead and skip the block, so in-sandbox SysV
+    use keeps working there. **baseline** keeps SysV IPC in both
+    shapes. POSIX shared memory (`shm_open` -> `/dev/shm` files) is
+    not covered: it is ordinary file access, gated by the Landlock
+    path grants.
+
     **socket**(AF_UNIX) is allowed -- it is needed for IPC with the
     host (JSON-RPC control socket, LLM proxy).
 

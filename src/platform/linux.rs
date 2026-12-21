@@ -739,6 +739,17 @@ impl Sandbox for Linux {
         for (k, v) in &env_vars {
             command.env(k, v);
         }
+        // The wrapper/selfexec reads this to skip the strict SysV
+        // IPC block when the launch shape already isolated the IPC
+        // namespace (cross-namespace shmat is impossible there, and
+        // blocking would only break in-sandbox SysV use). Set after
+        // env_clear, gated on the wrapper like ARAPUCA_PID_NS: it is
+        // a wrapper contract variable, and a wrapper-less launch
+        // has no consumer — without the gate the variable would leak
+        // into the target's environment.
+        if use_wrapper && effective_use_ipcns {
+            command.env("ARAPUCA_IPC_NS", "1");
+        }
         let wrapper_exec_fd = pinned_wrapper.as_ref().map(|p| p.fd());
         if let Some(fd) = wrapper_exec_fd {
             command.env("ARAPUCA_WRAPPER_EXEC_FD", fd.to_string());
