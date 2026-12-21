@@ -65,6 +65,12 @@ impl Sandbox for MicroVm {
                 "Unix socket denial is unavailable for MicroVm".into(),
             ));
         }
+        // Same fail-closed contract as the process sandbox: an
+        // explicit connect policy or deny roots on a MicroVm profile
+        // refuse the launch instead of silently dropping (host
+        // sockets are unreachable inside the VM; the defaulted
+        // platform policy is inert and validates fine).
+        cfg.profile.validate_unix_socket_policy()?;
         let vm_cfg = match &cfg.profile.isolation {
             Isolation::MicroVm(c) => c,
             _ => {

@@ -198,16 +198,17 @@ arapuca run \
 | `--timeout N` | Kill after N seconds |
 | `--memory N` | Memory limit in MB |
 | `--cpus N` | CPU percentage (200 = 2 cores) |
-| `--pids N` | Max processes in the run's cgroup. Helpers count against it: with `--deny-privileged-unix-sockets` the supervisor takes one slot, so `--pids 8` leaves 7 for the target and its children. |
+| `--pids N` | Max processes in the run's cgroup. Helpers count against it: with the default unix socket connect policy active the supervisor takes one slot, so `--pids 8` leaves 7 for the target and its children. |
 | `--task-id NAME` | Identifier for cgroup and audit |
 | `--allow-host H:P` | Allow HTTPS to host:port or `*.domain:port` via CONNECT proxy (Linux) |
 | `--deny-network` | Block all network; capture DNS queries as audit events (Linux) |
 | `--userns` | Run under a user namespace (current uid/gid mapped 1:1, capless, host network shared; isolation only — Linux) |
 | `--proxy-socket P` | Run in a network namespace whose loopback is bridged to the Unix socket at `P` (Linux) |
-| `--deny-privileged-unix-sockets` | Deny `connect()` to privileged daemon sockets — docker, podman system, dbus, libvirt, snap LXD, Incus, ... (Linux; best-effort enumeration) |
-| `--deny-user-session-sockets` | With the connect policy: also deny the same-user session daemons (user bus, systemd --user) — `systemd-run --user` otherwise starts a process outside every layer (Linux) |
+| `--deny-privileged-unix-sockets` | Explicitly request the connect policy denying privileged daemon + session sockets; fail-closed where the backend cannot enforce it (Linux x86_64/aarch64) |
+| `--deny-user-session-sockets` | Alias of `--deny-privileged-unix-sockets` |
+| `--allow-user-session-sockets` | Middle ground: keep the same-user session daemons reachable while privileged daemon sockets stay denied |
 | `--unix-socket-deny-root PATH` | Add a deny root for the unix socket policy (Linux) |
-| `--allow-unix-socket-connect` | Disable the unix socket connect policy |
+| `--allow-unix-socket-connect` | Disable the unix socket connect policy entirely |
 | `--allow-network-listeners` | Allow TCP bind/inbound; on Linux confines listeners to an isolated network namespace. On macOS, Seatbelt cannot reliably confine listeners to loopback, so use only with trusted programs. |
 | `--seccomp MODE` | Seccomp profile: `strict` (default) or `baseline` |
 | `--audit-files` | Emit file access and process spawn audit events (Linux) |
@@ -224,25 +225,69 @@ to **pathname Unix sockets**. On a host where the invoking user can
 reach a privileged daemon socket — being in the `docker` group is the
 common case — a sandboxed process can talk to the root-owned daemon
 and make it do privileged work (run containers, mount the host
-filesystem) outside every arapuca layer. On such hosts, plain
-sandboxing provides **no containment** against that daemon unless the
-policy below is active.
+filesystem) outside every arapuca layer. The same goes for the
+same-user session daemons: `systemd-run --user` from inside a plain
+sandbox starts a process outside every layer.
+
+**The default denies both.** Every `arapuca run` on Linux
+(x86_64/aarch64) brokers `connect()` through a seccomp user-notify
+supervisor and denies, with `EACCES`:
+
+- the well-known privileged daemon sockets (docker, podman system,
+  containerd, CRI-O, dbus system bus, libvirt, the systemd manager
+  directory — which on systemd ≥ 257 also carries the varlink
+  `io.systemd.Manager` socket, a second manager channel that can
+  start transient units — LXD, snapd), and
+- the same-user session daemons (`/run/user/<uid>/bus` and the
+  `/run/user/<uid>/systemd/` user-manager directory, which covers
+  both the private D-Bus socket and the varlink Manager sibling).
+
+Everything else keeps working: rootless daemon sockets under
+`/run/user/<uid>/` (e.g. rootless podman), Wayland, pipewire, and any
+other ordinary Unix socket stay reachable.
 
 ```bash
-# Deny connect() to well-known privileged daemon sockets (docker,
-# podman system, containerd, CRI-O, dbus system bus, libvirt,
-# systemd manager, LXD, snapd) while ordinary Unix sockets keep
-# working. Plain runs enforce at Yama ptrace_scope 0-1; a user
-# namespace (any network-namespace mode provides one) extends
-# (--deny-network, --allow-host, --allow-network-listeners,
-# --proxy-socket) provides one.
-arapuca run --deny-privileged-unix-sockets -- cmd
+# Default: privileged + session daemon sockets denied.
+arapuca run -- cmd
+
+# Middle ground: keep the session daemons (user bus, systemd --user)
+# reachable; privileged daemon sockets stay denied.
+arapuca run --allow-user-session-sockets -- cmd
 
 # Extend the deny list with your own roots (exact path or
 # beneath-directory):
-arapuca run --deny-privileged-unix-sockets \
-  --unix-socket-deny-root /run/my-daemon -- cmd
+arapuca run --unix-socket-deny-root /run/my-daemon -- cmd
+
+# Full opt-out (legacy behavior: no connect() brokering at all).
+arapuca run --allow-unix-socket-connect -- cmd
 ```
+
+`--deny-privileged-unix-sockets` and `--deny-user-session-sockets`
+are both spellings of an EXPLICIT request for the full deny policy:
+where the backend cannot enforce it (kernel < 5.9, Yama
+`ptrace_scope` ≥ 2 on plain runs, missing wrapper binary) the launch
+fails closed instead of degrading — operators who ask for denial
+never get a silent downgrade. `--allow-user-session-sockets` is the
+middle ground that keeps the session daemons reachable, and
+`--allow-unix-socket-connect` disables the policy entirely; the
+`--deny-*` and `--allow-*` spellings are mutually exclusive.
+
+**Scope of the guarantee.** The broker intercepts `connect(2)` to
+pathname peers of every socket type — a datagram socket the target
+explicitly connects to is brokered like any other (the broker has no
+socket-type gate); datagram `sendto`/`sendmsg` sends are not
+intercepted at all. journald (`/dev/log` and its aliases under
+`/run/systemd/journal`) stays reachable by design: the deny list
+targets manager channels, not the journal. Not covered:
+abstract-namespace sockets and same-uid agent sockets outside the
+deny roots — ssh-agent
+in `/tmp/ssh-*`, X11 in `/tmp/.X11-unix`, D-Bus autolaunch sockets in
+`/tmp/dbus-*`, the PulseAudio native socket at
+`/run/user/<uid>/pulse/native` — which reproduce the escape
+shape against your own session. Use `--unix-socket-deny-root` to deny
+those when the workload does not need them. Under the host root
+account every denied daemon is reachable anyway: the policy confines
+same-uid reachability, not root's own privileges.
 
 The policy brokers every `connect()` through a seccomp user-notify
 supervisor running as the sandbox's PARENT: the launcher spawns an
@@ -252,16 +297,20 @@ supervisor inspects its own descendant — permitted by Yama
 actually connected to is verified after the kernel resolves it, and
 the verified socket is what the sandboxed process receives. Denied
 connects return `EACCES` and emit a `UnixSocketBlocked` audit
-event. Rootless daemon sockets under `/run/user/<uid>/` (e.g.
-rootless podman) are deliberately not affected. Requires kernel
-≥ 5.9; enforced on plain runs at Yama scopes 0-1, inside
-network-namespace modes at scopes 0-2 (the supervisor holds user
-namespace capabilities there), and refused fail-closed at scope 3
-(which denies all ptrace unconditionally) or when the kernel lacks
-the needed support. When the policy is requested but cannot be
-enforced, the launch fails rather than running unenforced.
-`--allow-unix-socket-connect` opts out. Supervisor death kills the
-sandbox (PDEATHSIG), not just its intercepted syscalls.
+event. Requires kernel ≥ 5.9; enforced on plain runs at Yama scopes
+0-1, inside network-namespace modes (`--deny-network`, `--allow-host`,
+`--allow-network-listeners`, `--proxy-socket` — which provide a user
+namespace) at scopes 0-2.
+
+**Degradation vs fail-closed.** When the backend cannot enforce the
+policy — kernel < 5.9, Yama `ptrace_scope` = 3, or no wrapper binary —
+an explicitly requested deny policy fails the launch (the target
+never runs unenforced), while the platform default **degrades
+loudly**: a warning is logged and an audit skip event is emitted, and
+the launch continues without the policy. The default is not
+load-bearing for any other layer. `--allow-unix-socket-connect` opts
+out entirely. Supervisor death kills the sandbox (PDEATHSIG), not
+just its intercepted syscalls.
 
 Two behavior notes on brokered connects: the delivered socket is a new
 descriptor, so peers that identify clients by credentials
@@ -317,8 +366,9 @@ Observable behavior inside the namespace:
   real gids; userspace shows every unmapped one as `65534`, and
   group-gated DAC access (e.g. a `docker`-group socket) still
   works inside the namespace. If a socket must not be reachable,
-  use `--deny-privileged-unix-sockets` — that policy denies the
-  `connect()` itself, regardless of DAC.
+  the default unix socket connect policy already denies the
+  `connect()` itself, regardless of DAC; widen it only with
+  `--allow-unix-socket-connect`.
 - On hosts that disable unprivileged user namespaces, the launch
   **degrades loudly** (stderr notice + `UserNamespace` audit skip)
   and continues without the namespace. This fallback exists only

@@ -235,11 +235,14 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
             {
                 write_stderr(
                     "arapuca: selfexec: unix socket connect policy requires seccomp \
-                     user notification with NOTIF_ADDFD support\n",
+                     user notification with NOTIF_ADDFD support (kernel >= 5.9, \
+                     ptrace access; Yama ptrace_scope >= 2 denies the capless \
+                     child-topology direction)\n",
                 );
                 write_stderr(
-                    "arapuca: selfexec: opt out with \
-                     --allow-unix-socket-connect (policy left unenforced)\n",
+                    "arapuca: selfexec: opt out with --allow-unix-socket-connect \
+                     (CLI) or unix_socket_connect_policy = AllowAll (library/FFI) \
+                     — the policy is left unenforced\n",
                 );
                 unsafe { libc::_exit(125) };
             }

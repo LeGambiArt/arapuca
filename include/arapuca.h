@@ -717,10 +717,13 @@ void arapuca_profile_set_scope_signals(struct arapuca_ArapucaProfile *profile, b
  * this, a sandboxed process can start user units that run outside
  * every sandbox layer.
  *
- * Counts as an explicit deny-root configuration, so it requires the
- * `DenyPrivileged` connect policy: a launch with this flag and the
- * policy left at `AllowAll` fails validation rather than silently
- * skipping the denial. Linux x86_64/aarch64 process isolation only.
+ * CLI parity: with the policy left at the platform default, setting
+ * this flag resolves to an explicitly requested full-deny policy
+ * (fail-closed where the backend cannot enforce it), exactly like
+ * --deny-user-session-sockets on the CLI. Under an explicitly set
+ * AllowAll or middle-ground policy the flag fails validation rather
+ * than silently overriding the operator's choice. Linux
+ * x86_64/aarch64 process isolation only.
  *
  * # Safety
  * `profile` must be a valid pointer.
@@ -730,10 +733,13 @@ void arapuca_profile_set_deny_user_session_sockets(struct arapuca_ArapucaProfile
 
 /**
  * Set the Unix socket connect policy (Linux process isolation only).
- * Pass `enabled = true` for `DenyPrivileged` (deny connects to
- * privileged daemon sockets via the unotify connect broker), or
- * `false` for `AllowAll` (legacy behavior). Unsupported
- * `DenyPrivileged` requests fail at launch/application.
+ * Pass `enabled = true` for `DenySession` — an explicitly requested
+ * policy that denies connects to privileged daemon sockets AND the
+ * same-user session daemons (user bus, systemd --user) via the
+ * unotify connect broker, failing closed wherever it cannot be
+ * enforced — or `false` for `AllowAll` (the legacy opt-out; the
+ * platform default cannot be restored through this setter).
+ * Unsupported `true` requests fail at launch/application.
  *
  * # Safety
  * `profile` must be a valid pointer.

@@ -472,8 +472,11 @@ pub fn unotify_env(profile: &crate::Profile) -> Option<(String, String)> {
     #[cfg(not(seccomp_supported))]
     let policy_active = false;
     #[cfg(seccomp_supported)]
-    let policy_active =
-        profile.unix_socket_connect_policy == crate::UnixSocketConnectPolicy::DenyPrivileged;
+    let policy_active = matches!(
+        profile.effective_unix_socket_connect_policy(),
+        crate::UnixSocketConnectPolicy::DenySession
+            | crate::UnixSocketConnectPolicy::DenyPrivileged
+    );
     if !profile.audit_file_access && !profile.audit_network && !policy_active {
         return None;
     }
@@ -509,17 +512,25 @@ pub fn unotify_env(profile: &crate::Profile) -> Option<(String, String)> {
         #[cfg(seccomp_supported)]
         {
             let mut roots = crate::unotify::builtin_unix_deny_roots();
-            // Opt-in same-user session daemons: the user bus and the
-            // systemd user manager can start processes outside every
-            // arapuca layer (systemd-run --user). The uid is the
-            // launcher's real one — the host-side path is
-            // /run/user/<real-uid>/ even inside a --map-root-user
-            // namespace.
-            if profile.deny_user_session_sockets {
+            // Same-user session daemons: the user bus and the systemd
+            // user manager can start processes outside every arapuca
+            // layer (systemd-run --user; on systemd >= 257 also via
+            // the varlink Manager socket beside the private D-Bus
+            // one, so the whole manager directory is denied). They
+            // are denied by the platform default and by an explicit
+            // DenySession; the legacy opt-in flag adds them under an
+            // explicit DenyPrivileged (the --allow-user-session-sockets
+            // middle ground). The uid is the launcher's real one —
+            // the host-side path is /run/user/<real-uid>/ even inside
+            // a --map-root-user namespace.
+            if profile.deny_user_session_sockets
+                || profile.effective_unix_socket_connect_policy()
+                    == crate::UnixSocketConnectPolicy::DenySession
+            {
                 // SAFETY: getuid takes no arguments.
                 let uid = unsafe { libc::getuid() };
                 roots.push(format!("/run/user/{uid}/bus"));
-                roots.push(format!("/run/user/{uid}/systemd/private"));
+                roots.push(format!("/run/user/{uid}/systemd"));
             }
             for root in &profile.unix_socket_deny_roots {
                 let literal = root.to_string_lossy().into_owned();
@@ -803,6 +814,62 @@ fn make_temp_dir(prefix: &str) -> crate::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unotify_env_default_policy_includes_session_roots() {
+        // The platform default resolves to DenySession wherever the
+        // unotify backend can enforce it, and the two session daemon
+        // sockets ride the merged deny-root list. On platforms
+        // without the backend the default is inert: no config at all
+        // unless audit features ask for one.
+        let profile = crate::Profile::default();
+        #[cfg(seccomp_supported)]
+        {
+            let (k, v) =
+                unotify_env(&profile).expect("default policy must produce a unotify config");
+            assert_eq!(k, "ARAPUCA_UNOTIFY_CONFIG");
+            // SAFETY: getuid takes no arguments.
+            let uid = unsafe { libc::getuid() };
+            assert!(v.contains("uds,"));
+            let roots_part = v
+                .split(',')
+                .find(|p| p.starts_with("uds_deny_roots="))
+                .expect("roots part");
+            assert!(roots_part.contains(&format!("/run/user/{uid}/bus")));
+            assert!(roots_part.contains(&format!("/run/user/{uid}/systemd")));
+        }
+        #[cfg(not(seccomp_supported))]
+        assert!(unotify_env(&profile).is_none());
+    }
+
+    #[test]
+    fn unotify_env_middle_ground_keeps_session_roots_out() {
+        // The --allow-user-session-sockets middle ground: privileged
+        // roots only, session daemons reachable.
+        #[cfg(seccomp_supported)]
+        {
+            let mut profile = crate::Profile::default();
+            profile.unix_socket_connect_policy = crate::UnixSocketConnectPolicy::DenyPrivileged;
+            // SAFETY: getuid takes no arguments.
+            let uid = unsafe { libc::getuid() };
+            let (_, v) = unotify_env(&profile).expect("config");
+            let roots_part = v
+                .split(',')
+                .find(|p| p.starts_with("uds_deny_roots="))
+                .expect("roots part");
+            assert!(!roots_part.contains(&format!("/run/user/{uid}/bus")));
+            assert!(!roots_part.contains(&format!("/run/user/{uid}/systemd")));
+            // The legacy opt-in re-adds them under the middle ground.
+            profile.deny_user_session_sockets = true;
+            let (_, v) = unotify_env(&profile).expect("config");
+            let roots_part = v
+                .split(',')
+                .find(|p| p.starts_with("uds_deny_roots="))
+                .expect("roots part");
+            assert!(roots_part.contains(&format!("/run/user/{uid}/bus")));
+            assert!(roots_part.contains(&format!("/run/user/{uid}/systemd")));
+        }
+    }
 
     #[test]
     fn minimal_env_contains_essentials() {
