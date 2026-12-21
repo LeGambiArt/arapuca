@@ -544,8 +544,33 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
 
     // Sysctl read.
     writeln!(profile, "; Sysctl").unwrap();
+    // The blanket allow keeps unknown runtime reads working; the
+    // name-filtered denies close the network-observation families
+    // (verified on-device: a Seatbelt deny overrides the blanket
+    // allow regardless of rule order, and the prefix match is a
+    // literal string match, so `net.inet` also covers `net.inet6`).
+    // `net.route` stays allowed on purpose: PF_ROUTE dumps are what
+    // getifaddrs(3) uses, and denying them breaks interface
+    // enumeration for legitimate runtimes.
     writeln!(profile, "(allow sysctl-read)").unwrap();
-
+    for prefix in [
+        "net.inet",
+        "net.inet6",
+        "net.local",
+        "net.vsock",
+        // Name-addressed kern.proc* reads. The argv/environ leak via
+        // numeric KERN_PROCARGS2 mibs is NOT gated by sysctl-read (an
+        // OS-level limitation of current macOS, see the README); these
+        // denies only future-proof the name-addressed path.
+        "kern.proc",
+    ] {
+        writeln!(
+            profile,
+            "(deny sysctl-read (sysctl-name-prefix \"{prefix}\"))"
+        )
+        .unwrap();
+    }
+    writeln!(profile).unwrap();
     // Write profile to file.
     let profile_path = dir.join("profile.sb");
     std::fs::write(&profile_path, &profile)?;
@@ -639,6 +664,27 @@ mod tests {
 
         // Verify deny-default.
         assert!(content.contains("(deny default)"));
+
+        // Sysctl observation channels: the blanket allow stays (unknown
+        // runtime reads keep working) but the network-observation
+        // families are denied. `net.route` must stay allowed — it is
+        // what getifaddrs(3) uses.
+        assert!(content.contains("(allow sysctl-read)"));
+        for prefix in [
+            "net.inet",
+            "net.inet6",
+            "net.local",
+            "net.vsock",
+            "kern.proc",
+        ] {
+            assert!(content.contains(&format!(
+                "(deny sysctl-read (sysctl-name-prefix \"{prefix}\"))"
+            )));
+        }
+        assert!(
+            !content.contains("sysctl-name-prefix \"net.route\""),
+            "net.route must stay readable: getifaddrs depends on it"
+        );
 
         // Root requires a broad grant for dyld bootstrap. See the policy
         // comment above; this is an unavoidable Seatbelt exception.
