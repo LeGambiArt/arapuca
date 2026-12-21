@@ -1499,6 +1499,15 @@ pub unsafe extern "C" fn arapuca_profile_add_mach_lookup_service(
 /// work. FD scanning cannot establish their absence; use fresh-exec launch
 /// when these preconditions cannot be guaranteed.
 ///
+/// Direct apply installs two hardcoded seccomp blocks that the launch
+/// topology derives from its namespaces (there are none here, so both
+/// always install): cross-process resource control (prlimit64/
+/// setpriority/sched_*/ioprio_set with a pid argument other than 0) in
+/// BOTH seccomp profiles, and the SysV IPC syscall set
+/// (shm*/sem*/msg*) under Strict only — Baseline embedders keep SysV.
+/// Workloads that manage child processes' resource limits through
+/// arapuca_apply will EPERM those calls.
+///
 /// # Safety
 /// `profile` must be a valid pointer.
 #[unsafe(no_mangle)]
@@ -1548,8 +1557,11 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
         // Direct apply has no PID namespace (host pids stay
         // nameable), so the cross-process resource tier blocks in
         // BOTH tiers here — same seccomp-only vectors as the launch
-        // topology, no Landlock dependency.
+        // topology, no Landlock dependency. Same for SysV IPC: no
+        // namespace is created, so strict blocks it (baseline keeps
+        // it).
         let block_cross_process_rc = true;
+        let block_sysvipc = true;
         if let Err(e) = crate::seccomp::apply(
             &inner.seccomp_profile,
             inner.deny_unix_sockets,
@@ -1557,6 +1569,7 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
             inner.effective_deny_fs_metadata(),
             inner.effective_restrict_socket_domains(),
             block_cross_process_rc,
+            block_sysvipc,
         ) {
             set_error(&format!("seccomp: {e}"));
             return -1;

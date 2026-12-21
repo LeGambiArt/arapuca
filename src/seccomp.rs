@@ -353,6 +353,7 @@ pub fn apply(
     deny_fs_metadata: bool,
     restrict_socket_domains: bool,
     block_cross_process_rc: bool,
+    block_sysvipc: bool,
 ) -> crate::Result<()> {
     match profile {
         crate::SeccompProfile::Strict => {
@@ -362,11 +363,15 @@ pub fn apply(
                 deny_fs_metadata,
                 restrict_socket_domains,
                 block_cross_process_rc,
+                block_sysvipc,
             )?;
             seccompiler::apply_filter(&filter).map_err(|e| Error::Seccomp(format!("{e}")))?;
             log::info!("seccomp: strict filter applied");
         }
         crate::SeccompProfile::Baseline => {
+            // Baseline keeps SysV IPC in both launch shapes: it is
+            // the trusted-but-isolated tier.
+            let _ = block_sysvipc;
             let filter = build_baseline_filter(
                 deny_unix_sockets,
                 block_dumpable_zero,
@@ -420,6 +425,7 @@ fn build_filter(
     deny_fs_metadata: bool,
     restrict_socket_domains: bool,
     block_cross_process_rc: bool,
+    block_sysvipc: bool,
 ) -> crate::Result<BpfProgram> {
     let arch = target_arch()?;
 
@@ -476,6 +482,9 @@ fn build_filter(
     }
     if block_cross_process_rc {
         add_cross_process_resource_rules(&mut eperm_rules)?;
+    }
+    if block_sysvipc {
+        add_sysvipc_rules(&mut eperm_rules);
     }
 
     // Socket domain filtering: block AF_INET and AF_INET6.
@@ -1617,7 +1626,7 @@ mod tests {
         // Verify the filter compiles without error.
         // We don't apply it here because that would restrict this test process.
         let (exited, code) = run_in_clean_child(|| {
-            if build_filter(false, false, false, false, false).is_ok() {
+            if build_filter(false, false, false, false, false, false).is_ok() {
                 unsafe { libc::_exit(42) };
             }
         });
@@ -1636,6 +1645,7 @@ mod tests {
             // Child: apply filter and run the test.
             if let Err(e) = apply(
                 &crate::SeccompProfile::Strict,
+                false,
                 false,
                 false,
                 false,
@@ -2106,6 +2116,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ) {
                 eprintln!("seccomp apply failed: {e}");
                 unsafe { libc::_exit(99) };
@@ -2151,6 +2162,7 @@ mod tests {
         if pid == 0 {
             if let Err(e) = apply(
                 &crate::SeccompProfile::Baseline,
+                false,
                 false,
                 false,
                 false,
@@ -2413,7 +2425,7 @@ mod tests {
         ] {
             for deny in [false, true] {
                 let (exited, code) = run_in_clean_child(|| {
-                    if apply(&profile, deny, false, false, false, false).is_err() {
+                    if apply(&profile, deny, false, false, false, false, false).is_err() {
                         unsafe { libc::_exit(99) };
                     }
                     for ty in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
@@ -2877,9 +2889,139 @@ fn add_cross_process_resource_rules(
     Ok(())
 }
 
+/// SysV IPC syscalls EPERM'd under Strict when the target shares the
+/// host IPC namespace: `shmat` by ID reaches any segment owned by
+/// the same uid -- X11 MIT-SHM buffers included -- reading and
+/// writing shared memory outside every other confinement layer.
+/// Inside an IPC namespace the block is skipped: cross-namespace
+/// shmat is impossible and in-sandbox SysV use (PostgreSQL shared
+/// buffers, X11 MIT-SHM clients) keeps working. Baseline keeps
+/// SysV IPC in both shapes. POSIX shared memory (`shm_open` ->
+/// /dev/shm files) is NOT covered: it is ordinary file access,
+/// gated by the Landlock path grants instead.
+fn add_sysvipc_rules(rules: &mut HashMap<i64, Vec<SeccompRule>>) {
+    for nr in [
+        libc::SYS_shmget,
+        libc::SYS_shmat,
+        libc::SYS_shmctl,
+        libc::SYS_shmdt,
+        libc::SYS_semget,
+        libc::SYS_semctl,
+        libc::SYS_semop,
+        libc::SYS_semtimedop,
+        libc::SYS_msgget,
+        libc::SYS_msgctl,
+        libc::SYS_msgsnd,
+        libc::SYS_msgrcv,
+    ] {
+        rules.entry(nr).or_default();
+    }
+}
+
 #[cfg(test)]
 mod cross_process_resource_tests {
     use super::*;
+
+    /// SysV IPC under the strict block: shmget must EPERM when the
+    /// block is on, work when it is off, and stay available under
+    /// Baseline regardless (the trusted-but-isolated tier).
+    #[test]
+    fn sysvipc_blocked_only_under_strict_with_the_gate_on() {
+        // Block on: strict must deny a fresh segment.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if apply(
+                &crate::SeccompProfile::Strict,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+            )
+            .is_err()
+            {
+                unsafe { libc::_exit(99) };
+            }
+            let rc = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            unsafe {
+                libc::_exit(if rc < 0 && errno == libc::EPERM {
+                    42
+                } else {
+                    1
+                })
+            };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            42,
+            "shmget must EPERM under the block"
+        );
+
+        // Block off (IPC namespace launch shape): strict keeps SysV.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if apply(
+                &crate::SeccompProfile::Strict,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .is_err()
+            {
+                unsafe { libc::_exit(99) };
+            }
+            let rc = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
+            if rc >= 0 {
+                unsafe { libc::shmctl(rc, libc::IPC_RMID, std::ptr::null_mut()) };
+                unsafe { libc::_exit(42) };
+            }
+            unsafe { libc::_exit(1) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            42,
+            "shmget must stay legal without the block"
+        );
+
+        // Baseline ignores the flag entirely.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if apply(
+                &crate::SeccompProfile::Baseline,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+            )
+            .is_err()
+            {
+                unsafe { libc::_exit(99) };
+            }
+            let rc = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
+            if rc >= 0 {
+                unsafe { libc::shmctl(rc, libc::IPC_RMID, std::ptr::null_mut()) };
+                unsafe { libc::_exit(42) };
+            }
+            unsafe { libc::_exit(1) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(libc::WEXITSTATUS(status), 42, "baseline keeps SysV IPC");
+    }
 
     /// The chattr-class rules must survive filter assembly: a later
     /// HashMap::insert on the SYS_ioctl key silently replaced them
@@ -2899,7 +3041,7 @@ mod cross_process_resource_tests {
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0);
             if pid == 0 {
-                if apply(&profile, false, false, true, false, false).is_err() {
+                if apply(&profile, false, false, true, false, false, false).is_err() {
                     unsafe { libc::_exit(99) };
                 }
                 let cpath = std::ffi::CString::new(cpath).unwrap();
@@ -2938,7 +3080,7 @@ mod cross_process_resource_tests {
         assert!(pid >= 0);
         if pid == 0 {
             let profile = crate::SeccompProfile::Strict;
-            if apply(&profile, false, false, false, false, true).is_err() {
+            if apply(&profile, false, false, false, false, true, false).is_err() {
                 unsafe { libc::_exit(99) };
             }
             // Self: must stay legal.

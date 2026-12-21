@@ -423,6 +423,9 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
         // needed); inside a PID namespace the block is skipped so
         // in-sandbox child management keeps working.
         let block_cross_process_rc = std::env::var("ARAPUCA_PID_NS").as_deref() != Ok("1");
+        // Same gate as the wrapper: SysV IPC blocks under Strict only
+        // when the launch shape did not isolate the IPC namespace.
+        let block_sysvipc = std::env::var("ARAPUCA_IPC_NS").as_deref() != Ok("1");
         if let Err(e) = crate::seccomp::apply(
             &seccomp_profile,
             deny_unix_sockets,
@@ -430,6 +433,7 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
             deny_fs_metadata,
             restrict_socket_domains,
             block_cross_process_rc,
+            block_sysvipc,
         ) {
             audit_layer(audit_fd, "Seccomp", false, Some(&e.to_string()));
             write_stderr(&format!("arapuca: selfexec: seccomp: {e}\n"));

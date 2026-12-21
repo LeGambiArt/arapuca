@@ -242,6 +242,10 @@ pub struct Profile {
     /// sandboxed process can `shmat` by ID onto any segment owned
     /// by the same uid — X11 MIT-SHM buffers included — reading and
     /// writing shared memory outside every other confinement layer.
+    /// For plain (non-namespace) launches the strict seccomp tier
+    /// EPERMs the whole SysV syscall set instead (see the
+    /// `SeccompProfile::Strict` docs); inside an IPC namespace that
+    /// block is skipped, so in-sandbox SysV use keeps working there.
     ///
     /// `None` (the default) isolates whenever the user-namespace
     /// machinery is active (netns, pidns, or standalone userns
@@ -250,7 +254,11 @@ pub struct Profile {
     /// launch shape is a validation error, not a silent no-op.
     /// POSIX mqueues are isolated for `mq_open` (it resolves through
     /// the namespace's mount); path access through the host's
-    /// `/dev/mqueue` mount follows Landlock instead.
+    /// `/dev/mqueue` mount follows Landlock instead. POSIX shared
+    /// memory (`shm_open` → `/dev/shm` files) is neither isolated by
+    /// the IPC namespace nor covered by the SysV seccomp block: it
+    /// is ordinary file access, gated by the Landlock path grants
+    /// — grant `/dev/shm` only to workloads that may share it.
     pub use_ipcns: Option<bool>,
     /// Selective Unix-socket connect policy (Linux process
     /// isolation only).

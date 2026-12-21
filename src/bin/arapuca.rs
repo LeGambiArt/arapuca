@@ -531,6 +531,11 @@ fn main() {
             // namespace host pids are unnameable, and the block would
             // only stop in-sandbox child management.
             let block_cross_process_rc = std::env::var("ARAPUCA_PID_NS").as_deref() != Ok("1");
+            // SysV IPC is blocked under Strict whenever the target
+            // shares the host IPC namespace; a namespace launch
+            // shape sets ARAPUCA_IPC_NS and the block is skipped so
+            // in-sandbox SysV keeps working there.
+            let block_sysvipc = std::env::var("ARAPUCA_IPC_NS").as_deref() != Ok("1");
             if let Err(e) = arapuca::seccomp::apply(
                 &seccomp_profile,
                 deny_unix_sockets,
@@ -538,6 +543,7 @@ fn main() {
                 deny_fs_metadata,
                 restrict_socket_domains,
                 block_cross_process_rc,
+                block_sysvipc,
             ) {
                 audit_layer(audit_fd, "Seccomp", false, Some(&e.to_string()));
                 eprintln!("arapuca: seccomp: {e}");
