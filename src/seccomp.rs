@@ -2784,18 +2784,27 @@ fn add_socket_domain_allowlist_rules(
     Ok(())
 }
 
-/// Cross-process resource-control syscalls blocked when signal
-/// scoping is active: Landlock's Signal scope hooks kill/tgkill/
-/// rt_sigqueueinfo but not these, and the kernel sends the signal
-/// itself — `prlimit64(victim, RLIMIT_CPU, {1, 2})` kills a same-uid
-/// process with SIGXCPU straight through the scope (reproduced
-/// through the real CLI by the 2026-11-23 review). Every rule keeps
-/// the self-targeted form (pid argument 0) legal: glibc's setrlimit
-/// and self-renice go through pid 0.
+/// Cross-process resource-control syscalls blocked whenever the
+/// target shares the host PID namespace, in BOTH seccomp tiers:
+/// Landlock's Signal scope hooks kill/tgkill/rt_sigqueueinfo but not
+/// these, and the kernel sends the signal itself —
+/// `prlimit64(victim, RLIMIT_CPU, {1, 2})` kills a same-uid process
+/// with SIGXCPU straight through the scope (reproduced through the
+/// real CLI by the 2026-11-23 review). The block is seccomp-only —
+/// it needs neither Landlock nor its ABI — so Baseline installs it
+/// too. Every rule keeps the self-targeted form (pid argument 0)
+/// legal: glibc's setrlimit and self-renice go through pid 0.
 ///
 /// `setpriority` gets two rules: PRIO_USER with any `who` (who=0 is
 /// every process of the user), and any non-zero `who` (another
 /// process).
+///
+/// `move_pages`/`migrate_pages` join the pid-targeted set: the
+/// kernel gates them on `ptrace_may_access` alone, which a same-uid
+/// dumpable peer satisfies with no capability — `move_pages`
+/// forces NUMA migration of a host process and reads back its
+/// per-page node placement. `pid != 0` keeps the self-targeted
+/// forms (`pid 0` means the caller) legal.
 ///
 /// Not applied under a PID namespace: host pids are unnameable
 /// there, so the block would only stop a sandboxed supervisor from
@@ -2831,17 +2840,29 @@ fn add_cross_process_resource_rules(
     entry.push(prio_user);
     entry.push(prio_other);
 
-    // sched_setscheduler/sched_setparam/sched_setaffinity: pid != 0
+    // sched_setscheduler/sched_setparam/sched_setaffinity/
+    // sched_setattr: pid != 0
     for syscall in [
         libc::SYS_sched_setscheduler,
         libc::SYS_sched_setparam,
         libc::SYS_sched_setaffinity,
+        libc::SYS_sched_setattr,
     ] {
         let rule = SeccompRule::new(vec![
             SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)
                 .map_err(|e| Error::Seccomp(format!("sched pid condition: {e}")))?,
         ])
         .map_err(|e| Error::Seccomp(format!("sched rule: {e}")))?;
+        rules.entry(syscall).or_default().push(rule);
+    }
+
+    // move_pages/migrate_pages(pid, ...): pid != 0
+    for syscall in [libc::SYS_move_pages, libc::SYS_migrate_pages] {
+        let rule = SeccompRule::new(vec![
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)
+                .map_err(|e| Error::Seccomp(format!("migrate pid condition: {e}")))?,
+        ])
+        .map_err(|e| Error::Seccomp(format!("migrate rule: {e}")))?;
         rules.entry(syscall).or_default().push(rule);
     }
 
@@ -2957,6 +2978,84 @@ mod cross_process_resource_tests {
             code, 42,
             "cross-process prlimit64 must EPERM under signal scoping \
              (1 = self prlimit broke, 2 = cross-process call succeeded, 3 = other errno, 99 = apply failed)"
+        );
+    }
+
+    /// move_pages/migrate_pages against another process must EPERM
+    /// under the block; the self-targeted pid-0 spelling stays legal.
+    /// The filter answers before the syscall runs, so the probe needs
+    /// no NUMA-capable victim — the parent pid is only an argument.
+    /// libc has no wrappers for these, so the calls go through
+    /// libc::syscall with the SYS_* numbers.
+    #[test]
+    fn cross_process_move_pages_eperms_under_scope() {
+        // Container runtimes gate the NUMA syscalls behind CAP_SYS_NICE
+        // (the docker default profile among others), and CI container
+        // runners drop that capability: move_pages then EPERMs for
+        // every pid -- self included -- before our own filter is ever
+        // consulted, and the runtime's EPERM is indistinguishable from
+        // ours. Probe the unfiltered self-target and skip when the
+        // runtime already denies the syscall; any other outcome
+        // (success or a kernel validation errno) means the syscall
+        // reaches our filter and the test can discriminate.
+        let probe = unsafe { libc::syscall(libc::SYS_move_pages, 0, 0, 0, 0, 0, 0) };
+        if probe != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+            eprintln!(
+                "skipping: the runtime seccomp profile denies move_pages \
+                 (CAP_SYS_NICE-gated); the block cannot be discriminated here"
+            );
+            return;
+        }
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            let profile = crate::SeccompProfile::Strict;
+            if apply(&profile, false, false, false, false, true, false, false).is_err() {
+                unsafe { libc::_exit(99) };
+            }
+            // Self (pid 0, no pages): must stay legal. The kernel's
+            // own validation of a zero-page request varies across
+            // versions and configs, so the oracle is "the filter let
+            // it through" -- any errno but EPERM (and surviving the
+            // call) proves the pid-0 spelling is not blocked.
+            let self_rc = unsafe { libc::syscall(libc::SYS_move_pages, 0, 0, 0, 0, 0, 0) };
+            let self_errno = if self_rc != 0 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            } else {
+                0
+            };
+            // Parent (outside the filter): must EPERM on both syscalls.
+            let cross_rc =
+                unsafe { libc::syscall(libc::SYS_move_pages, libc::getppid(), 0, 0, 0, 0, 0) };
+            let cross_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            let migrate_rc =
+                unsafe { libc::syscall(libc::SYS_migrate_pages, libc::getppid(), 0, 0, 0) };
+            let migrate_errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            unsafe {
+                libc::_exit(if self_errno == libc::EPERM {
+                    1
+                } else if cross_rc == 0 {
+                    2
+                } else if cross_errno != libc::EPERM {
+                    3
+                } else if migrate_rc == 0 {
+                    4
+                } else if migrate_errno != libc::EPERM {
+                    5
+                } else {
+                    42
+                })
+            };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status), "child killed");
+        let code = libc::WEXITSTATUS(status);
+        assert_eq!(
+            code, 42,
+            "cross-process move_pages/migrate_pages must EPERM under the block \
+             (1 = self pid-0 call was blocked, 2/3 = move_pages reached the kernel, \
+             4/5 = migrate_pages reached the kernel, 99 = apply failed)"
         );
     }
 }

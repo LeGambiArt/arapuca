@@ -1545,17 +1545,18 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
         // The unotify broker never runs in direct apply, so no
         // supervisor needs the target dumpable: nothing to block.
         let block_dumpable_zero = false;
-        // Same shape as the wrapper: block cross-process resource
-        // control when signal scoping is active; arapuca_apply has
-        // no pidns, so no exclusion applies here.
-        let scope_signals = inner.effective_scope_signals();
+        // Direct apply has no PID namespace (host pids stay
+        // nameable), so the cross-process resource tier blocks in
+        // BOTH tiers here — same seccomp-only vectors as the launch
+        // topology, no Landlock dependency.
+        let block_cross_process_rc = true;
         if let Err(e) = crate::seccomp::apply(
             &inner.seccomp_profile,
             inner.deny_unix_sockets,
             block_dumpable_zero,
             inner.effective_deny_fs_metadata(),
             inner.effective_restrict_socket_domains(),
-            scope_signals,
+            block_cross_process_rc,
         ) {
             set_error(&format!("seccomp: {e}"));
             return -1;
