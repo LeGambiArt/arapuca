@@ -148,7 +148,10 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
     // Process operations.
     writeln!(profile, "; Process").unwrap();
     writeln!(profile, "(allow process-fork)").unwrap();
-    writeln!(profile, "(allow signal (target self))").unwrap();
+    // Signals reach every process in this same sandbox and nothing
+    // outside it: a test runner can stop the server it started. This
+    // matches the Landlock signal scope on Linux.
+    writeln!(profile, "(allow signal (target same-sandbox))").unwrap();
     writeln!(profile).unwrap();
 
     // Root directory: dyld needs file-read* access to stat "/" during
@@ -205,6 +208,10 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
         writeln!(profile, "(allow file-read* (literal \"{dev}\"))").unwrap();
     }
     writeln!(profile, "(allow file-read* (subpath \"/dev/fd\"))").unwrap();
+    // stat() of the /dev directory itself, not of what is in it: lsof
+    // stats it before anything else and gives up without it, so a test
+    // could not find the server it started on a port.
+    writeln!(profile, "(allow file-read-metadata (literal \"/dev\"))").unwrap();
     if data.tty {
         writeln!(profile, "(allow file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))").unwrap();
     }
@@ -809,6 +816,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base_dir);
         let _ = std::fs::remove_dir_all(&listeners_dir);
+    }
+
+    #[test]
+    fn test_generate_profile_signals_stay_in_the_sandbox() {
+        let dir = std::env::temp_dir().join("arapuca-test-profile-signals");
+        let _ = std::fs::create_dir_all(&dir);
+        let data = ProfileData {
+            read_paths: vec![],
+            write_paths: vec![],
+            exec_paths: vec![],
+            control_socket: None,
+            llm_socket: None,
+            allow_network: false,
+            allow_keychain: false,
+            mach_lookup_services: vec![],
+            allow_network_listeners: false,
+            tty: false,
+        };
+        let path = generate_profile(&dir, &data).unwrap();
+        let content = std::fs::read_to_string(path).unwrap();
+        assert!(content.contains("(allow signal (target same-sandbox))"));
+        assert!(content.contains("(allow file-read-metadata (literal \"/dev\"))"));
+        assert!(!content.contains("(subpath \"/dev\")"));
+        assert!(!content.contains("(target others)"));
+        assert!(!content.contains("(allow signal)\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
