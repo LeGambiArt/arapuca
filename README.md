@@ -609,11 +609,31 @@ case.
 | Layer | Mechanism | What it prevents |
 |-------|-----------|------------------|
 | Seatbelt | sandbox-exec profile | Filesystem/network access outside allowlist |
+| Seatbelt sysctl denies | name-filtered `(deny sysctl-read)` | Host socket-table dumps (`net.inet*.pcblist`, `netstat -an`), local-socket and vsock observation |
 | Rlimits | POSIX limits | Large file creation, process proliferation |
 | Memory monitor | RSS polling (500ms) | Memory exhaustion (best-effort) |
 | Parent watchdog | getppid polling (2s) | Orphan processes surviving parent crash |
 | Setsid | Session detach | Signal propagation to host terminal |
 | Env stripping | Remove ARAPUCA_* | Agent inspecting its own sandbox config |
+
+**Known observation channels on macOS.** Some host information is
+visible to a sandboxed process by design of current macOS and cannot
+be closed by Seatbelt profile rules:
+
+- **argv and environment of same-uid processes.** `sysctl
+  KERN_PROCARGS2` with a numeric mib and libproc enumeration sit
+  outside every `sysctl-read`/`process-info*` rule (verified against
+  control builds). Any process your uid runs — not only arapuca
+  sandboxes — is readable this way. Do not pass secrets as command
+  line arguments while untrusted code runs under arapuca.
+- **Interface and route tables.** PF_ROUTE sysctl dumps
+  (`getifaddrs(3)` uses them) remain readable; denying them breaks
+  interface enumeration for legitimate runtimes. They expose the
+  host's interface configuration, not per-process data.
+
+Name-addressed `kern.proc*` sysctl reads are denied in the profile as
+depth-in-defense; the numeric-mib path above is the part that cannot
+be gated.
 
 ### Defense Layers (Windows)
 

@@ -100,6 +100,43 @@ fn seatbelt_additional_xpc_service_launches() {
     );
 }
 
+/// The name-scoped sysctl denies must override the blanket
+/// `(allow sysctl-read)`: a Seatbelt deny overriding an allow is
+/// undocumented behavior, so this pins it on-device — netstat's
+/// pcblist reads (the host socket-table dump channel) must EPERM
+/// inside the sandbox while ordinary sysctls keep working.
+#[test]
+fn seatbelt_sysctl_denies_override_blanket_allow() {
+    let (stdout_r, stdout_w) = pipe_pair();
+    let (stderr_r, stderr_w) = pipe_pair();
+
+    let mut cfg = base_config("darwin-sysctl");
+    cfg.stdout = Some(stdout_w.as_raw_fd());
+    cfg.stderr = Some(stderr_w.as_raw_fd());
+
+    let sb = new().unwrap();
+    let mut proc = sb.launch(&cfg, "/usr/sbin/netstat", &["-an"]).unwrap();
+
+    drop(stdout_w);
+    drop(stderr_w);
+
+    let mut stderr = String::new();
+    stderr_r.take(1 << 20).read_to_string(&mut stderr).unwrap();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+
+    assert!(
+        stderr.contains("Operation not permitted"),
+        "pcblist sysctl reads must EPERM inside the sandbox; \
+         a silent deny means the deny-over-allow precedence broke: {stderr}"
+    );
+    assert!(
+        stderr.contains("pcblist"),
+        "the denial must be the pcblist sysctls, not something else: {stderr}"
+    );
+    let _ = status; // netstat's exit code is not load-bearing here
+}
+
 /// stdin→stdout relay via /bin/cat through sandbox-exec.
 /// Proves bidirectional pipe FD inheritance survives the wrapper.
 #[test]
