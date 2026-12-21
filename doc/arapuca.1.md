@@ -100,6 +100,21 @@ preserved.
     applications like Claude Code that need full runtime capabilities
     while being confined by Landlock + netns.
 
+    Both tiers deny cross-process resource control against host
+    processes (prlimit64, setpriority, sched_*, ioprio_set) with
+    EPERM whenever the target shares the host PID namespace — the
+    kernel-sent-signal vectors (e.g. `prlimit64(victim, RLIMIT_CPU)`
+    delivering SIGXCPU) are seccomp-only and need no Landlock.
+    The filter is on the pid ARGUMENT: pid 0 (the kernel's
+    self-target spelling, which glibc's setrlimit and self-renice
+    use) stays legal in both tiers; an explicit own-pid
+    self-target does NOT. Inside a PID namespace the block is
+    skipped, so in-sandbox child management keeps working. Note
+    that **baseline** does not scope signals: direct
+    `kill(2)`/`tgkill`/`pidfd_send_signal` of same-uid host
+    processes remain possible under baseline; use **strict** when
+    untrusted code must not signal host processes.
+
 **-\-allow-host** *host*:*port*
 :   Allow HTTPS traffic to *host*:*port* via a CONNECT proxy tunnel.
     Repeatable. Supports exact match (**api.example.com:443**) and
@@ -287,7 +302,12 @@ On Linux (kernel 5.13+), **arapuca** enforces:
     memfd_create, io_uring, bpf, kexec, kernel module loading.
 
     *EPERM*: symlink, link, socket(AF_INET), socket(AF_INET6),
-    perf_event_open.
+    perf_event_open, and — in both tiers, whenever the target shares
+    the host PID namespace — cross-process resource control
+    (prlimit64, setpriority, sched_setscheduler, sched_setparam,
+    sched_setaffinity, sched_setattr, ioprio_set, move_pages,
+    migrate_pages with a pid argument other than 0; pid 0 — the
+    kernel's self-target spelling — stays legal).
 
     **socket**(AF_UNIX) is allowed -- it is needed for IPC with the
     host (JSON-RPC control socket, LLM proxy).

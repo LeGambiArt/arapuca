@@ -33,6 +33,16 @@ fn run_target(extra_args: &[&str], script: &str, target_pid: u32) -> std::proces
     cmd.output().unwrap()
 }
 
+/// The strict tier kills `memfd_create`, which libffi >= 3.5's
+/// dlopen path issues when python imports ctypes: the probe dies
+/// with SIGSYS before printing anything, and the test would fail
+/// on hosts that are otherwise perfectly capable. Probe the exact
+/// launch shape instead and skip the arm with a reason; Baseline
+/// does not kill memfd_create, so its arm stays runnable there.
+fn ctypes_import_survives(extra_args: &[&str]) -> bool {
+    run_target(extra_args, "import ctypes", 0).status.success()
+}
+
 /// Strict (the default) locks signal scoping on; Baseline leaves it
 /// off. The Baseline run is the discriminating control: without it,
 /// a scope that never engaged would also "pass" the EPERM assertion.
@@ -75,15 +85,13 @@ except PermissionError:
 
 /// prlimit64 is the signal scope's blind side: Landlock hooks
 /// kill/tgkill, not prlimit, and the kernel sends the signal itself.
-/// Under Strict (scope on) a cross-process prlimit64 must EPERM; the
-/// Baseline control (scope off) must still go through — the oracle
-/// that pins the block to this tier.
+/// The cross-process resource tier blocks it in BOTH seccomp tiers
+/// (seccomp-only vectors, no Landlock dependency) whenever the
+/// target shares the host PID namespace. The Baseline run is the
+/// discriminating control: without it, a tier that never installed
+/// the block would also "pass" the EPERM assertion.
 #[test]
-fn signal_scope_blocks_cross_process_prlimit() {
-    if !arapuca::landlock::signal_scope_supported() {
-        eprintln!("skipping: Landlock ABI < 6 (no Scope::Signal)");
-        return;
-    }
+fn cross_process_prlimit_blocked_in_both_tiers() {
     if !python3_available() {
         eprintln!("skipping: requires python3");
         return;
@@ -102,19 +110,70 @@ else:
     e = ctypes.get_errno()
     print("PRLIMIT_EPERM" if e == 1 else f"PRLIMIT_ERR_{e}")
 "#;
-    let scoped = run_target(&[], script, std::process::id());
-    let stdout = String::from_utf8_lossy(&scoped.stdout);
-    assert!(
-        scoped.status.success() && stdout.contains("PRLIMIT_EPERM"),
-        "scoped run must deny cross-process prlimit64: {stdout}\nstderr: {}",
-        String::from_utf8_lossy(&scoped.stderr)
-    );
+    if ctypes_import_survives(&[]) {
+        let scoped = run_target(&[], script, std::process::id());
+        let stdout = String::from_utf8_lossy(&scoped.stdout);
+        assert!(
+            scoped.status.success() && stdout.contains("PRLIMIT_EPERM"),
+            "strict run must deny cross-process prlimit64: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&scoped.stderr)
+        );
+    } else {
+        eprintln!(
+            "skipping strict arm: python3's ctypes import dies under the \
+             strict tier (libffi >= 3.5 memfd_create)"
+        );
+    }
 
-    let unscoped = run_target(&["--seccomp", "baseline"], script, std::process::id());
-    let stdout = String::from_utf8_lossy(&unscoped.stdout);
+    // Baseline (scope off) still installs the resource tier: the
+    // kernel-sent-signal vector must be closed there too. Baseline
+    // does not kill memfd_create, so this arm runs even where the
+    // strict probe above skipped.
+    if ctypes_import_survives(&["--seccomp", "baseline"]) {
+        let baseline = run_target(&["--seccomp", "baseline"], script, std::process::id());
+        let stdout = String::from_utf8_lossy(&baseline.stdout);
+        assert!(
+            baseline.status.success() && stdout.contains("PRLIMIT_EPERM"),
+            "baseline run must deny cross-process prlimit64: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&baseline.stderr)
+        );
+    } else {
+        eprintln!("skipping baseline arm: python3's ctypes import dies under the baseline tier");
+    }
+
+    // Inside a PID namespace the block is skipped, and both the
+    // self-targeted form (pid 0) and child management (a forked
+    // child's nonzero pid) must keep working — the child probe is
+    // what discriminates the gate states: with the block wrongly
+    // installed it would EPERM.
+    let self_script = r#"
+import ctypes, resource, os
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prlimit64.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+rl = (ctypes.c_ulong * 2)(resource.RLIM_INFINITY, resource.RLIM_INFINITY)
+# pid 0 = self-targeted setrlimit path: must stay legal everywhere.
+rc = libc.prlimit64(0, 0, ctypes.cast(rl, ctypes.c_void_p), None)
+print("SELF_PRLIMIT_OK" if rc == 0 else f"SELF_PRLIMIT_ERR_{ctypes.get_errno()}")
+# Child management: fork a child and prlimit its (nonzero) pid.
+pid = os.fork()
+if pid == 0:
+    import time
+    time.sleep(30)
+    os._exit(0)
+rc = libc.prlimit64(pid, 0, ctypes.cast(rl, ctypes.c_void_p), None)
+ok = rc == 0
+errno = ctypes.get_errno()
+os.kill(pid, 9)
+os.waitpid(pid, 0)
+print("CHILD_PRLIMIT_OK" if ok else f"CHILD_PRLIMIT_EPERM_{errno}")
+"#;
+    let pidns = run_target(&["--deny-network"], self_script, 0);
+    let stdout = String::from_utf8_lossy(&pidns.stdout);
     assert!(
-        unscoped.status.success() && stdout.contains("PRLIMIT_OK"),
-        "baseline control must allow prlimit64: {stdout}\nstderr: {}",
-        String::from_utf8_lossy(&unscoped.stderr)
+        pidns.status.success()
+            && stdout.contains("SELF_PRLIMIT_OK")
+            && stdout.contains("CHILD_PRLIMIT_OK"),
+        "pidns run must keep self and child prlimit64 legal: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&pidns.stderr)
     );
 }

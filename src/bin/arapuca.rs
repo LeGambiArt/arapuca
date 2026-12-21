@@ -523,12 +523,14 @@ fn main() {
             let deny_fs_metadata = std::env::var("ARAPUCA_DENY_FS_METADATA").as_deref() == Ok("1");
             let restrict_socket_domains =
                 std::env::var("ARAPUCA_RESTRICT_SOCKET_DOMAINS").as_deref() == Ok("1");
-            // Cross-process resource control is blocked when signal
-            // scoping is active, unless the target sits in a PID
-            // namespace (host pids are unnameable there, and the
-            // block would only stop in-sandbox child management).
-            let block_cross_process_rc =
-                scope_signals && std::env::var("ARAPUCA_PID_NS").as_deref() != Ok("1");
+            // Cross-process resource control is blocked in BOTH
+            // tiers whenever the target shares the host PID
+            // namespace: the kernel-sent-signal vectors
+            // (prlimit64/setpriority/sched/ioprio) are seccomp-only
+            // and need neither Landlock nor its ABI. Inside a PID
+            // namespace host pids are unnameable, and the block would
+            // only stop in-sandbox child management.
+            let block_cross_process_rc = std::env::var("ARAPUCA_PID_NS").as_deref() != Ok("1");
             if let Err(e) = arapuca::seccomp::apply(
                 &seccomp_profile,
                 deny_unix_sockets,
