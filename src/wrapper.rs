@@ -29,19 +29,31 @@ pub fn validate_unix_socket_policy(
     profile.validate_unix_socket_policy()?;
     // The connect policy needs the unotify supervisor, which only
     // the launch topology spawns. Direct apply (arapuca_apply) has
-    // no broker: an explicit DenyPrivileged request must fail
+    // no broker: an explicitly requested deny policy must fail
     // closed here instead of installing a policy that silently
     // does nothing — the C header documents unsupported requests
-    // as errors.
-    if direct_apply
-        && profile.unix_socket_connect_policy == crate::UnixSocketConnectPolicy::DenyPrivileged
-    {
-        return Err(crate::Error::Validation(
-            "unix socket connect policy requires the unotify supervisor and cannot be \
-             enforced by direct apply; opt out with \
-             unix_socket_connect_policy = AllowAll"
-                .into(),
-        ));
+    // as errors. A defaulted policy degrades loudly instead: it is
+    // not load-bearing for any other layer.
+    if direct_apply {
+        let policy_active = matches!(
+            profile.effective_unix_socket_connect_policy(),
+            crate::UnixSocketConnectPolicy::DenySession
+                | crate::UnixSocketConnectPolicy::DenyPrivileged
+        );
+        if policy_active && profile.unix_socket_connect_policy_explicit() {
+            return Err(crate::Error::Validation(
+                "unix socket connect policy requires the unotify supervisor and cannot be \
+                 enforced by direct apply; opt out with \
+                 unix_socket_connect_policy = AllowAll"
+                    .into(),
+            ));
+        }
+        if policy_active {
+            log::warn!(
+                "unix socket connect policy: direct apply has no unotify \
+                 supervisor; the platform default is left unenforced"
+            );
+        }
     }
     #[cfg(seccomp_supported)]
     if profile.deny_unix_sockets {

@@ -1,5 +1,5 @@
-//! Integration tests for the Unix socket connect policy
-//! (`--deny-privileged-unix-sockets`): the unotify connect broker.
+//! Integration tests for the Unix socket connect policy (denied
+//! by default; the unotify connect broker).
 //!
 //! The broker needs a supervisor that can inspect the target, which on
 //! Yama `ptrace_scope=1` hosts requires a user namespace. The positive
@@ -59,23 +59,28 @@ fn yama_scope_is_absolute() -> bool {
         .unwrap_or(false)
 }
 
-/// Run a command in the sandbox with the UDS policy active (inside a
-/// user+network namespace so the supervisor can inspect the target on
-/// Yama hosts). `extra_args` carries policy-specific flags.
+/// Run a command in the sandbox with an EXPLICIT DenySession policy
+/// active (inside a user+network namespace so the supervisor can
+/// inspect the target on Yama hosts). `extra_args` carries
+/// policy-specific flags; `--deny-privileged-unix-sockets` requests
+/// the full deny policy explicitly (fail-closed semantics).
 fn run_with_policy(extra_args: &[&str], target: &str) -> std::process::Output {
+    // The base deny flag requests the full deny policy EXPLICITLY
+    // (fail-closed spelling). Arms that need a different policy pass
+    // their flags through run_with_base without it — the interplay
+    // validation rejects contradictory flag pairs.
+    run_with_base(&["--deny-privileged-unix-sockets"], extra_args, target)
+}
+
+fn run_with_base(base_args: &[&str], extra_args: &[&str], target: &str) -> std::process::Output {
     let mut cmd = Command::new(arapuca_bin());
-    cmd.args([
-        "run",
-        "--deny-network",
-        "--seccomp",
-        "baseline",
-        "--deny-privileged-unix-sockets",
-    ])
-    .args(extra_args)
-    .arg("--")
-    .arg("/usr/bin/python3")
-    .arg("-c")
-    .arg(target);
+    cmd.args(["run", "--deny-network", "--seccomp", "baseline"])
+        .args(base_args)
+        .args(extra_args)
+        .arg("--")
+        .arg("/usr/bin/python3")
+        .arg("-c")
+        .arg(target);
     cmd.output().unwrap()
 }
 
@@ -492,7 +497,9 @@ print("SURVIVOR_OK")
 
 #[test]
 fn uds_policy_flag_validation() {
-    // Deny roots require the policy.
+    // Deny roots merge with the default policy where it is
+    // enforceable; elsewhere they fail validation (no policy to
+    // attach to).
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().display().to_string();
     let out = Command::new(arapuca_bin())
@@ -500,11 +507,18 @@ fn uds_policy_flag_validation() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(125), "stderr: {stderr}");
-    assert!(
-        stderr.contains("unix_socket_deny_roots requires"),
-        "{stderr}"
-    );
+    if cfg!(seccomp_supported) {
+        // The default policy is active here, so the root is merged
+        // and the launch proceeds (enforced or loudly degraded —
+        // both exit 0).
+        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    } else {
+        assert_eq!(out.status.code(), Some(125), "stderr: {stderr}");
+        assert!(
+            stderr.contains("unix_socket_deny_roots requires"),
+            "{stderr}"
+        );
+    }
 
     // Roots must be absolute.
     let out = Command::new(arapuca_bin())
@@ -1518,47 +1532,114 @@ sys.exit(0)
     );
 }
 
+/// The fail-closed linchpin: when the connect broker's supervisor
+/// dies, the target must never complete a brokered connect. PDEATHSIG
+/// kills the target when its parent (the supervisor) dies, and in
+/// the window before that lands the filter answers with ENOSYS (no
+/// listener) — either way a connect to a REAL, reachable listener
+/// must not succeed.
+#[cfg(target_os = "linux")]
+#[test]
+fn uds_policy_supervisor_death_never_allows_connects() {
+    if yama_scope_is_absolute() {
+        eprintln!("skipping: yama ptrace_scope=3 denies the supervisor inspection");
+        return;
+    }
+    if !python3_available() {
+        eprintln!("skipping: requires python3");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut listener = EchoListener::spawn(dir.path(), "post-mortem.sock");
+    // PLAIN launch (no namespace): the target's parent IS the
+    // supervisor, so getppid() finds it; baseline seccomp keeps
+    // kill(2) of a same-uid process available.
+    let script = format!(
+        r#"
+import os, socket, sys
+sup = os.getppid()
+os.kill(sup, 9)
+# PDEATHSIG is coming; whatever happens first, a connect must
+# never succeed.
+for _ in range(50):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    rc = s.connect_ex({path:?})
+    s.close()
+    if rc == 0:
+        print("CONNECT_OK", flush=True)
+        sys.exit(1)
+print("ALL_CONNECTS_FAILED", flush=True)
+"#,
+        path = listener.path.display().to_string()
+    );
+    let mut cmd = Command::new(arapuca_bin());
+    let out = cmd
+        .args(["run", "--seccomp", "baseline"])
+        .arg("--")
+        .args(["/usr/bin/python3", "-c", &script])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("CONNECT_OK"),
+        "a connect succeeded after the supervisor died: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (n, _) = listener.finish();
+    assert_eq!(
+        n, 0,
+        "the listener must never see a connection after supervisor death"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn uds_policy_availability_follows_yama_scope() {
     // Parent topology: the supervisor inspects its descendant, so
     // plain (no-userns) policy runs are enforced at Yama scopes
-    // 0-1 and refused fail-closed at 2+ (scope 2 without caps
-    // denies even parent→child; scope 3 denies everything). Both
-    // directions are asserted so a regression either way — wrongly
-    // refusing a capable host, or running unenforced on a denied
-    // one — turns red.
+    // 0-1. At scopes >= 2 an explicitly requested policy is refused
+    // fail-closed, while the platform default degrades loudly and
+    // the launch proceeds. Both directions are asserted so a
+    // regression either way — wrongly refusing a capable host, or
+    // running an explicit policy unenforced — turns red.
     let scope = yama_scope();
     if scope <= 1 {
-        // Capable host: the plain run must SUCCEED (enforced), not
-        // be refused. (The child-topology-era oracle inverted this.)
-        let out = Command::new(arapuca_bin())
-            .args([
+        // Capable host: the explicit request must be ENFORCED (not
+        // refused), and so must the platform default.
+        for args in [
+            vec![
                 "run",
                 "--seccomp",
                 "baseline",
                 "--deny-privileged-unix-sockets",
                 "--",
                 "/bin/true",
-            ])
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "plain policy run must be enforced (not refused) at yama scope {scope}: {stderr}"
-        );
+            ],
+            vec!["run", "--seccomp", "baseline", "--", "/bin/true"],
+        ] {
+            let out = Command::new(arapuca_bin()).args(&args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "policy run must be enforced (not refused) at yama scope {scope}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("left unenforced"),
+                "enforced run must not warn about degradation: {stderr}"
+            );
+        }
         return;
     }
-    // Scope >= 2: the plain run must be refused fail-closed (the
-    // opt-out named), never run unenforced.
+    // Scope >= 2: an explicitly requested deny policy (the middle
+    // ground requests DenyPrivileged explicitly) must be refused
+    // fail-closed (the opt-out named), never run unenforced.
     let out = Command::new(arapuca_bin())
         .args([
             "run",
             "--seccomp",
             "baseline",
-            "--deny-privileged-unix-sockets",
+            "--allow-user-session-sockets",
             "--",
             "/bin/true",
         ])
@@ -1568,7 +1649,7 @@ fn uds_policy_availability_follows_yama_scope() {
     assert_eq!(
         out.status.code(),
         Some(125),
-        "launch must fail closed: {stderr}"
+        "explicit policy launch must fail closed: {stderr}"
     );
     assert!(
         stderr.contains("unix socket connect policy"),
@@ -1577,6 +1658,23 @@ fn uds_policy_availability_follows_yama_scope() {
     assert!(
         stderr.contains("--allow-unix-socket-connect"),
         "error must name the opt-out: {stderr}"
+    );
+    // The defaulted policy degrades LOUDLY instead: the launch runs
+    // (unenforced) and the operator is told on stderr — silence here
+    // would make the degradation a silent fail-open.
+    let out = Command::new(arapuca_bin())
+        .args(["run", "--seccomp", "baseline", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "defaulted policy must degrade loudly, not fail the launch: {stderr}"
+    );
+    assert!(
+        stderr.contains("unix socket connect policy") && stderr.contains("left unenforced"),
+        "the degradation must be visible on stderr: {stderr}"
     );
 }
 
@@ -1694,11 +1792,11 @@ fn shell_quote(s: &str) -> String {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn user_session_sockets_denied_only_when_opted_in() {
+fn user_session_sockets_denied_by_default() {
     // systemd-run --user through /run/user/<uid>/bus starts a process
-    // outside every arapuca layer; by default the policy leaves it
-    // reachable (the built-in roots cover root-owned daemons only)
-    // and --deny-user-session-sockets opts into denying it.
+    // outside every arapuca layer; the default policy denies it, and
+    // --allow-user-session-sockets (the middle ground) is the only
+    // way to keep the session bus reachable.
     if !python3_available() {
         eprintln!("skipping: requires python3");
         return;
@@ -1709,10 +1807,10 @@ fn user_session_sockets_denied_only_when_opted_in() {
     }
     let uid = unsafe { libc::getuid() };
     let bus = format!("/run/user/{uid}/bus");
-    // A stand-in listener at the exact path the flag must deny. Only
-    // meaningful when the path exists and is bindable by this test
-    // (the real bus is usually present on desktop hosts; bind fails
-    // with EADDRINUSE then, which skips rather than lies).
+    // A stand-in listener at the exact path the default must deny.
+    // Only meaningful when the path is bindable by this test (the
+    // real bus is usually present on desktop hosts; bind fails with
+    // EADDRINUSE then, which skips rather than lies).
     let listener = match std::os::unix::net::UnixListener::bind(&bus) {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -1724,7 +1822,7 @@ fn user_session_sockets_denied_only_when_opted_in() {
             return;
         }
     };
-    let script = format!(
+    let deny_script = format!(
         r#"
 import socket, errno
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1734,53 +1832,72 @@ assert rc == errno.EACCES, rc
 print("SESSION_DENIED")
 "#
     );
-    let out = run_with_policy(&["--deny-user-session-sockets"], &script);
+    // The platform default's effective policy, requested explicitly
+    // (the legacy spelling; fail-closed): both flags together are
+    // the full deny.
+    let out = run_with_policy(&["--deny-user-session-sockets"], &deny_script);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && stdout.contains("SESSION_DENIED"),
-        "the opt-in flag must deny the session bus: {stdout}\nstderr: {}",
+        "the default policy must deny the session bus: {stdout}\nstderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     drop(listener);
 
-    // Without the flag the same connect must be allowed (the socket
-    // is not root-owned and no deny root covers it).
+    // The middle ground keeps the session bus reachable. Its flag is
+    // mutually exclusive with the base deny flag, so this arm runs
+    // WITHOUT the harness's explicit-deny base.
     let listener = std::os::unix::net::UnixListener::bind(&bus).expect("rebind");
-    let out = run_with_policy(&[], &script.replace("EACCES", "0"));
+    let allow_script = deny_script
+        .replace("assert rc == errno.EACCES, rc", "assert rc == 0, rc")
+        .replace("print(\"SESSION_DENIED\")", "print(\"SESSION_REACHABLE\")");
+    let out = run_with_base(&[], &["--allow-user-session-sockets"], &allow_script);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !out.status.success() || !stdout.contains("RC 13"),
-        "without the opt-in the session bus must stay reachable: {stdout}"
+        out.status.success() && stdout.contains("SESSION_REACHABLE"),
+        "--allow-user-session-sockets must keep the session bus reachable: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
     drop(listener);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn user_session_roots_present_only_when_opted_in() {
-    // Unit-level oracle for --deny-user-session-sockets: the CLI test
-    // skips on hosts with a live session bus, so the flag's actual
-    // effect on the deny roots is pinned here instead.
-    let base = arapuca::Profile {
-        unix_socket_connect_policy: arapuca::UnixSocketConnectPolicy::DenyPrivileged,
-        ..Default::default()
-    };
-    let (k, v) = arapuca::env::unotify_env(&base).expect("policy active produces config");
+fn user_session_roots_present_under_the_default() {
+    // Unit-level oracle for the session-daemon denial: the CLI test
+    // skips on hosts with a live session bus, so the actual effect
+    // on the deny roots is pinned here instead. The default policy
+    // includes both session sockets; the --allow-user-session-sockets
+    // middle ground (explicit DenyPrivileged) excludes them, and the
+    // legacy opt-in flag adds them back under it.
+    let base = arapuca::Profile::default();
+    let (k, v) = arapuca::env::unotify_env(&base)
+        .expect("the default policy produces a config on supported targets");
     assert_eq!(k, "ARAPUCA_UNOTIFY_CONFIG");
     let uid = unsafe { libc::getuid() };
     let bus = format!("/run/user/{uid}/bus");
-    let systemd = format!("/run/user/{uid}/systemd/private");
+    let systemd = format!("/run/user/{uid}/systemd");
     assert!(
-        !v.contains(&bus),
-        "the session bus must stay reachable without the opt-in"
+        v.contains(&bus) && v.contains(&systemd),
+        "the default must deny the bus and the whole user manager directory \
+         (private D-Bus socket and varlink Manager sibling): {v}"
     );
-    let opted_in = arapuca::Profile {
-        deny_user_session_sockets: true,
+    let middle = arapuca::Profile {
+        unix_socket_connect_policy: arapuca::UnixSocketConnectPolicy::DenyPrivileged,
         ..base.clone()
     };
-    let (_, v2) = arapuca::env::unotify_env(&opted_in).expect("config");
+    let (_, v2) = arapuca::env::unotify_env(&middle).expect("config");
     assert!(
-        v2.contains(&bus) && v2.contains(&systemd),
-        "the opt-in must add both session roots: {v2}"
+        !v2.contains(&bus),
+        "the middle ground must keep the session bus reachable: {v2}"
+    );
+    let legacy = arapuca::Profile {
+        deny_user_session_sockets: true,
+        ..middle.clone()
+    };
+    let (_, v3) = arapuca::env::unotify_env(&legacy).expect("config");
+    assert!(
+        v3.contains(&bus) && v3.contains(&systemd),
+        "the legacy opt-in must re-add both session roots: {v3}"
     );
 }

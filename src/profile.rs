@@ -252,25 +252,48 @@ pub struct Profile {
     /// the namespace's mount); path access through the host's
     /// `/dev/mqueue` mount follows Landlock instead.
     pub use_ipcns: Option<bool>,
-    /// Selective Unix-socket connect policy (Linux process isolation
-    /// only).
+    /// Selective Unix-socket connect policy (Linux process
+    /// isolation only).
     ///
-    /// `DenyPrivileged` (opt-in) brokers every `connect()` through the
-    /// seccomp-unotify supervisor: connects to well-known privileged
-    /// daemon sockets (docker, podman system, containerd, CRI-O, dbus
-    /// system bus, libvirt, systemd manager, LXD, snapd) are denied
-    /// with `EACCES`; everything else — including rootless daemon
-    /// sockets under `/run/user/<uid>/` — keeps working. Landlock,
-    /// seccomp, and network namespaces do not confine `connect()` to
-    /// pathname Unix sockets, so without this policy a sandboxed
-    /// process can drive a root-owned daemon (e.g. the docker daemon)
-    /// and escape all confinement.
+    /// The platform `Default` brokers every `connect()` through the
+    /// seccomp-unotify supervisor and denies the well-known
+    /// privileged daemon sockets (docker, podman system, containerd,
+    /// CRI-O, dbus system bus, libvirt, the systemd manager
+    /// directory — which on systemd ≥ 257 also carries the varlink
+    /// `io.systemd.Manager` socket — LXD, snapd) plus the same-user
+    /// session daemons (`/run/user/<uid>/bus` and the
+    /// `/run/user/<uid>/systemd/` manager directory) with `EACCES`.
+    /// Landlock, seccomp, and network namespaces do not confine
+    /// `connect()` to pathname Unix sockets, so without this policy
+    /// a sandboxed process can drive a root-owned daemon (e.g. the
+    /// docker daemon) or `systemd-run --user` and escape all
+    /// confinement. Everything else keeps working: rootless daemon
+    /// sockets under `/run/user/<uid>/` (e.g. rootless podman) stay
+    /// reachable.
+    ///
+    /// Scope of the guarantee: pathname `connect(2)` of every
+    /// socket type — a datagram socket the target explicitly
+    /// connects to is brokered like any other (the broker has no
+    /// socket-type gate), while datagram `sendto`/`sendmsg` sends
+    /// are not intercepted at all. journald (`/dev/log` aliases under
+    /// `/run/systemd/journal`) stays reachable by design: the deny
+    /// list targets manager channels, not the journal. Abstract-
+    /// namespace sockets and same-uid agent sockets outside the deny
+    /// roots (ssh-agent in `/tmp/ssh-*`, X11 in `/tmp/.X11-unix`, D-Bus
+    /// autolaunch sockets in `/tmp/dbus-*`, the PulseAudio native
+    /// socket at `/run/user/<uid>/pulse/native`) are not covered;
+    /// extend [`Profile::unix_socket_deny_roots`] to deny those.
+    /// Under the host root account every denied daemon is reachable
+    /// anyway — the policy confines same-uid reachability, not
+    /// root's own privileges.
     ///
     /// Requires kernel ≥ 5.9 (seccomp `NOTIF_ADDFD`) and a supervisor
     /// that can inspect the target (a user namespace via `use_netns`/
-    /// `use_pidns`, or Yama `ptrace_scope` = 0). When the policy is
-    /// active but the supervisor cannot run, the launch fails — the
-    /// target never runs unenforced.
+    /// `use_pidns`, or Yama `ptrace_scope` = 0). An explicitly
+    /// requested deny policy fails the launch when the backend
+    /// cannot run — the target never runs unenforced. The platform
+    /// `Default` degrades loudly instead (warning + audit skip):
+    /// it is not load-bearing for any other layer.
     pub unix_socket_connect_policy: UnixSocketConnectPolicy,
     /// Extra deny roots for [`Profile::unix_socket_connect_policy`]:
     /// a connect is denied when the peer's bound path equals a root
@@ -278,13 +301,15 @@ pub struct Profile {
     /// be absolute and must not contain `:` or `,` (environment
     /// encoding). Nonexistent roots are kept literal.
     pub unix_socket_deny_roots: Vec<PathBuf>,
-    /// Opt-in: deny `connect()` to the same-user session daemons —
-    /// the user's D-Bus (`/run/user/<uid>/bus`) and the systemd user
-    /// manager (`/run/user/<uid>/systemd/private`). Without this,
-    /// `systemd-run --user` from inside the sandbox starts a process
-    /// outside every arapuca layer (Landlock, seccomp, cgroups); the
-    /// built-in deny roots deliberately cover only root-owned
-    /// daemons. Requires the unix socket connect policy.
+    /// Legacy opt-in for denying `connect()` to the same-user session
+    /// daemons — the user's D-Bus (`/run/user/<uid>/bus`) and the
+    /// systemd user manager (`/run/user/<uid>/systemd/private`). The
+    /// platform default already denies both (see
+    /// [`Profile::unix_socket_connect_policy`]); the flag only adds
+    /// them under an explicit `DenyPrivileged` policy (the
+    /// `--allow-user-session-sockets` middle ground) and is a
+    /// subsumed no-op otherwise — it never fails validation on its
+    /// own.
     pub deny_user_session_sockets: bool,
     /// Audit file access via seccomp user notification.
     ///
@@ -390,6 +415,38 @@ impl Profile {
             .unwrap_or(self.seccomp_profile == SeccompProfile::Strict)
     }
 
+    /// Effective Unix-socket connect policy after platform
+    /// resolution.
+    ///
+    /// `Default` resolves to `DenySession` where the unotify connect
+    /// broker can enforce it (Linux x86_64/aarch64, process
+    /// isolation) and to `AllowAll` everywhere else (other platforms,
+    /// MicroVm), where denial is an inert no-op. Explicit variants
+    /// pass through unchanged and are validated strictly.
+    pub fn effective_unix_socket_connect_policy(&self) -> UnixSocketConnectPolicy {
+        match self.unix_socket_connect_policy {
+            UnixSocketConnectPolicy::Default => {
+                if cfg!(seccomp_supported) && matches!(self.isolation, Isolation::Process) {
+                    UnixSocketConnectPolicy::DenySession
+                } else {
+                    UnixSocketConnectPolicy::AllowAll
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether an operator explicitly requested a deny policy, as
+    /// opposed to leaving the platform `Default` in place. Explicit
+    /// requests fail closed wherever the unotify backend cannot
+    /// enforce them; the default degrades loudly instead.
+    pub fn unix_socket_connect_policy_explicit(&self) -> bool {
+        matches!(
+            self.unix_socket_connect_policy,
+            UnixSocketConnectPolicy::DenySession | UnixSocketConnectPolicy::DenyPrivileged
+        )
+    }
+
     /// Validate the PID-namespace opt-out: it is meaningless (and
     /// ambiguous) alongside an explicit `use_pidns`, so fail closed
     /// on the combination instead of guessing which one wins.
@@ -468,20 +525,25 @@ impl Profile {
 
     /// Validate the Unix socket connect policy and its deny roots.
     ///
-    /// Fail-closed: an explicitly requested `DenyPrivileged` policy on
-    /// an unsupported platform/isolation is an error, never a silent
+    /// Fail-closed: an explicitly requested deny policy on an
+    /// unsupported platform/isolation is an error, never a silent
     /// no-op, and explicitly configured deny roots are rejected where
     /// they cannot be enforced (including MicroVm, where host sockets
     /// are unreachable and the roots would be silently dropped).
+    /// The platform `Default` is exempt: it resolves per backend, so
+    /// it validates everywhere; the legacy `deny_user_session_sockets`
+    /// flag is subsumed by the default and only carries meaning
+    /// under an explicit policy.
     fn validate_unix_connect_policy(&self) -> crate::Result<()> {
         use std::fmt::Write as _;
 
-        let policy_active =
-            self.unix_socket_connect_policy == UnixSocketConnectPolicy::DenyPrivileged;
-        let roots_explicit =
-            !self.unix_socket_deny_roots.is_empty() || self.deny_user_session_sockets;
+        let policy_active = matches!(
+            self.effective_unix_socket_connect_policy(),
+            UnixSocketConnectPolicy::DenySession | UnixSocketConnectPolicy::DenyPrivileged
+        );
+        let policy_explicit = self.unix_socket_connect_policy_explicit();
 
-        if policy_active
+        if policy_explicit
             && (!cfg!(seccomp_supported) || !matches!(self.isolation, Isolation::Process))
         {
             let mut msg = String::from(
@@ -493,10 +555,20 @@ impl Profile {
             }
             return Err(crate::Error::Validation(msg));
         }
-        if roots_explicit && !policy_active {
+        if !self.unix_socket_deny_roots.is_empty() && !policy_active {
             return Err(crate::Error::Validation(
                 "unix_socket_deny_roots requires \
-                 unix_socket_connect_policy = DenyPrivileged"
+                 an active unix socket connect policy"
+                    .into(),
+            ));
+        }
+        if self.deny_user_session_sockets
+            && self.unix_socket_connect_policy != UnixSocketConnectPolicy::Default
+            && !policy_active
+        {
+            return Err(crate::Error::Validation(
+                "deny_user_session_sockets requires \
+                 an active unix socket connect policy"
                     .into(),
             ));
         }
@@ -530,10 +602,29 @@ impl Profile {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UnixSocketConnectPolicy {
-    /// Broker `connect()` and deny privileged daemon sockets.
-    DenyPrivileged,
-    /// Legacy behavior: no connect() brokering.
+    /// Platform default: deny `connect()` to the privileged daemon
+    /// sockets and the same-user session daemons wherever the
+    /// unotify connect broker can enforce the policy (Linux
+    /// x86_64/aarch64, process isolation); inert everywhere else
+    /// (other platforms, MicroVm). When the backend is unavailable
+    /// on a supported platform (kernel < 5.9, Yama `ptrace_scope`
+    /// denies supervisor inspection, no wrapper binary), a
+    /// defaulted policy degrades loudly — warning plus audit skip —
+    /// instead of failing the launch, matching the namespace
+    /// layers' degradation pattern.
     #[default]
+    Default,
+    /// Explicitly requested denial of both the privileged daemon
+    /// sockets and the same-user session daemons. This is what
+    /// `Default` resolves to on supported platforms; requesting it
+    /// explicitly makes the launch fail closed wherever the backend
+    /// cannot enforce it.
+    DenySession,
+    /// Deny `connect()` to the privileged daemon sockets only; the
+    /// same-user session daemons stay reachable (the
+    /// `--allow-user-session-sockets` middle ground).
+    DenyPrivileged,
+    /// Legacy opt-out: no `connect()` brokering.
     AllowAll,
 }
 
@@ -556,6 +647,73 @@ mod unix_policy_tests {
             mem_mb: 128,
             write_files: vec![],
         });
+        assert!(profile.validate_unix_socket_policy().is_err());
+    }
+
+    #[test]
+    fn defaulted_connect_policy_resolves_per_backend() {
+        // The sentinel default is never a validation error: it
+        // resolves to denial where the backend can enforce it and to
+        // an inert no-op elsewhere.
+        let mut profile = Profile::default();
+        assert!(profile.validate_unix_socket_policy().is_ok());
+        let expected = if cfg!(seccomp_supported) {
+            UnixSocketConnectPolicy::DenySession
+        } else {
+            UnixSocketConnectPolicy::AllowAll
+        };
+        assert_eq!(profile.effective_unix_socket_connect_policy(), expected);
+        // MicroVm: host sockets are unreachable inside the VM, so a
+        // defaulted policy is an inert no-op, not a launch error.
+        profile.isolation = Isolation::MicroVm(MicroVmConfig {
+            image: ImageSource::Path(PathBuf::from("/unused")),
+            cpus: 1,
+            mem_mb: 128,
+            write_files: vec![],
+        });
+        assert!(profile.validate_unix_socket_policy().is_ok());
+        assert_eq!(
+            profile.effective_unix_socket_connect_policy(),
+            UnixSocketConnectPolicy::AllowAll
+        );
+    }
+
+    #[test]
+    fn explicit_deny_policy_fails_closed_where_unsupported() {
+        let mut profile = Profile::default();
+        for policy in [
+            UnixSocketConnectPolicy::DenySession,
+            UnixSocketConnectPolicy::DenyPrivileged,
+        ] {
+            profile.unix_socket_connect_policy = policy;
+            assert_eq!(
+                profile.validate_unix_socket_policy().is_ok(),
+                cfg!(seccomp_supported)
+            );
+            profile.isolation = Isolation::MicroVm(MicroVmConfig {
+                image: ImageSource::Path(PathBuf::from("/unused")),
+                cpus: 1,
+                mem_mb: 128,
+                write_files: vec![],
+            });
+            assert!(
+                profile.validate_unix_socket_policy().is_err(),
+                "explicit {policy:?} must refuse MicroVm, not no-op"
+            );
+            profile.isolation = Isolation::Process;
+        }
+    }
+
+    #[test]
+    fn session_socket_flag_is_subsumed_by_the_default() {
+        let mut profile = crate::Profile {
+            deny_user_session_sockets: true,
+            ..Default::default()
+        };
+        // Subsumed by the default policy: accepted everywhere, no-op.
+        assert!(profile.validate_unix_socket_policy().is_ok());
+        // Under the explicit opt-out there is no policy to attach to.
+        profile.unix_socket_connect_policy = UnixSocketConnectPolicy::AllowAll;
         assert!(profile.validate_unix_socket_policy().is_err());
     }
 

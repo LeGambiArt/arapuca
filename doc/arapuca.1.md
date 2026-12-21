@@ -84,6 +84,8 @@ preserved.
 
 **-\-pids** *N*
 :   Maximum number of PIDs (cgroups v2 on Linux, Job Objects on Windows).
+    Helpers count against the limit: when the unix socket connect
+    policy is enforced, the unotify supervisor occupies one slot.
 
 **-\-task-id** *NAME*
 :   Identifier for cgroup directory and audit events. Must match
@@ -131,6 +133,35 @@ preserved.
     interactive programs (shells, editors, TUI applications) that require
     a terminal. Requires stdin and stdout to be a terminal. The **TERM**
     environment variable is forwarded from the host (sanitized).
+
+**-\-deny-privileged-unix-sockets**
+:   Explicitly request the connect policy that denies privileged
+    daemon sockets (docker, podman system, containerd, CRI-O, dbus
+    system bus, libvirt, the systemd manager directory, LXD, snapd)
+    and the same-user session daemons. Where the backend cannot
+    enforce it (kernel < 5.9, Yama **ptrace_scope** >= 2 on plain
+    runs, missing wrapper binary), the launch fails closed instead
+    of degrading. Linux x86_64/aarch64 only.
+
+**-\-deny-user-session-sockets**
+:   Alias of **-\-deny-privileged-unix-sockets**.
+
+**-\-allow-user-session-sockets**
+:   Middle ground: keep the same-user session daemons (user bus,
+    **systemd --user**) reachable while the privileged daemon sockets
+    stay denied. Fails closed where the backend cannot enforce it.
+    Mutually exclusive with the **-\-deny-*-unix-sockets** flags and
+    with **-\-allow-unix-socket-connect**.
+
+**-\-unix-socket-deny-root** *PATH*
+:   Add a deny root for the unix socket connect policy: a connect is
+    denied when the peer's bound path equals the root or lies beneath
+    it. Merged with the built-in list. The path must be absolute and
+    must not contain **:** or **,**. Linux only.
+
+**-\-allow-unix-socket-connect**
+:   Disable the unix socket connect policy entirely (legacy behavior:
+    no **connect()** brokering).
 
 # ENVIRONMENT (internal wrapper)
 
@@ -214,6 +245,35 @@ They are not used by **arapuca run** (which uses CLI flags instead).
 ## Linux
 
 On Linux (kernel 5.13+), **arapuca** enforces:
+
+**Unix socket connect policy**
+:   **connect()** to pathname Unix sockets is not confined by Landlock,
+    seccomp, or network namespaces. The default policy therefore brokers
+    every **connect()** through a seccomp user-notify supervisor and
+    denies, with **EACCES**, the well-known privileged daemon sockets
+    (docker, podman system, containerd, CRI-O, dbus system bus,
+    libvirt, the systemd manager directory — which on systemd >= 257
+    also carries the varlink io.systemd.Manager socket — LXD, snapd)
+    and the same-user session daemons (/run/user/*uid*/bus and the
+    /run/user/*uid*/systemd/ manager directory). Rootless
+    daemon sockets and other ordinary sockets stay reachable.
+    Scope: pathname **connect(2)** of every socket type — a
+    datagram socket the target explicitly connects to is brokered
+    like any other; datagram **sendto**/**sendmsg** sends are not
+    intercepted. journald (/dev/log and its /run/systemd/journal
+    aliases) stays reachable by design: the deny list targets
+    manager channels, not the journal. Abstract-namespace sockets
+    and same-uid agent sockets outside the
+    deny roots (ssh-agent in /tmp/ssh-*, X11 in /tmp/.X11-unix, D-Bus
+    autolaunch in /tmp/dbus-*, the PulseAudio native socket) are not
+    covered — extend the list with **-\-unix-socket-deny-root**.
+    Requires kernel >= 5.9 (NOTIF_ADDFD) and a supervisor that can
+    inspect the target (Yama **ptrace_scope** 0-1 plain, 0-2 inside the
+    network-namespace modes). When the backend cannot enforce it, an
+    explicitly requested deny policy fails the launch; the platform
+    default degrades loudly (warning + audit skip) and the launch
+    continues without the policy. Opt out with
+    **-\-allow-unix-socket-connect**.
 
 **Landlock**
 :   Restricts filesystem access to the paths listed in

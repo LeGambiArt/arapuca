@@ -2465,12 +2465,16 @@ impl UnotifyConfig {
 ///
 /// Matched against the peer's bind()-time literal path
 /// (component-wise, after `/var/run/` → `/run/` alias
-/// normalization). `/run/user/<uid>/...` is deliberately absent:
-/// rootless daemon sockets (e.g. rootless podman) live there and
-/// must keep working. Unknown paths outside the roots remain
-/// reachable by design — the list is the allow-by-default tradeoff
-/// that keeps legitimate socket use working; operators extend it via
-/// `unix_socket_deny_roots`.
+/// normalization). Only the two same-user session daemon sockets
+/// (`/run/user/<uid>/bus`, `/run/user/<uid>/systemd/private`) are
+/// denied from under the user runtime dir — merged in launcher-side
+/// with the real uid — because `systemd-run --user` can start
+/// processes outside every arapuca layer. Everything else under
+/// `/run/user/<uid>/` stays reachable: rootless daemon sockets
+/// (e.g. rootless podman) must keep working. Unknown paths outside
+/// the roots remain reachable by design — the list is the
+/// allow-by-default tradeoff that keeps legitimate socket use
+/// working; operators extend it via `unix_socket_deny_roots`.
 pub fn builtin_unix_deny_roots() -> Vec<String> {
     [
         "/run/docker.sock",
@@ -2480,7 +2484,16 @@ pub fn builtin_unix_deny_roots() -> Vec<String> {
         "/run/crio",
         "/run/dbus",
         "/run/libvirt",
+        // The systemd manager's two channels: the private D-Bus
+        // socket and (systemd >= 257) the varlink Manager socket
+        // beside it — the varlink interface can start transient
+        // units, the same escape the private socket grants (verified
+        // on a systemd 263 host). Literals, not the whole
+        // /run/systemd tree: the journal sockets under
+        // /run/systemd/journal are runtime plumbing (/dev/log for
+        // syslog clients) and must stay reachable.
         "/run/systemd/private",
+        "/run/systemd/io.systemd.Manager",
         "/run/lxd",
         "/var/lib/lxd/unix.socket",
         // Snap LXD: the daemon binds under /var/snap, group lxd —
@@ -3786,6 +3799,31 @@ mod tests {
     }
 
     #[test]
+    fn deny_root_session_daemon_sockets_matched_when_merged() {
+        // The launcher merges the session roots into the list under
+        // the default policy: the bus socket and the whole user
+        // manager directory (private D-Bus socket plus the varlink
+        // Manager socket systemd >= 257 puts beside it) match;
+        // nothing else under the user runtime dir does.
+        let uid = 1000;
+        let mut r = builtin_unix_deny_roots();
+        r.push(format!("/run/user/{uid}/bus"));
+        r.push(format!("/run/user/{uid}/systemd"));
+        assert!(peer_denied(&format!("/run/user/{uid}/bus"), &r));
+        assert!(peer_denied(&format!("/run/user/{uid}/systemd/private"), &r));
+        assert!(peer_denied(
+            &format!("/run/user/{uid}/systemd/io.systemd.Manager"),
+            &r
+        ));
+        assert!(!peer_denied(
+            &format!("/run/user/{uid}/podman/podman.sock"),
+            &r
+        ));
+        assert!(!peer_denied(&format!("/run/user/{uid}/wayland-0"), &r));
+        assert!(!peer_denied(&format!("/run/user/{uid}/pulse/native"), &r));
+    }
+
+    #[test]
     fn deny_root_trailing_slash_tolerated() {
         let r = roots(&["/run/libvirt/"]);
         assert!(peer_denied("/run/libvirt/libvirt-sock", &r));
@@ -3815,6 +3853,7 @@ mod tests {
             "/run/libvirt/libvirt-sock",
             "/var/run/libvirt/libvirt-sock",
             "/run/systemd/private",
+            "/run/systemd/io.systemd.Manager",
             "/run/lxd/unix.socket",
             "/var/lib/lxd/unix.socket",
             "/run/snapd.socket",
@@ -3824,6 +3863,14 @@ mod tests {
         }
         // And must NOT deny the sanctioned rootless paths.
         assert!(!peer_denied("/run/user/1000/podman/podman.sock", &r));
+        // The journal plumbing under /run/systemd/journal stays
+        // reachable: syslog clients (Python SysLogHandler, Go
+        // log/syslog) connect() or sendto() to /dev/log's aliases
+        // there, and the deny list targets manager channels only.
+        assert!(!peer_denied("/run/systemd/journal/dev-log", &r));
+        assert!(!peer_denied("/run/systemd/journal/socket", &r));
+        assert!(!peer_denied("/run/systemd/journal/stdout", &r));
+        assert!(!peer_denied("/run/systemd/resolve/io.systemd.Resolve", &r));
     }
 
     // ─── UDS connect policy: BPF arch kill ───────────────────────

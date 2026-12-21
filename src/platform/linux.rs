@@ -115,8 +115,15 @@ impl Sandbox for Linux {
         // and filesystem paths are configured, wrap through it.
         let wrapper = Self::wrapper_path();
         let use_wrapper = wrapper.is_some();
-        let uds_policy_active = cfg.profile.unix_socket_connect_policy
-            == crate::profile::UnixSocketConnectPolicy::DenyPrivileged;
+        let uds_policy_active = matches!(
+            cfg.profile.effective_unix_socket_connect_policy(),
+            crate::profile::UnixSocketConnectPolicy::DenySession
+                | crate::profile::UnixSocketConnectPolicy::DenyPrivileged
+        );
+        // Explicitly requested deny policies fail closed everywhere
+        // below; a defaulted policy that cannot be enforced degrades
+        // loudly (warn + audit skip) like the namespace layers.
+        let uds_policy_explicit = cfg.profile.unix_socket_connect_policy_explicit();
         // Unotify spawn decision, made HERE because it selects the
         // command shape: when the supervisor is wanted and the
         // kernel supports it, the command spawns the arapuca binary
@@ -137,6 +144,15 @@ impl Sandbox for Linux {
         // the supervisor it spawns holds user-namespace capabilities:
         // availability must use the userns-direction probe (Yama
         // scopes 0-2), not the plain capless parent→child one.
+        // Only the --map-root-user launch shapes (netns, pidns, and
+        // the modes implying them) give the supervisor capabilities
+        // over the namespace: there, inspection works at Yama scopes
+        // 0-2 and only 3 denies. The standalone --userns shape uses
+        // --map-current-user, which is capless by design (no uid-0
+        // mapping; execve drops namespace capabilities), so Yama's
+        // capability bypass does not apply and the plain capless
+        // probes are the truth — including when a requested --userns
+        // fell back to unavailable and the launch proceeds plain.
         let userns_launch = cfg.profile.use_netns
             || cfg.profile.allow_network_listeners
             || cfg.network_proxy_socket.is_some()
@@ -148,10 +164,60 @@ impl Sandbox for Linux {
             crate::unotify::unotify_available()
         };
         // The connect policy additionally needs NOTIF_ADDFD
-        // (kernel >= 5.9) for socket delivery — audit-only features
-        // work without it and must not be refused for lacking it.
-        let unotify_supported =
-            unotify_available && (!uds_policy_active || crate::unotify::addfd_available());
+        // (kernel >= 5.9) for socket delivery; audit-only features
+        // work without it and must never be refused for lacking it.
+        // Selfexec launches enforce the policy from the trampoline,
+        // whose supervisor inspects its PARENT (child topology): the
+        // launcher must predict what the trampoline's own probe will
+        // find, or the trampoline fail-closes a launch the launcher
+        // predicted enforceable. The map-root-user shapes give the
+        // trampoline's supervisor capabilities over the namespace
+        // (only scope 3 denies); every other shape — plain launches,
+        // and the capless --map-current-user standalone userns — is
+        // probed with the real capless child-to-parent direction
+        // (Yama scopes 0-1), matching the trampoline's shape-blind
+        // runtime probe exactly.
+        let policy_backend_ok = unotify_available
+            && (!uds_policy_active || crate::unotify::addfd_available())
+            && (!uds_policy_active
+                || !crate::selfexec::selfexec_enabled()
+                || if userns_launch {
+                    crate::unotify::unotify_available_in_userns()
+                } else {
+                    crate::unotify::unotify_available_child_topology()
+                });
+        // A defaulted policy degrades loudly when the backend cannot
+        // enforce it here; an explicit request keeps failing closed
+        // (pinned-wrapper gate below, unotify_wants block later).
+        let uds_degraded =
+            uds_policy_active && !uds_policy_explicit && !(policy_backend_ok && use_wrapper);
+        let uds_enforced = uds_policy_active && !uds_degraded;
+        // The supervisor can still serve audit-only wants where the
+        // connect policy's backend cannot run (e.g. NOTIF_ADDFD
+        // missing on kernel 5.5-5.8): its availability requirement is
+        // the plain probe, not the policy's.
+        let unotify_supported = unotify_available && (!uds_enforced || policy_backend_ok);
+        if uds_degraded {
+            // stderr is the CLI's operator channel (no logger is
+            // initialized there); log::warn! covers embedders who
+            // install one.
+            let why = if use_wrapper {
+                "unotify supervisor unavailable (kernel < 5.9 or ptrace_scope \
+                 denies inspection)"
+            } else {
+                "no wrapper binary available"
+            };
+            log::warn!(
+                "unix socket connect policy: {why} — the platform default \
+                 is left unenforced; explicitly request the policy to \
+                 fail closed instead"
+            );
+            eprintln!(
+                "arapuca: unix socket connect policy: {why} — the platform \
+                 default is left unenforced; explicitly request the policy \
+                 (or pass unix_socket_connect_policy = AllowAll) to silence this"
+            );
+        }
         // Selfexec launches are pinned to the legacy child topology
         // (the wrapper forks its own supervisor): routing them into
         // supervisor mode would exec the consumer's own binary with
@@ -160,13 +226,11 @@ impl Sandbox for Linux {
         // unsandboxed. The selfexec path enforces the policy itself
         // (selfexec.rs probes the child-topology direction).
         let unotify_spawn = use_wrapper
-            && (audit_wants_early || uds_policy_active)
+            && (audit_wants_early || uds_enforced)
             && unotify_supported
             && !crate::selfexec::selfexec_enabled();
 
-        let pinned_wrapper = if (cfg.profile.deny_unix_sockets
-            || uds_policy_active
-            || unotify_spawn)
+        let pinned_wrapper = if (cfg.profile.deny_unix_sockets || uds_enforced || unotify_spawn)
             && !crate::selfexec::selfexec_enabled()
         {
             let path = wrapper.as_ref().ok_or_else(|| {
@@ -872,7 +936,7 @@ impl Sandbox for Linux {
         let audit_wants = (cfg.profile.audit_file_access || cfg.profile.audit_network)
             && use_wrapper
             && cfg!(feature = "serde");
-        let mut unotify_wants = audit_wants || (uds_policy_active && use_wrapper);
+        let mut unotify_wants = audit_wants || (uds_enforced && use_wrapper);
         // Availability was decided at routing time with the
         // direction-aware probe (scope 2 works under the netns
         // modes' user namespace; scopes 0/1 work plain; only 3
@@ -882,23 +946,40 @@ impl Sandbox for Linux {
         // spawnable (leaving a spawned supervisor with no config —
         // a dead run).
         if unotify_wants && !unotify_supported {
-            if uds_policy_active {
+            if uds_enforced {
                 return Err(Error::Process(
                     "unix socket connect policy requires seccomp \
                      user notification with NOTIF_ADDFD support \
-                     (kernel >= 5.9, ptrace access; Yama ptrace_scope=3 \
-                     denies it unconditionally); opt out with \
-                     --allow-unix-socket-connect (policy left unenforced)"
+                     (kernel >= 5.9, ptrace access; Yama ptrace_scope \
+                     >= 2 denies it on plain launches, scope 3 denies \
+                     it inside the namespace shapes); opt out with \
+                     --allow-unix-socket-connect (CLI) or \
+                     unix_socket_connect_policy = AllowAll (library/FFI) \
+                     — the policy is left unenforced"
                         .into(),
                 ));
             }
-            // Audit-only features keep the lenient skip.
-            log::warn!("unotify: not available on this kernel — skipping supervisor");
+            // Audit-only features keep the lenient skip; a defaulted
+            // connect policy degrades loudly here as well (the warn
+            // fired at routing time; the audit skip is emitted below).
+            if !uds_policy_active {
+                log::warn!("unotify: not available on this kernel — skipping supervisor");
+            }
             unotify_wants = false;
         }
         let mut unotify_audit_pipe = None;
         if unotify_wants {
-            let config_env = crate::env::unotify_env(&cfg.profile);
+            let config_env = if uds_degraded {
+                // Strip the UDS tokens so the wrapper/selfexec never
+                // see a policy the launcher decided not to enforce;
+                // audit tokens survive when audit features are on.
+                let mut stripped = cfg.profile.clone();
+                stripped.unix_socket_connect_policy =
+                    crate::profile::UnixSocketConnectPolicy::AllowAll;
+                crate::env::unotify_env(&stripped)
+            } else {
+                crate::env::unotify_env(&cfg.profile)
+            };
             if audit_wants {
                 let mut fds = [0i32; 2];
                 let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
@@ -912,7 +993,7 @@ impl Sandbox for Linux {
                         command.env(&kv.0, &kv.1);
                     }
                     unotify_audit_pipe = Some((fds[0], fds[1]));
-                } else if uds_policy_active {
+                } else if uds_enforced {
                     // Fail-closed: without the pipe the wrapper never
                     // forks the supervisor and the policy would be
                     // silently unenforced.
@@ -936,7 +1017,7 @@ impl Sandbox for Linux {
                 ctx.emit(AuditEvent::LayerApplied {
                     timestamp: ctx.timestamp(),
                     layer: SandboxLayer::UnotifySupervisor,
-                    detail: if uds_policy_active {
+                    detail: if uds_enforced {
                         Some(LayerDetail::Other("connect broker (UDS policy)".into()))
                     } else {
                         None
@@ -950,8 +1031,19 @@ impl Sandbox for Linux {
                 {
                     SkipReason::NotConfigured
                 } else if uds_policy_active && !use_wrapper {
-                    // Unreachable: validation above already failed.
+                    // A defaulted policy with no wrapper binary: the
+                    // loud degradation warned at routing time.
                     SkipReason::ComponentMissing("wrapper binary not available".into())
+                } else if uds_degraded {
+                    // A defaulted policy the supervisor cannot
+                    // enforce (kernel < 5.9 or ptrace_scope denies
+                    // inspection): loud degradation, not a failed
+                    // launch.
+                    SkipReason::ComponentMissing(
+                        "connect broker unavailable; defaulted unix socket \
+                         connect policy left unenforced"
+                            .into(),
+                    )
                 } else if !cfg!(feature = "serde") {
                     SkipReason::ComponentMissing(
                         "serde feature required for unotify audit parsing".into(),

@@ -1347,10 +1347,13 @@ pub unsafe extern "C" fn arapuca_profile_set_scope_signals(
 /// this, a sandboxed process can start user units that run outside
 /// every sandbox layer.
 ///
-/// Counts as an explicit deny-root configuration, so it requires the
-/// `DenyPrivileged` connect policy: a launch with this flag and the
-/// policy left at `AllowAll` fails validation rather than silently
-/// skipping the denial. Linux x86_64/aarch64 process isolation only.
+/// CLI parity: with the policy left at the platform default, setting
+/// this flag resolves to an explicitly requested full-deny policy
+/// (fail-closed where the backend cannot enforce it), exactly like
+/// --deny-user-session-sockets on the CLI. Under an explicitly set
+/// AllowAll or middle-ground policy the flag fails validation rather
+/// than silently overriding the operator's choice. Linux
+/// x86_64/aarch64 process isolation only.
 ///
 /// # Safety
 /// `profile` must be a valid pointer.
@@ -1361,16 +1364,31 @@ pub unsafe extern "C" fn arapuca_profile_set_deny_user_session_sockets(
 ) {
     if let Some(profile) = unsafe { profile.as_mut() } {
         if let Some(inner) = profile.inner.as_mut() {
+            // CLI parity: --deny-user-session-sockets is an explicit
+            // full-deny request (fail-closed where the backend cannot
+            // enforce it). An explicitly set AllowAll or middle-ground
+            // policy is left alone — the flag then fails validation
+            // rather than silently overriding the operator's choice.
+            if enabled
+                && inner.unix_socket_connect_policy
+                    == crate::profile::UnixSocketConnectPolicy::Default
+            {
+                inner.unix_socket_connect_policy =
+                    crate::profile::UnixSocketConnectPolicy::DenySession;
+            }
             inner.deny_user_session_sockets = enabled;
         }
     }
 }
 
 /// Set the Unix socket connect policy (Linux process isolation only).
-/// Pass `enabled = true` for `DenyPrivileged` (deny connects to
-/// privileged daemon sockets via the unotify connect broker), or
-/// `false` for `AllowAll` (legacy behavior). Unsupported
-/// `DenyPrivileged` requests fail at launch/application.
+/// Pass `enabled = true` for `DenySession` — an explicitly requested
+/// policy that denies connects to privileged daemon sockets AND the
+/// same-user session daemons (user bus, systemd --user) via the
+/// unotify connect broker, failing closed wherever it cannot be
+/// enforced — or `false` for `AllowAll` (the legacy opt-out; the
+/// platform default cannot be restored through this setter).
+/// Unsupported `true` requests fail at launch/application.
 ///
 /// # Safety
 /// `profile` must be a valid pointer.
@@ -1382,7 +1400,7 @@ pub unsafe extern "C" fn arapuca_profile_set_unix_socket_connect_policy(
     if let Some(profile) = unsafe { profile.as_mut() } {
         if let Some(inner) = profile.inner.as_mut() {
             inner.unix_socket_connect_policy = if enabled {
-                crate::profile::UnixSocketConnectPolicy::DenyPrivileged
+                crate::profile::UnixSocketConnectPolicy::DenySession
             } else {
                 crate::profile::UnixSocketConnectPolicy::AllowAll
             };
@@ -1524,8 +1542,9 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
     }
     #[cfg(seccomp_supported)]
     {
-        let block_dumpable_zero = inner.unix_socket_connect_policy
-            == crate::profile::UnixSocketConnectPolicy::DenyPrivileged;
+        // The unotify broker never runs in direct apply, so no
+        // supervisor needs the target dumpable: nothing to block.
+        let block_dumpable_zero = false;
         // Same shape as the wrapper: block cross-process resource
         // control when signal scoping is active; arapuca_apply has
         // no pidns, so no exclusion applies here.
@@ -1919,15 +1938,38 @@ mod tests {
     }
 
     #[test]
-    fn profile_set_deny_user_session_sockets_requires_policy() {
+    fn profile_set_deny_user_session_sockets_compat() {
         let p = arapuca_profile_new();
         assert!(!p.is_null());
         unsafe {
             arapuca_profile_set_deny_user_session_sockets(p, true);
             assert!((*p).inner.as_ref().unwrap().deny_user_session_sockets);
-            // The flag counts as an explicit deny-root configuration,
-            // so it must not be enforceable with the policy left at
-            // AllowAll: fail closed, not silently skip the denial.
+            // CLI parity: the flag is an explicit full-deny request
+            // (fail-closed where the backend cannot enforce it), not
+            // the silently-degrading platform default.
+            assert_eq!(
+                (*p).inner.as_ref().unwrap().unix_socket_connect_policy,
+                crate::profile::UnixSocketConnectPolicy::DenySession
+            );
+            #[cfg(seccomp_supported)]
+            assert!(
+                (*p).inner
+                    .as_ref()
+                    .unwrap()
+                    .validate_unix_socket_policy()
+                    .is_ok()
+            );
+            #[cfg(not(seccomp_supported))]
+            assert!(
+                (*p).inner
+                    .as_ref()
+                    .unwrap()
+                    .validate_unix_socket_policy()
+                    .is_err()
+            );
+            // Explicit AllowAll keeps the operator's choice: the flag
+            // then fails validation rather than overriding it.
+            arapuca_profile_set_unix_socket_connect_policy(p, false);
             let err = (*p)
                 .inner
                 .as_ref()

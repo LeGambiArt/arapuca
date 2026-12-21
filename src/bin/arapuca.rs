@@ -799,9 +799,12 @@ fn run_subcommand(args: &[String]) {
     let mut cwd: Option<PathBuf> = None;
     let mut seccomp_profile = arapuca::SeccompProfile::Strict;
     let mut deny_unix_sockets = false;
-    let mut unix_socket_connect_policy = arapuca::UnixSocketConnectPolicy::AllowAll;
+    let mut unix_socket_connect_policy = arapuca::UnixSocketConnectPolicy::Default;
     let mut unix_socket_deny_roots: Vec<PathBuf> = Vec::new();
     let mut deny_user_session_sockets = false;
+    let mut deny_privileged_sockets = false;
+    let mut allow_user_session_sockets = false;
+    let mut allow_unix_socket_connect = false;
     #[cfg(unix)]
     let mut tty = false;
     #[cfg(target_os = "linux")]
@@ -868,27 +871,17 @@ fn run_subcommand(args: &[String]) {
             eprintln!("                     SSL_CERT_FILE/CURL_CA_BUNDLE are not forwarded)");
             eprintln!("  --seccomp MODE     seccomp profile: strict (default) or baseline");
             eprintln!("  --no-unix-sockets  deny Unix sockets (Linux x86_64/aarch64 only)");
-            eprintln!(
-                "  --deny-privileged-unix-sockets  deny connect() to privileged daemon \
-                 sockets"
-            );
-            eprintln!(
-                "                     (docker, podman system, dbus, libvirt, ...; \
-                 Linux only)"
-            );
-            eprintln!(
-                "  --deny-user-session-sockets  also deny connect() to the \
-                 same-user session daemons (user bus, systemd --user; \
-                 requires --deny-privileged-unix-sockets)"
-            );
-            eprintln!(
-                "  --unix-socket-deny-root PATH   add a deny root for the unix \
-                 socket policy"
-            );
-            eprintln!(
-                "  --allow-unix-socket-connect    disable the unix socket connect \
-                 policy"
-            );
+            eprintln!("  --deny-privileged-unix-sockets  explicitly request the connect policy");
+            eprintln!("                     that denies privileged daemon and session sockets");
+            eprintln!("                     (fail-closed where the backend cannot enforce it)");
+            eprintln!("  --deny-user-session-sockets     alias of --deny-privileged-unix-sockets");
+            eprintln!("  --allow-user-session-sockets    middle ground: keep the same-user");
+            eprintln!("                     session daemons (user bus, systemd --user) reachable;");
+            eprintln!("                     privileged daemon sockets stay denied");
+            eprintln!("  --unix-socket-deny-root PATH   add a deny root for the unix");
+            eprintln!("                     socket policy");
+            eprintln!("  --allow-unix-socket-connect    disable the unix socket connect");
+            eprintln!("                     policy entirely");
             eprintln!("  --no-pid-ns        disable PID namespace isolation");
             eprintln!("  --lpac             run as a Less Privileged AppContainer (Windows only);");
             eprintln!(
@@ -1134,13 +1127,27 @@ fn run_subcommand(args: &[String]) {
                 deny_unix_sockets = true;
             }
             "--deny-privileged-unix-sockets" => {
-                unix_socket_connect_policy = arapuca::UnixSocketConnectPolicy::DenyPrivileged;
+                // Explicit request of the full deny policy: operators
+                // who ask for denial get fail-closed semantics where
+                // the backend cannot enforce it, never a silent
+                // downgrade to the (degrading) platform default.
+                unix_socket_connect_policy = arapuca::UnixSocketConnectPolicy::DenySession;
+                deny_privileged_sockets = true;
             }
             "--allow-unix-socket-connect" => {
                 unix_socket_connect_policy = arapuca::UnixSocketConnectPolicy::AllowAll;
+                allow_unix_socket_connect = true;
             }
             "--deny-user-session-sockets" => {
+                // Legacy spelling of the same explicit full-deny
+                // request; the session-socket field is subsumed by
+                // DenySession but stays set for the profile record.
+                unix_socket_connect_policy = arapuca::UnixSocketConnectPolicy::DenySession;
                 deny_user_session_sockets = true;
+            }
+            "--allow-user-session-sockets" => {
+                unix_socket_connect_policy = arapuca::UnixSocketConnectPolicy::DenyPrivileged;
+                allow_user_session_sockets = true;
             }
             "--unix-socket-deny-root" => {
                 i += 1;
@@ -1233,6 +1240,27 @@ fn run_subcommand(args: &[String]) {
     };
     if let Err(e) = cli_profile.validate_unix_socket_policy() {
         eprintln!("arapuca run: {e}");
+        std::process::exit(125);
+    }
+    if allow_user_session_sockets && allow_unix_socket_connect {
+        eprintln!(
+            "arapuca run: --allow-user-session-sockets is meaningless with \
+             --allow-unix-socket-connect"
+        );
+        std::process::exit(125);
+    }
+    if allow_user_session_sockets && (deny_privileged_sockets || deny_user_session_sockets) {
+        eprintln!(
+            "arapuca run: --allow-user-session-sockets is mutually exclusive with \
+             the --deny-*-unix-sockets flags (it re-allows what they deny)"
+        );
+        std::process::exit(125);
+    }
+    if allow_unix_socket_connect && (deny_privileged_sockets || deny_user_session_sockets) {
+        eprintln!(
+            "arapuca run: --allow-unix-socket-connect is mutually exclusive with \
+             the --deny-*-unix-sockets flags"
+        );
         std::process::exit(125);
     }
     if let Err(e) = cli_profile.validate_mach_lookup_services() {
