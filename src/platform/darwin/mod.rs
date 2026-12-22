@@ -113,6 +113,12 @@ impl Darwin {
                 // Read the process group's total RSS: forked children
                 // count against the limit too, and the kill below targets
                 // the whole group. `ps -g` prints one line per member.
+                // A missing or failing ps (SIP restrictions, PATH
+                // stripped in minimal environments) yields empty output,
+                // which would sum to 0 and read as "under limit"
+                // forever — the memory cap would be silently void. Skip
+                // the sample loudly instead: no new kill path, but the
+                // failure is visible in the log on every bad sample.
                 let output = Command::new("ps")
                     .args(["-o", "rss=", "-g", &pid.to_string()])
                     .stdout(Stdio::piped())
@@ -121,12 +127,35 @@ impl Darwin {
 
                 let rss_kb = match output {
                     Ok(out) => {
+                        if !out.status.success() {
+                            log::warn!(
+                                "darwin: memory monitor: ps exited with {} — \
+                                 skipping sample",
+                                out.status.code().unwrap_or(-1)
+                            );
+                            continue;
+                        }
                         let s = String::from_utf8_lossy(&out.stdout);
-                        s.lines()
+                        let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
+                        if lines.is_empty() {
+                            log::warn!(
+                                "darwin: memory monitor: ps produced no output — \
+                                 skipping sample"
+                            );
+                            continue;
+                        }
+                        lines
+                            .iter()
                             .filter_map(|l| l.trim().parse::<u64>().ok())
                             .sum::<u64>()
                     }
-                    Err(_) => continue,
+                    Err(e) => {
+                        log::warn!(
+                            "darwin: memory monitor: ps failed to start: {e} — \
+                             skipping sample"
+                        );
+                        continue;
+                    }
                 };
 
                 if rss_kb > limit_kb {
