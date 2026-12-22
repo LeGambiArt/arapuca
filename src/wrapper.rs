@@ -83,6 +83,112 @@ pub fn close_wrapper_exec_fd() -> crate::Result<()> {
     Ok(())
 }
 
+/// Whether `fd` is one end of a `socketpair(2)`: a connected
+/// AF_UNIX SOCK_STREAM socket whose peer address is unnamed. Used to
+/// validate the single descriptor the supervisor topology legitimately
+/// hands the wrapper, so a forged env var cannot exempt an arbitrary
+/// inherited socket from the deny-unix-sockets scan.
+#[cfg(unix)]
+pub fn is_socketpair_end(fd: i32) -> bool {
+    let mut ty: libc::c_int = 0;
+    let mut tlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt with live, correctly sized outputs. SO_TYPE
+    // reports the type the socket was created with. SO_DOMAIN is not
+    // used: it is absent from some libc bindings, and the peer
+    // address check below already proves the family.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            &mut ty as *mut _ as *mut libc::c_void,
+            &mut tlen,
+        )
+    };
+    if ret != 0 || ty != libc::SOCK_STREAM {
+        return false;
+    }
+    // A socketpair end has an EMPTY peer address: addrlen is exactly
+    // the family field, and the family is AF_UNIX. `sun_path[0] == 0`
+    // alone would also match a peer bound to an abstract name, which
+    // a socketpair end never has.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let mut alen = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: getpeername with a live, correctly sized sockaddr.
+    let ret =
+        unsafe { libc::getpeername(fd, &mut addr as *mut _ as *mut libc::sockaddr, &mut alen) };
+    ret == 0
+        && addr.sun_family == libc::AF_UNIX as libc::sa_family_t
+        && alen as usize == std::mem::size_of::<libc::sa_family_t>()
+}
+
+/// The object type a descriptor passed through the environment must
+/// have.
+///
+/// The launcher hands descriptor numbers to its fork children via
+/// `ARAPUCA_*_FD` variables. On the library path those are set by the
+/// launcher itself, but the variables are visible to any process that
+/// can execute the binary, and an unvalidated number aims `close`,
+/// `read`, `write` or `execve` at a descriptor of the caller's
+/// choosing. Validation is by object type, since that is the only
+/// property the kernel exposes without cooperation from whoever
+/// opened the descriptor.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvFdRole {
+    /// One end of an anonymous pipe: the launcher's audit, sync and
+    /// report channels.
+    Pipe,
+    /// One end of a `socketpair(2)`: the supervisor socket.
+    SocketPair,
+    /// A regular file pinned for `execve`: the wrapper binary.
+    RegularFile,
+}
+
+/// Read and validate a descriptor number from the environment.
+///
+/// Returns `Ok(None)` when the variable is unset — the feature behind
+/// it is optional. A variable that is set but does not parse, does not
+/// name an open descriptor, or names a descriptor whose type does not
+/// match `role` is a caller/launcher mismatch and fails closed: the
+/// alternative is acting on a descriptor chosen by whoever controlled
+/// the environment.
+#[cfg(unix)]
+pub fn env_fd(name: &str, role: EnvFdRole) -> crate::Result<Option<i32>> {
+    let raw = match std::env::var(name) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let fd: i32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| crate::Error::Validation(format!("invalid {name}: {raw:?}")))?;
+    if fd < 0 {
+        return Err(crate::Error::Validation(format!(
+            "{name} must name a descriptor, got {fd}"
+        )));
+    }
+    // SAFETY: fstat writing into a zeroed, correctly sized struct.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat with a valid pointer to the struct.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(crate::Error::Validation(format!(
+            "{name} ({fd}) is not an open descriptor"
+        )));
+    }
+    let matches = match role {
+        EnvFdRole::Pipe => (st.st_mode & libc::S_IFMT) == libc::S_IFIFO,
+        EnvFdRole::RegularFile => (st.st_mode & libc::S_IFMT) == libc::S_IFREG,
+        EnvFdRole::SocketPair => is_socketpair_end(fd),
+    };
+    if !matches {
+        return Err(crate::Error::Validation(format!(
+            "{name} ({fd}) does not hold the expected descriptor type"
+        )));
+    }
+    Ok(Some(fd))
+}
+
 /// Simple PATH lookup for a command name.
 pub fn which(cmd: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -285,6 +391,41 @@ pub fn override_resolv_conf() -> ResolvOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn env_fd_rejects_missing_and_wrong_role() {
+        // A pipe read end must pass the Pipe role, fail RegularFile,
+        // and a variable pointing at a non-descriptor must fail closed.
+        let mut fds = [0i32; 2];
+        // SAFETY: fds is a valid 2-element array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: close the write end so the read end's role is stable.
+        unsafe { libc::close(fds[1]) };
+        unsafe { std::env::set_var("ARAPUCA_TEST_ENV_FD", fds[0].to_string()) };
+        assert_eq!(
+            env_fd("ARAPUCA_TEST_ENV_FD", EnvFdRole::Pipe).unwrap(),
+            Some(fds[0])
+        );
+        assert!(env_fd("ARAPUCA_TEST_ENV_FD", EnvFdRole::RegularFile).is_err());
+        assert_eq!(
+            env_fd("ARAPUCA_TEST_ENV_FD_UNSET", EnvFdRole::Pipe).unwrap(),
+            None
+        );
+        unsafe { std::env::set_var("ARAPUCA_TEST_ENV_FD", "not-a-number") };
+        assert!(env_fd("ARAPUCA_TEST_ENV_FD", EnvFdRole::Pipe).is_err());
+        // A negative value names no descriptor and must fail closed.
+        unsafe { std::env::set_var("ARAPUCA_TEST_ENV_FD", "-1") };
+        assert!(env_fd("ARAPUCA_TEST_ENV_FD", EnvFdRole::Pipe).is_err());
+        // The descriptor is real but not open: closing it first makes
+        // the role check fail.
+        // SAFETY: fd from pipe above.
+        unsafe { libc::close(fds[0]) };
+        unsafe { std::env::set_var("ARAPUCA_TEST_ENV_FD", fds[0].to_string()) };
+        assert!(env_fd("ARAPUCA_TEST_ENV_FD", EnvFdRole::Pipe).is_err());
+        unsafe { std::env::remove_var("ARAPUCA_TEST_ENV_FD") };
+        unsafe { std::env::remove_var("ARAPUCA_TEST_ENV_FD_UNSET") };
+    }
 
     #[test]
     fn json_escape_plain() {
