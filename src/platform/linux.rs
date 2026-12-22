@@ -1903,13 +1903,22 @@ impl Sandbox for Linux {
 /// Read and validate audit events from the wrapper binary's pipe.
 ///
 /// The wrapper writes one JSON line per applied layer. We read until
-/// EOF (the wrapper closes the FD before execve) and validate that
-/// all expected layers were applied. Buffer bounded to 64 KiB to
-/// prevent OOM from a compromised wrapper.
+/// EOF (the wrapper closes the FD before execve) and validate the
+/// stream: a layer reporting failure, a truncated or errored stream,
+/// or the absence of a load-bearing layer's applied record all count
+/// as wrapper failure. Buffer bounded to 64 KiB to prevent OOM from a
+/// compromised wrapper.
+///
+/// This is honest evidence only against a trusted wrapper binary —
+/// a substituted wrapper writes syntactically valid lines, which is
+/// why the wrapper path is ownership-verified before spawn. Layers
+/// that legitimately report a non-applied status are whitelisted per
+/// layer below, so an honest skip never reads as a failure.
 fn validate_wrapper_audit(read_fd: RawFd) -> bool {
     const MAX_BUF: usize = 64 * 1024;
     let mut buf = vec![0u8; MAX_BUF];
     let mut total = 0;
+    let mut clean_eof = false;
 
     loop {
         // SAFETY: read_fd is a valid descriptor, buf is valid memory.
@@ -1921,6 +1930,7 @@ fn validate_wrapper_audit(read_fd: RawFd) -> bool {
             )
         };
         if n == 0 {
+            clean_eof = true;
             break;
         }
         if n < 0 {
@@ -1939,7 +1949,13 @@ fn validate_wrapper_audit(read_fd: RawFd) -> bool {
     }
 
     if total == 0 {
-        log::warn!("wrapper audit pipe: no events received (wrapper may have crashed)");
+        log::error!("wrapper audit pipe: no events received (wrapper crashed?)");
+        return true;
+    }
+    if !clean_eof {
+        // Mid-stream error or truncation: the text parsed below is
+        // partial, so absence of a failure line proves nothing.
+        log::error!("wrapper audit pipe: incomplete stream");
         return true;
     }
 
@@ -1958,7 +1974,8 @@ fn validate_wrapper_audit(read_fd: RawFd) -> bool {
         }
         if line.contains(r#""status":"degraded""#) {
             // Partial application (e.g. the resolv.conf read-only
-            // remount failing while the bind mount holds): not
+            // remount failing while the bind mount holds, or Landlock
+            // on a kernel ABI below the requested rights): not
             // launch-fatal, but the operator must see it.
             log::warn!(
                 "wrapper audit: partial layer application: {}",
@@ -1976,5 +1993,36 @@ fn validate_wrapper_audit(read_fd: RawFd) -> bool {
             );
         }
     }
+
+    // Presence assertion for the load-bearing layers, derived from
+    // this build's configuration. A wrapper that crashed after fork
+    // but before reporting, or one that never applied a layer this
+    // build requires, must not read as success. Whitelisted
+    // non-applied statuses per layer keep honest skips out of the
+    // failure set: Landlock degrades on old kernel ABIs, and seccomp
+    // reports skipped on architectures it was not compiled for.
+    let seccomp_ok: &[&str] = if cfg!(seccomp_supported) {
+        &["applied"]
+    } else {
+        &["skipped"]
+    };
+    let expected: &[(&str, &[&str])] = &[
+        ("Landlock", &["applied", "degraded"]),
+        ("Seccomp", seccomp_ok),
+        ("Rlimit", &["applied"]),
+    ];
+    for (layer, statuses) in expected {
+        let found = lines.iter().any(|l| {
+            l.contains(&format!("\"layer\":\"{layer}\""))
+                && statuses
+                    .iter()
+                    .any(|s| l.contains(&format!("\"status\":\"{s}\"")))
+        });
+        if !found {
+            log::error!("wrapper audit: no {statuses:?} record for {layer}");
+            has_failures = true;
+        }
+    }
+
     has_failures
 }
