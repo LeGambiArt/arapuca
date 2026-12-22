@@ -1520,3 +1520,31 @@ fn proxy_socket_exports_no_proxy_for_loopback() {
         );
     }
 }
+
+#[test]
+fn value_flag_rejects_swallowed_flag() {
+    // --task-id must not consume a following flag as its value: the
+    // charset allows hyphens, so the old parser silently dropped the
+    // denial and launched with the wrong policy.
+    let status = Command::new(arapuca_bin())
+        .args(["run", "--task-id", "--deny-network", "--", "/bin/true"])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(125));
+
+    // Same shape for the other string-valued flags.
+    for (flag, value) in [
+        ("--allow-host", "--deny-network"),
+        ("--allow-xpc", "--deny-network"),
+    ] {
+        let status = Command::new(arapuca_bin())
+            .args(["run", flag, value, "--", "/bin/true"])
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(125),
+            "{flag} must reject a dash-prefixed value"
+        );
+    }
+}
