@@ -115,7 +115,7 @@ fn full_lifecycle_event_sequence() {
 
     // No unknown event types (catches new variants silently absorbed by wildcard).
     assert!(
-        !names.iter().any(|n| *n == "Unknown"),
+        !names.contains(&"Unknown"),
         "unknown event type in sequence: {names:?}"
     );
 

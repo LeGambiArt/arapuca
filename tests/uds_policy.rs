@@ -85,6 +85,7 @@ fn run_with_base(base_args: &[&str], extra_args: &[&str], target: &str) -> std::
 }
 
 /// Exact entries of the uds_deny_roots part (roots are ':'-separated).
+#[cfg(all(target_os = "linux", seccomp_supported))]
 fn uds_roots(config: &str) -> Vec<&str> {
     config
         .split(',')
@@ -1985,12 +1986,10 @@ fn user_session_roots_present_under_the_default() {
     let systemd = format!("/run/user/{uid}/systemd");
     let roots = uds_roots(&v);
     assert!(
-        roots.iter().any(|r| *r == bus)
-            && roots.iter().any(|r| *r == systemd)
-            && roots.iter().any(|r| *r == "/run/docker.sock")
-            && roots
-                .iter()
-                .any(|r| *r == "/run/systemd/io.systemd.Manager"),
+        roots.contains(&bus.as_str())
+            && roots.contains(&systemd.as_str())
+            && roots.contains(&"/run/docker.sock")
+            && roots.contains(&"/run/systemd/io.systemd.Manager"),
         "the default must deny the bus, the user-manager directory \
          (varlink sibling included), and the builtin privileged roots: {v}"
     );
@@ -2005,7 +2004,7 @@ fn user_session_roots_present_under_the_default() {
     };
     let (_, v_root) = arapuca::env::unotify_env(&with_root).expect("config");
     assert!(
-        uds_roots(&v_root).iter().any(|r| *r == "/run/my-daemon"),
+        uds_roots(&v_root).contains(&"/run/my-daemon"),
         "operator roots must be present under the default policy: {v_root}"
     );
     let middle = arapuca::Profile {

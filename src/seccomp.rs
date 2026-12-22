@@ -1723,7 +1723,7 @@ mod tests {
     #[test]
     fn tier1_fspick_kills() {
         let (exited, sig) = run_in_filtered_child(|| {
-            let path = b"/\0".as_ptr();
+            let path = c"/".as_ptr();
             // SAFETY: syscall with valid args.
             unsafe { libc::syscall(libc::SYS_fspick, libc::AT_FDCWD, path, 0) };
         });
@@ -1734,7 +1734,7 @@ mod tests {
     #[test]
     fn tier2_execveat_empty_path_eperm() {
         let (exited, code) = run_in_filtered_child(|| {
-            let empty = b"\0".as_ptr();
+            let empty = c"".as_ptr();
             // SAFETY: syscall with AT_EMPTY_PATH flag.
             let ret = unsafe {
                 libc::syscall(
@@ -1994,7 +1994,7 @@ mod tests {
                 libc::syscall(
                     libc::SYS_execveat,
                     -1i32,
-                    b"\0".as_ptr(),
+                    c"".as_ptr(),
                     std::ptr::null::<*const libc::c_char>(),
                     std::ptr::null::<*const libc::c_char>(),
                     libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,

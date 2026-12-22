@@ -1225,7 +1225,7 @@ mod tests {
         assert!(first.memory_applied);
         assert!(first.path.is_some());
         let second = mgr.create("dup", &limits);
-        let err = second.err().expect("second create must EEXIST");
+        let err = second.expect_err("second create must EEXIST");
         let msg = err.to_string();
         assert!(msg.contains("name collision"), "got: {msg}");
         let _ = fs::remove_dir_all(&dir);

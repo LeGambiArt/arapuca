@@ -70,6 +70,7 @@ fmt-check:
 
 clippy:
 	cargo clippy -- -D warnings
+	cargo clippy --all-targets -- -D warnings
 	$(if $(FEATURES),cargo clippy --features $(FEATURES) -- -D warnings)
 ifeq ($(shell uname -s),Linux)
 	cargo clippy --features vm-agent --bin arapuca-agent -- -D warnings
