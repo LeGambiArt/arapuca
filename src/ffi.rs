@@ -60,10 +60,6 @@ pub struct ArapucaSandbox {
 /// Opaque launch config.
 pub struct ArapucaConfig {
     inner: Option<Config>,
-    /// Escape hatch for platforms with no OS-level confinement:
-    /// arapuca_launch refuses by default (the target would run with
-    /// zero isolation); set via arapuca_config_set_allow_unsupported_platform.
-    allow_unsupported_platform: bool,
 }
 
 /// Opaque process handle.
@@ -453,12 +449,13 @@ pub unsafe extern "C" fn arapuca_profile_set_dns_capture(
 /// Set micro-VM isolation on a profile with a distro image source.
 ///
 /// Records Isolation::MicroVm on the profile. NOTE: the C launch
-/// path dispatches through the platform backend and does not honor
-/// the isolation field — use the `arapuca microvm` CLI subcommand or
-/// the library API for VM launches. The field still participates in
-/// validation (an explicitly requested unix-socket deny policy on a
-/// MicroVm profile fails instead of silently dropping). Requires
-/// the `microvm` feature.
+/// path dispatches through the platform backend, which refuses
+/// MicroVm-tagged profiles rather than silently running a process
+/// sandbox — use the `arapuca vm run` CLI subcommand or the library
+/// API for VM launches. The field still participates in validation
+/// (an explicitly requested unix-socket deny policy on a MicroVm
+/// profile fails instead of silently dropping). Requires the
+/// `microvm` feature.
 ///
 /// # Safety
 /// `profile` and `distro`/`version` must be valid pointers.
@@ -636,7 +633,6 @@ pub extern "C" fn arapuca_config_new() -> *mut ArapucaConfig {
             audit_principal: None,
             audit_correlation_id: None,
         }),
-        allow_unsupported_platform: false,
     }))
 }
 
@@ -644,7 +640,10 @@ pub extern "C" fn arapuca_config_new() -> *mut ArapucaConfig {
 /// By default arapuca_launch REFUSES to run on such platforms (the
 /// target would execute with no isolation while audits claim a
 /// sandbox); set `allow = true` only when that trade-off is
-/// explicitly accepted. On Linux, macOS, and Windows this is a no-op.
+/// explicitly accepted. The flag rides on the config's profile, which
+/// the backend also checks, so it cannot be lost between the C
+/// wrapper and the library launch path. On Linux, macOS, and Windows
+/// this is a no-op.
 ///
 /// # Safety
 /// `config` must be a valid pointer.
@@ -653,8 +652,10 @@ pub unsafe extern "C" fn arapuca_config_set_allow_unsupported_platform(
     config: *mut ArapucaConfig,
     allow: bool,
 ) {
-    if let Some(config) = unsafe { config.as_mut() } {
-        config.allow_unsupported_platform = allow;
+    if let Some(config) = unsafe { config.as_mut() }
+        && let Some(inner) = config.inner.as_mut()
+    {
+        inner.profile.allow_unsupported_platform = allow;
     }
 }
 
@@ -1060,14 +1061,14 @@ pub unsafe extern "C" fn arapuca_launch(
     // arapuca_config_set_allow_unsupported_platform.
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        if let Err(e) = sandbox.available() {
-            if !cfg.allow_unsupported_platform {
-                set_error(&format!(
-                    "{e}; refusing to launch without confinement \
-                     (opt in with arapuca_config_set_allow_unsupported_platform)"
-                ));
-                return std::ptr::null_mut();
-            }
+        if let Err(e) = sandbox.available()
+            && !config.profile.allow_unsupported_platform
+        {
+            set_error(&format!(
+                "{e}; refusing to launch without confinement \
+                 (opt in with arapuca_config_set_allow_unsupported_platform)"
+            ));
+            return std::ptr::null_mut();
         }
     }
 
@@ -1556,8 +1557,21 @@ pub unsafe extern "C" fn arapuca_profile_add_mach_lookup_service(
 /// keep SysV. Workloads that manage child processes' resource limits
 /// through arapuca_apply will EPERM those calls. On architectures
 /// without seccomp support arapuca_apply installs nothing and returns
-/// success (consistent with the launch path, which gates only the
-/// unsupported-PLATFORM case).
+/// success.
+///
+/// Direct apply does NOT enforce the unix socket connect policy: it
+/// never creates the unotify supervisor that brokers connect(), so
+/// the platform default is not applied here. Explicitly configured
+/// deny roots (and the session-deny flag) are rejected instead of
+/// being silently skipped. The listener-mode Baseline downgrade is a
+/// launch-topology rule (the launcher creates the network namespace
+/// that makes it safe); direct apply keeps the requested seccomp
+/// tier because it creates no namespace.
+///
+/// On platforms with no OS-level sandbox backend at all, direct
+/// apply refuses unless the profile's allow_unsupported_platform is
+/// set (Rust callers only; the C API exposes no such setter for
+/// arapuca_apply).
 ///
 /// # Safety
 /// `profile` must be a valid pointer.
@@ -1572,6 +1586,19 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
         set_error("profile already freed");
         return -1;
     };
+
+    // Fail closed on platforms with no OS-level confinement: there is
+    // no backend here, so the call would otherwise report success
+    // after applying nothing. Rust callers can opt in via
+    // Profile::allow_unsupported_platform.
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    if !inner.allow_unsupported_platform {
+        set_error(
+            "platform has no OS-level sandbox; refusing to apply restrictions \
+             (set Profile::allow_unsupported_platform to accept zero confinement)",
+        );
+        return -1;
+    }
 
     if let Err(e) = crate::wrapper::validate_unix_socket_policy(inner, true) {
         set_error(&e.to_string());
@@ -1613,19 +1640,24 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
         // it).
         let block_cross_process_rc = true;
         let block_sysvipc = true;
-        // Same shared derivation as the launch path: with
-        // allow_network_listeners the effective tier is Baseline, and
-        // direct apply must install the filter the launch topology
-        // would — not the requested one.
-        let effective_profile = inner.effective_seccomp_profile();
+        // Direct apply creates no network namespace, so the
+        // launch-topology listener downgrade (allow_network_listeners
+        // -> Baseline) is NOT applicable here: with no netns to
+        // confine egress, Baseline would be a weaker filter than the
+        // caller asked for. The requested tier stays in force.
+        let requested_profile = inner.seccomp_profile.clone();
         if let Err(e) = crate::seccomp::apply(
-            &effective_profile,
+            &requested_profile,
             inner.deny_unix_sockets,
             block_dumpable_zero,
             inner.effective_deny_fs_metadata(),
             inner.effective_restrict_socket_domains(),
             block_cross_process_rc,
             block_sysvipc,
+            // Direct apply has no setsid guarantee: block the
+            // process-group selectors that would reach the
+            // embedder's own session.
+            true,
         ) {
             set_error(&format!("seccomp: {e}"));
             return -1;
@@ -2060,11 +2092,31 @@ mod tests {
         assert!(!c.is_null());
         unsafe {
             // Default: refuse zero confinement.
-            assert!(!(*c).allow_unsupported_platform);
+            assert!(
+                !(*c)
+                    .inner
+                    .as_ref()
+                    .unwrap()
+                    .profile
+                    .allow_unsupported_platform
+            );
             arapuca_config_set_allow_unsupported_platform(c, true);
-            assert!((*c).allow_unsupported_platform);
+            assert!(
+                (*c).inner
+                    .as_ref()
+                    .unwrap()
+                    .profile
+                    .allow_unsupported_platform
+            );
             arapuca_config_set_allow_unsupported_platform(c, false);
-            assert!(!(*c).allow_unsupported_platform);
+            assert!(
+                !(*c)
+                    .inner
+                    .as_ref()
+                    .unwrap()
+                    .profile
+                    .allow_unsupported_platform
+            );
             arapuca_config_free(c);
         }
     }

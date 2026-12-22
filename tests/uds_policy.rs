@@ -84,6 +84,16 @@ fn run_with_base(base_args: &[&str], extra_args: &[&str], target: &str) -> std::
     cmd.output().unwrap()
 }
 
+/// Exact entries of the uds_deny_roots part (roots are ':'-separated).
+fn uds_roots(config: &str) -> Vec<&str> {
+    config
+        .split(',')
+        .find_map(|p| p.strip_prefix("uds_deny_roots="))
+        .expect("uds_deny_roots part")
+        .split(':')
+        .collect()
+}
+
 /// A listener thread that accepts one connection (with a deadline —
 /// denied-connection tests must not hang on accept), echoes the data
 /// it receives, and reports what it saw.
@@ -219,6 +229,49 @@ print("DENY_OK")
     // socket is never connected on the deny path (ADDFD design).
     let (n, _) = listener.finish();
     assert_eq!(n, 0, "listener must not receive data on a denied connect");
+}
+
+#[cfg(all(target_os = "linux", seccomp_supported))]
+#[test]
+fn default_policy_enforces_custom_deny_root() {
+    // Operator roots are explicit security configuration: the
+    // default policy must merge them and enforce them (and on an
+    // incapable backend the launch must fail closed, not drop them).
+    if !netns_root_available() || !python3_available() {
+        eprintln!("skipping: requires unshare userns and python3");
+        return;
+    }
+    if yama_scope_is_absolute() {
+        eprintln!("skipping: yama ptrace_scope=3 denies the supervisor inspection");
+        return;
+    }
+    if !arapuca::unotify::unotify_available() || !arapuca::unotify::addfd_available() {
+        eprintln!("skipping: unotify/NOTIF_ADDFD unavailable");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut listener = EchoListener::spawn(dir.path(), "custom-denied.sock");
+    let script = format!(
+        r#"
+import socket, errno
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+rc = s.connect_ex({path:?})
+print("RC", rc)
+assert rc == errno.EACCES, rc
+print("CUSTOM_DENY_OK")
+"#,
+        path = listener.path.display().to_string()
+    );
+    let root = dir.path().display().to_string();
+    let out = run_with_base(&[], &["--unix-socket-deny-root", &root], &script);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("CUSTOM_DENY_OK"),
+        "the default policy must enforce an operator deny root: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (n, _) = listener.finish();
+    assert_eq!(n, 0, "the denied listener must see nothing");
 }
 
 #[test]
@@ -500,6 +553,11 @@ fn uds_policy_flag_validation() {
     // Deny roots merge with the default policy where it is
     // enforceable; elsewhere they fail validation (no policy to
     // attach to).
+    #[cfg(seccomp_supported)]
+    if !arapuca::unotify::unotify_available() || !arapuca::unotify::addfd_available() {
+        eprintln!("skipping: unotify/NOTIF_ADDFD unavailable");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().display().to_string();
     let out = Command::new(arapuca_bin())
@@ -513,9 +571,11 @@ fn uds_policy_flag_validation() {
         // both exit 0).
         assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
     } else {
+        // Explicit roots count as an explicit policy request, so
+        // they fail closed on non-seccomp platforms.
         assert_eq!(out.status.code(), Some(125), "stderr: {stderr}");
         assert!(
-            stderr.contains("unix_socket_deny_roots requires"),
+            stderr.contains("unix socket connect policy requires"),
             "{stderr}"
         );
     }
@@ -1538,11 +1598,19 @@ sys.exit(0)
 /// the window before that lands the filter answers with ENOSYS (no
 /// listener) — either way a connect to a REAL, reachable listener
 /// must not succeed.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", seccomp_supported))]
 #[test]
 fn uds_policy_supervisor_death_never_allows_connects() {
-    if yama_scope_is_absolute() {
-        eprintln!("skipping: yama ptrace_scope=3 denies the supervisor inspection");
+    if yama_scope() >= 2 {
+        eprintln!(
+            "skipping: plain supervisor topology needs yama ptrace_scope 0-1 \
+             (scope {} degrades the default policy)",
+            yama_scope()
+        );
+        return;
+    }
+    if !arapuca::unotify::unotify_available() || !arapuca::unotify::addfd_available() {
+        eprintln!("skipping: unotify/NOTIF_ADDFD unavailable");
         return;
     }
     if !python3_available() {
@@ -1550,27 +1618,52 @@ fn uds_policy_supervisor_death_never_allows_connects() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let mut listener = EchoListener::spawn(dir.path(), "post-mortem.sock");
+    let mut control = EchoListener::spawn(dir.path(), "control.sock");
+    let mut attack = EchoListener::spawn(dir.path(), "post-mortem.sock");
     // PLAIN launch (no namespace): the target's parent IS the
     // supervisor, so getppid() finds it; baseline seccomp keeps
-    // kill(2) of a same-uid process available.
+    // kill(2) of a same-uid process available. The forked grandchild
+    // inherits the seccomp filter but is reparented when the target
+    // dies, so it probes the listener-death path rather than dying
+    // with the target.
     let script = format!(
         r#"
-import os, socket, sys
+import os, socket, sys, time
+
+def connect(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    rc = s.connect_ex(path)
+    if rc == 0:
+        s.sendall(b"x")
+        assert s.recv(3) == b"ack"
+    s.close()
+    return rc
+
+# Positive control: the broker is live before the kill.
+assert connect({control:?}) == 0, "broker did not serve the control connect"
+print("CONTROL_OK", flush=True)
+
+pid = os.fork()
+if pid == 0:
+    # Escape the launcher's process-group sweep so the probe
+    # outlives the target and the supervisor.
+    os.setsid()
+    time.sleep(1.0)
+    denied = True
+    for _ in range(40):
+        if connect({attack:?}) == 0:
+            denied = False
+            break
+        time.sleep(0.05)
+    print("GRANDCHILD_DENIED" if denied else "GRANDCHILD_CONNECT_OK", flush=True)
+    os._exit(0)
+
 sup = os.getppid()
 os.kill(sup, 9)
-# PDEATHSIG is coming; whatever happens first, a connect must
-# never succeed.
-for _ in range(50):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    rc = s.connect_ex({path:?})
-    s.close()
-    if rc == 0:
-        print("CONNECT_OK", flush=True)
-        sys.exit(1)
-print("ALL_CONNECTS_FAILED", flush=True)
+os.waitpid(pid, 0)
 "#,
-        path = listener.path.display().to_string()
+        control = control.path.display().to_string(),
+        attack = attack.path.display().to_string()
     );
     let mut cmd = Command::new(arapuca_bin());
     let out = cmd
@@ -1581,14 +1674,25 @@ print("ALL_CONNECTS_FAILED", flush=True)
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !stdout.contains("CONNECT_OK"),
+        stdout.contains("CONTROL_OK"),
+        "the broker must serve the pre-kill control connect: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("GRANDCHILD_DENIED"),
         "a connect succeeded after the supervisor died: {stdout}\nstderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let (n, _) = listener.finish();
+    assert!(
+        !stdout.contains("GRANDCHILD_CONNECT_OK"),
+        "a connect succeeded after the supervisor died: {stdout}"
+    );
+    let (n, _) = control.finish();
+    assert_eq!(n, 1, "the control listener must see the pre-kill connect");
+    let (n, _) = attack.finish();
     assert_eq!(
         n, 0,
-        "the listener must never see a connection after supervisor death"
+        "the attack listener must never see a connection after supervisor death"
     );
 }
 
@@ -1790,7 +1894,7 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", seccomp_supported))]
 #[test]
 fn user_session_sockets_denied_by_default() {
     // systemd-run --user through /run/user/<uid>/bus starts a process
@@ -1803,6 +1907,10 @@ fn user_session_sockets_denied_by_default() {
     }
     if yama_scope_is_absolute() {
         eprintln!("skipping: yama ptrace_scope=3 denies the supervisor inspection");
+        return;
+    }
+    if !netns_root_available() {
+        eprintln!("skipping: requires user+network namespaces");
         return;
     }
     let uid = unsafe { libc::getuid() };
@@ -1832,10 +1940,8 @@ assert rc == errno.EACCES, rc
 print("SESSION_DENIED")
 "#
     );
-    // The platform default's effective policy, requested explicitly
-    // (the legacy spelling; fail-closed): both flags together are
-    // the full deny.
-    let out = run_with_policy(&["--deny-user-session-sockets"], &deny_script);
+    // Default flags — the platform default, no explicit policy flag.
+    let out = run_with_base(&[], &[], &deny_script);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && stdout.contains("SESSION_DENIED"),
@@ -1861,7 +1967,7 @@ print("SESSION_DENIED")
     drop(listener);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", seccomp_supported))]
 #[test]
 fn user_session_roots_present_under_the_default() {
     // Unit-level oracle for the session-daemon denial: the CLI test
@@ -1877,18 +1983,39 @@ fn user_session_roots_present_under_the_default() {
     let uid = unsafe { libc::getuid() };
     let bus = format!("/run/user/{uid}/bus");
     let systemd = format!("/run/user/{uid}/systemd");
+    let roots = uds_roots(&v);
     assert!(
-        v.contains(&bus) && v.contains(&systemd),
-        "the default must deny the bus and the whole user manager directory \
-         (private D-Bus socket and varlink Manager sibling): {v}"
+        roots.iter().any(|r| *r == bus)
+            && roots.iter().any(|r| *r == systemd)
+            && roots.iter().any(|r| *r == "/run/docker.sock")
+            && roots
+                .iter()
+                .any(|r| *r == "/run/systemd/io.systemd.Manager"),
+        "the default must deny the bus, the user-manager directory \
+         (varlink sibling included), and the builtin privileged roots: {v}"
+    );
+    assert!(
+        !roots.iter().any(|r| *r == format!("{systemd}/private")),
+        "the directory root must not degrade to the private socket: {v}"
+    );
+    // Operator roots merge into the default config too.
+    let with_root = arapuca::Profile {
+        unix_socket_deny_roots: vec![PathBuf::from("/run/my-daemon")],
+        ..base.clone()
+    };
+    let (_, v_root) = arapuca::env::unotify_env(&with_root).expect("config");
+    assert!(
+        uds_roots(&v_root).iter().any(|r| *r == "/run/my-daemon"),
+        "operator roots must be present under the default policy: {v_root}"
     );
     let middle = arapuca::Profile {
         unix_socket_connect_policy: arapuca::UnixSocketConnectPolicy::DenyPrivileged,
         ..base.clone()
     };
     let (_, v2) = arapuca::env::unotify_env(&middle).expect("config");
+    let roots2 = uds_roots(&v2);
     assert!(
-        !v2.contains(&bus),
+        !roots2.iter().any(|r| *r == bus) && !roots2.iter().any(|r| *r == systemd),
         "the middle ground must keep the session bus reachable: {v2}"
     );
     let legacy = arapuca::Profile {
@@ -1896,8 +2023,9 @@ fn user_session_roots_present_under_the_default() {
         ..middle.clone()
     };
     let (_, v3) = arapuca::env::unotify_env(&legacy).expect("config");
+    let roots3 = uds_roots(&v3);
     assert!(
-        v3.contains(&bus) && v3.contains(&systemd),
+        roots3.iter().any(|r| *r == bus) && roots3.iter().any(|r| *r == systemd),
         "the legacy opt-in must re-add both session roots: {v3}"
     );
 }

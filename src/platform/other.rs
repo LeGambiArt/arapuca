@@ -20,6 +20,16 @@ pub struct Other;
 
 impl Sandbox for Other {
     fn launch(&self, cfg: &Config, cmd: &str, args: &[&str]) -> crate::Result<Process> {
+        // Fail closed: this backend provides no OS-level confinement.
+        // The CLI and FFI set Profile::allow_unsupported_platform from
+        // their escape hatches; a library caller that leaves it false
+        // gets a refusal instead of a target that runs unconfined
+        // while the launch reports success.
+        if !cfg.profile.allow_unsupported_platform {
+            if let Err(e) = self.available() {
+                return Err(e);
+            }
+        }
         cfg.profile.validate_unix_socket_policy()?;
         if cfg.tty {
             return Err(crate::Error::Validation(

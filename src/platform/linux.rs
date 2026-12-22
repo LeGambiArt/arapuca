@@ -53,6 +53,19 @@ impl Linux {
 
 impl Sandbox for Linux {
     fn launch(&self, cfg: &Config, cmd: &str, args: &[&str]) -> crate::Result<Process> {
+        // The Linux backend is the process sandbox. A profile tagged
+        // for another isolation (e.g. MicroVm through the generic
+        // platform/FFI launch path) must not silently run as a
+        // process with the policy resolved for the requested
+        // backend — that would drop the default UDS policy among
+        // other things.
+        if !matches!(cfg.profile.isolation, crate::Isolation::Process) {
+            return Err(Error::Validation(
+                "the Linux process backend requires Isolation::Process; \
+                 launch MicroVm profiles through the MicroVm backend"
+                    .into(),
+            ));
+        }
         cfg.profile.validate_unix_socket_policy()?;
         cfg.profile.validate_userns()?;
         cfg.profile.validate_pidns()?;
@@ -137,13 +150,10 @@ impl Sandbox for Linux {
             && use_wrapper
             && cfg!(feature = "serde");
         // The supervisor runs inside the same unshare the wrapper
-        // gets: under a user namespace it holds capabilities, so
-        // inspection works at Yama scopes 0-2 (only 3 denies). A
-        // plain launch probes the capless parent→child direction.
-        // Every mode here launches under unshare --map-root-user, so
-        // the supervisor it spawns holds user-namespace capabilities:
-        // availability must use the userns-direction probe (Yama
-        // scopes 0-2), not the plain capless parent→child one.
+        // gets: in the --map-root-user launch shapes it holds
+        // capabilities over the namespace, so inspection works at
+        // Yama scopes 0-2 (only 3 denies); a plain launch probes the
+        // capless parent→child direction instead.
         // Only the --map-root-user launch shapes (netns, pidns, and
         // the modes implying them) give the supervisor capabilities
         // over the namespace: there, inspection works at Yama scopes
@@ -215,7 +225,10 @@ impl Sandbox for Linux {
             eprintln!(
                 "arapuca: unix socket connect policy: {why} — the platform \
                  default is left unenforced; explicitly request the policy \
-                 (or pass unix_socket_connect_policy = AllowAll) to silence this"
+                 to fail closed instead, or opt out with \
+                 --allow-unix-socket-connect (CLI) / \
+                 unix_socket_connect_policy = AllowAll (library/FFI) \
+                 to silence this"
             );
         }
         // Selfexec launches are pinned to the legacy child topology
@@ -1026,7 +1039,36 @@ impl Sandbox for Linux {
         }
 
         if let Some(ref ctx) = audit_ctx {
-            if unotify_wants {
+            // A defaulted policy the backend cannot enforce gets its
+            // own skip record even when an audit-only supervisor does
+            // run: the supervisor's presence must not read as the
+            // connect policy being enforced.
+            let uds_degraded_reason = || {
+                if uds_policy_active && !use_wrapper {
+                    SkipReason::ComponentMissing("wrapper binary not available".into())
+                } else {
+                    SkipReason::ComponentMissing(
+                        "connect broker unavailable; defaulted unix socket \
+                         connect policy left unenforced"
+                            .into(),
+                    )
+                }
+            };
+            if uds_degraded {
+                ctx.emit(AuditEvent::LayerSkipped {
+                    timestamp: ctx.timestamp(),
+                    layer: SandboxLayer::UnotifySupervisor,
+                    reason: uds_degraded_reason(),
+                })?;
+                skipped_layers.push(SandboxLayer::UnotifySupervisor);
+            }
+            // A degraded policy emits ONLY the skip record: listing
+            // the layer as applied alongside — even with an honest
+            // "audit-only" detail — makes SandboxReady read the
+            // connect broker as enforced for consumers keying on the
+            // layer lists. The audit-only supervisor itself needs no
+            // applied record; its events are its footprint.
+            if unotify_wants && !uds_degraded {
                 ctx.emit(AuditEvent::LayerApplied {
                     timestamp: ctx.timestamp(),
                     layer: SandboxLayer::UnotifySupervisor,
@@ -1037,26 +1079,14 @@ impl Sandbox for Linux {
                     },
                 })?;
                 applied_layers.push(SandboxLayer::UnotifySupervisor);
-            } else {
+            } else if !uds_degraded {
                 let reason = if !cfg.profile.audit_file_access
                     && !cfg.profile.audit_network
                     && !uds_policy_active
                 {
                     SkipReason::NotConfigured
                 } else if uds_policy_active && !use_wrapper {
-                    // A defaulted policy with no wrapper binary: the
-                    // loud degradation warned at routing time.
                     SkipReason::ComponentMissing("wrapper binary not available".into())
-                } else if uds_degraded {
-                    // A defaulted policy the supervisor cannot
-                    // enforce (kernel < 5.9 or ptrace_scope denies
-                    // inspection): loud degradation, not a failed
-                    // launch.
-                    SkipReason::ComponentMissing(
-                        "connect broker unavailable; defaulted unix socket \
-                         connect policy left unenforced"
-                            .into(),
-                    )
                 } else if !cfg!(feature = "serde") {
                     SkipReason::ComponentMissing(
                         "serde feature required for unotify audit parsing".into(),

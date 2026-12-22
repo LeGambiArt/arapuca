@@ -21,6 +21,15 @@ fn python3_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn netns_available() -> bool {
+    Command::new("unshare")
+        .args(["--user", "--net", "--map-root-user", "--", "/bin/true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn run_target(extra_args: &[&str], script: &str, target_pid: u32) -> std::process::Output {
     let mut cmd = Command::new(arapuca_bin());
     cmd.args(["run"])
@@ -146,7 +155,9 @@ else:
     // child's nonzero pid) must keep working — the child probe is
     // what discriminates the gate states: with the block wrongly
     // installed it would EPERM.
-    let self_script = r#"
+    let pidns_probe = netns_available() && ctypes_import_survives(&["--deny-network"]);
+    if pidns_probe {
+        let self_script = r#"
 import ctypes, resource, os
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prlimit64.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
@@ -167,13 +178,21 @@ os.kill(pid, 9)
 os.waitpid(pid, 0)
 print("CHILD_PRLIMIT_OK" if ok else f"CHILD_PRLIMIT_EPERM_{errno}")
 "#;
-    let pidns = run_target(&["--deny-network"], self_script, 0);
-    let stdout = String::from_utf8_lossy(&pidns.stdout);
-    assert!(
-        pidns.status.success()
-            && stdout.contains("SELF_PRLIMIT_OK")
-            && stdout.contains("CHILD_PRLIMIT_OK"),
-        "pidns run must keep self and child prlimit64 legal: {stdout}\nstderr: {}",
-        String::from_utf8_lossy(&pidns.stderr)
-    );
+        let pidns = run_target(&["--deny-network"], self_script, 0);
+        let stdout = String::from_utf8_lossy(&pidns.stdout);
+        assert!(
+            pidns.status.success()
+                && stdout.contains("SELF_PRLIMIT_OK")
+                && stdout.contains("CHILD_PRLIMIT_OK"),
+            "pidns run must keep self and child prlimit64 legal: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&pidns.stderr)
+        );
+    } else if netns_available() {
+        eprintln!(
+            "skipping pidns arm: python3's ctypes import dies under the \
+             strict tier (libffi >= 3.5 memfd_create)"
+        );
+    } else {
+        eprintln!("skipping pidns arm: requires user/net namespaces");
+    }
 }
