@@ -107,14 +107,21 @@ pub fn loopback_up() -> io::Result<()> {
         tv_sec: 3,
         tv_usec: 0,
     };
-    unsafe {
+    // Without the receive timeout the recv() below can block
+    // indefinitely in exactly the nested-namespace cases the
+    // timeout exists for, so a failed setsockopt must surface now
+    // rather than as a hang.
+    let rc = unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_RCVTIMEO,
             &tv as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-        );
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
     }
 
     let mut resp = std::mem::MaybeUninit::<Response>::uninit();
@@ -454,11 +461,16 @@ pub fn fork_bridge(
                 }
             }
             _ => {
-                // DNS-only mode: signal readiness and block.
-                unsafe {
-                    libc::write(pipe_write, [1u8].as_ptr().cast(), 1);
-                    libc::close(pipe_write);
+                // DNS-only mode: signal readiness and block. A failed
+                // readiness write must not degrade into an opaque
+                // 5-second parent-side timeout — report and exit so
+                // the parent sees the real cause.
+                let written = unsafe { libc::write(pipe_write, [1u8].as_ptr().cast(), 1) };
+                if written < 0 {
+                    child_stderr("bridge: dns-only readiness write failed\n");
+                    unsafe { libc::_exit(1) };
                 }
+                unsafe { libc::close(pipe_write) };
                 loop {
                     std::thread::park();
                 }
