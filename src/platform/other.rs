@@ -149,6 +149,9 @@ impl Sandbox for Other {
         super::fd::validate_extra_fds(&cfg.extra_fds, cfg)?;
         let mut fds_to_inherit = std::mem::ManuallyDrop::new(cfg.extra_fds.clone());
         let target_window_len = fds_to_inherit.len();
+        // Captured before the fork: the sweep's blind loop needs the
+        // pre-lowering bound.
+        let nofile_bound = super::fd::current_nofile_bound();
 
         // SAFETY: pre_exec runs between fork and exec. Only async-signal-safe
         // functions are used (setsid, fcntl, dup2, close). ManuallyDrop
@@ -158,6 +161,12 @@ impl Sandbox for Other {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // This path provides no OS isolation, but descriptor
+                // hygiene is independent of the other layers: without
+                // this sweep a caller-held non-CLOEXEC descriptor
+                // reaches the target. remap_fds re-clears the extra-fd
+                // window afterwards.
+                super::fd::mark_inherited_cloexec(nofile_bound);
                 if !fds_to_inherit.is_empty() {
                     super::fd::remap_fds(&mut fds_to_inherit)?;
                 }

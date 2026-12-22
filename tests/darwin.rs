@@ -629,3 +629,96 @@ fn seatbelt_env_dangerous_vars_stripped() {
     assert!(!has("LD_PRELOAD"), "LD_* should be stripped");
     assert!(has("SAFE_VAR"), "safe vars should pass through");
 }
+
+// ── FD inheritance oracles ─────────────────────────────────────
+
+/// The sweep must keep a caller-held descriptor without CLOEXEC out
+/// of the target: the launch chain marks everything above the extra-fd
+/// window and the first exec disposes of the marks.
+#[test]
+fn seatbelt_caller_fd_does_not_leak() {
+    let (_stdout_r, stdout_w) = pipe_pair();
+    let (_stderr_r, stderr_w) = pipe_pair();
+
+    // A non-CLOEXEC pipe read end (libc::pipe does not set the flag):
+    // exactly the shape the sweep exists to contain. The number is
+    // whatever the table gave us and stays open here for the whole
+    // test, so no concurrent test can take it.
+    let (probe_fd, write_fd) = {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    };
+    // Stage a line so an inherited read end would return immediately
+    // (a bare byte would make `read` block on the missing newline).
+    assert_eq!(
+        unsafe { libc::write(write_fd, b"X\n".as_ptr().cast(), 2) },
+        2
+    );
+
+    let mut cfg = base_config("darwin-fd-leak");
+    cfg.stdout = Some(stdout_w.as_raw_fd());
+    cfg.stderr = Some(stderr_w.as_raw_fd());
+    cfg.profile.read_paths = vec!["/dev".into()];
+
+    let sb = new().unwrap();
+    let cmd = format!("if read x < /dev/fd/{probe_fd} 2>/dev/null; then exit 42; fi; exit 0");
+    let mut proc = sb.launch(&cfg, "/bin/sh", &["-c", &cmd]).unwrap();
+
+    drop(stdout_w);
+    drop(stderr_w);
+    // EOF on the probe pipe: had it leaked, `read` would return the
+    // staged line and exit 42 instead of blocking forever.
+    unsafe { libc::close(write_fd) };
+
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+
+    unsafe { libc::close(probe_fd) };
+
+    assert!(status.success(), "caller fd must not reach the target");
+}
+
+/// The positive direction: a descriptor listed in extra_fds must
+/// arrive (at fd 3, the base of the remap window) and be readable.
+#[test]
+fn seatbelt_extra_fd_arrives() {
+    let (_stdout_r, stdout_w) = pipe_pair();
+    let (_stderr_r, stderr_w) = pipe_pair();
+
+    // The pipe read end as returned, outside the remap window for any
+    // plausible table layout here (the harness holds the stdio pipes
+    // open, so the numbers are above 4); remap_fds must move it into
+    // place at fd 3 regardless of where it starts.
+    let (source_fd, write_fd) = {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        (fds[0], fds[1])
+    };
+    assert_eq!(
+        unsafe { libc::write(write_fd, b"Y\n".as_ptr().cast(), 2) },
+        2
+    );
+
+    let mut cfg = base_config("darwin-fd-extra");
+    cfg.stdout = Some(stdout_w.as_raw_fd());
+    cfg.stderr = Some(stderr_w.as_raw_fd());
+    cfg.extra_fds = vec![source_fd];
+    cfg.profile.read_paths = vec!["/dev".into()];
+
+    let sb = new().unwrap();
+    let cmd = "if read x < /dev/fd/3; then exit 0; fi; exit 42";
+    let mut proc = sb.launch(&cfg, "/bin/sh", &["-c", cmd]).unwrap();
+
+    drop(stdout_w);
+    drop(stderr_w);
+    // EOF so `read` returns the staged line instead of blocking.
+    unsafe { libc::close(write_fd) };
+
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+
+    unsafe { libc::close(source_fd) };
+
+    assert!(status.success(), "extra fd should arrive at fd 3");
+}

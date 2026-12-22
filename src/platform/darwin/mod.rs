@@ -677,6 +677,9 @@ impl Sandbox for Darwin {
         // Capture the remap-window size before the Vec moves into the
         // pre_exec closure; the reservation below needs it.
         let target_window_len = fds_to_inherit.len();
+        // Captured before the fork: the sweep's blind loop needs the
+        // pre-lowering bound.
+        let nofile_bound = super::fd::current_nofile_bound();
         // SAFETY: pre_exec runs between fork and exec. Only async-signal-safe
         // functions are used (setsid, fcntl, dup2, close, ioctl).
         // ManuallyDrop prevents free() on the Vec in the child process.
@@ -685,6 +688,14 @@ impl Sandbox for Darwin {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+
+                // Descriptors the caller holds without CLOEXEC would
+                // otherwise reach the target. The chain has up to three
+                // execs (wrapper, sandbox-exec, target) but the marks
+                // fire at this first one, so marking here covers the
+                // whole chain. remap_fds re-clears the extra-fd window
+                // and the PTY slave is dup2'd onto stdio below.
+                super::fd::mark_inherited_cloexec(nofile_bound);
 
                 // Evacuate PTY slave FD above the remap ceiling if it
                 // falls in [3, 3+N) — MUST happen before remap_fds.
