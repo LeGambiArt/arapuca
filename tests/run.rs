@@ -386,6 +386,18 @@ fn resource_limits_flag_accepted() {
 
 // ─── Error handling tests ────────────────────────────────────
 
+/// The zero-confinement escape hatch parses everywhere and is inert
+/// on platforms with a real sandbox backend (and load-bearing only
+/// where the launch would otherwise be refused).
+#[test]
+fn unsupported_platform_flag_accepted() {
+    let status = Command::new(arapuca_bin())
+        .args(["run", "--i-know-its-unsupported", "--", "/bin/true"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[test]
 fn unknown_flag_exits_125() {
     let status = Command::new(arapuca_bin())

@@ -858,6 +858,7 @@ fn run_subcommand(args: &[String]) {
     let mut mach_lookup_services: Vec<String> = Vec::new();
     let mut allow_network_listeners = false;
     let mut lpac = false;
+    let mut i_know_its_unsupported = false;
 
     // Find -- separator.
     let sep_pos = args.iter().position(|a| a == "--");
@@ -918,6 +919,8 @@ fn run_subcommand(args: &[String]) {
                 "                     may break binaries that need registry/DLL access outside"
             );
             eprintln!("                     the LPAC allowlist");
+            eprintln!("  --i-know-its-unsupported  accept zero confinement on platforms without");
+            eprintln!("                     an OS-level sandbox (otherwise the launch is refused)");
             eprintln!(
                 "  --allow-keychain   allow macOS Keychain access; sets HOME to your \
                  home dir (macOS only)"
@@ -1196,6 +1199,12 @@ fn run_subcommand(args: &[String]) {
                 lpac = true;
                 #[cfg(not(windows))]
                 eprintln!("arapuca run: --lpac is Windows-only; ignored on this platform");
+            }
+            "--i-know-its-unsupported" => {
+                // Escape hatch for platforms without OS-level confinement;
+                // parsed everywhere, load-bearing only where the launch
+                // would otherwise be refused.
+                i_know_its_unsupported = true;
             }
             "--audit-files" => {
                 audit_files = true;
@@ -1506,6 +1515,24 @@ fn run_subcommand(args: &[String]) {
         eprintln!("arapuca run: sandbox init: {e}");
         std::process::exit(125);
     });
+
+    // Fail closed on platforms with no OS-level confinement: the
+    // target would run completely unisolated while the run reports a
+    // sandbox. Operators who accept that can opt in with the flag.
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    if let Err(e) = sandbox.available() {
+        if !i_know_its_unsupported {
+            eprintln!("arapuca run: {e}");
+            eprintln!(
+                "arapuca run: refusing to launch without confinement; \
+                 pass --i-know-its-unsupported to accept it"
+            );
+            std::process::exit(125);
+        }
+        eprintln!("arapuca run: warning: {e}");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let _ = i_know_its_unsupported;
 
     let cmd = &cmd_args[0];
     let cmd_rest: Vec<&str> = cmd_args[1..].iter().map(|s| s.as_str()).collect();
