@@ -696,18 +696,25 @@ fn main() {
                                     }
                                     _ => "did not take over the listener fd within 5s",
                                 };
-                                if policy_active {
-                                    eprintln!("arapuca: unotify supervisor {why}");
-                                    eprintln!(
-                                        "arapuca: refusing to run without the unix \
-                                         socket connect policy enforced"
-                                    );
-                                    unsafe {
-                                        libc::close(sp_fd);
-                                        libc::_exit(125);
-                                    }
-                                }
+                                // A supervisor that never took over
+                                // leaves the just-installed USER_NOTIF
+                                // filter orphaned: the wrapper's own
+                                // execve would then block forever in
+                                // seccomp_do_user_notification with no
+                                // listener to answer — a silent hang of
+                                // the whole launch. Fail closed in every
+                                // mode: the audit features are lost
+                                // either way, and a hang is strictly
+                                // worse than a diagnosable exit.
                                 eprintln!("arapuca: unotify supervisor {why}");
+                                eprintln!(
+                                    "arapuca: refusing to continue with an \
+                                     orphaned syscall filter"
+                                );
+                                unsafe {
+                                    libc::close(sp_fd);
+                                    libc::_exit(125);
+                                }
                             }
                         }
                         // Keep listener_fd open — supervisor duplicated

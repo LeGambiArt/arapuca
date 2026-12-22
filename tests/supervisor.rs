@@ -1202,3 +1202,64 @@ fn pid_alive_does_not_count_zombies() {
     let mut status = 0i32;
     unsafe { libc::waitpid(pid, &mut status, 0) };
 }
+
+#[test]
+fn stalled_handover_fails_closed_without_hanging() {
+    // Wrapper-level oracle for the audit-only degraded shape. The
+    // wrapper installs a USER_NOTIF filter for file-access auditing
+    // and hands the listener fd to the supervisor socket; a peer that
+    // never acks used to leave it warning and continuing — its own
+    // execve then blocked forever in seccomp_do_user_notification,
+    // hanging the whole launch. Invoking the wrapper directly with a
+    // socketpair nobody services reproduces that window
+    // deterministically: it must exit 125 after the ack timeout
+    // instead of wedging.
+    if !arapuca::unotify::unotify_available() || !arapuca::unotify::addfd_available() {
+        eprintln!("skipping: unotify/NOTIF_ADDFD unavailable");
+        return;
+    }
+    let mut fds = [0i32; 2];
+    // SAFETY: socketpair with a zeroed sockaddr_un and length.
+    assert_eq!(
+        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr(),) },
+        0
+    );
+    let (held_end, wrapper_end) = (fds[0], fds[1]);
+
+    let mut cmd = Command::new(arapuca_bin());
+    cmd.env_clear()
+        .env("ARAPUCA_WRAPPER", "1")
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_SECCOMP_PROFILE", "baseline")
+        .env("ARAPUCA_UNOTIFY_CONFIG", "file")
+        .env("ARAPUCA_UNOTIFY_SP_FD", wrapper_end.to_string())
+        .args(["--", "/bin/true"]);
+
+    let start = Instant::now();
+    let mut child = cmd.spawn().expect("spawn wrapper");
+    let status = loop {
+        match child.try_wait().expect("wait wrapper") {
+            Some(s) => break s,
+            None => {
+                if Instant::now() - start > Duration::from_secs(20) {
+                    // SAFETY: positive pid, our child only.
+                    unsafe {
+                        libc::kill(child.id() as i32, libc::SIGKILL);
+                    }
+                    panic!("wrapper wedged on an unacked handover");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    // SAFETY: descriptors created above; the wrapper's end leaks into
+    // it and dies with it, the held end is ours to close.
+    unsafe {
+        libc::close(held_end);
+    }
+    assert_eq!(
+        status.code(),
+        Some(125),
+        "unacked handover must fail closed, not continue"
+    );
+}
