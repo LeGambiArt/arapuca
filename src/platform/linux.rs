@@ -415,7 +415,7 @@ impl Sandbox for Linux {
         // state is moved into Process.
         struct ConnectProxyGuard {
             pid: Option<i32>,
-            pidfd: Option<i32>,
+            pidfd: Option<std::os::fd::OwnedFd>,
             socket: Option<std::path::PathBuf>,
         }
         impl ConnectProxyGuard {
@@ -427,7 +427,7 @@ impl Sandbox for Linux {
         }
         impl Drop for ConnectProxyGuard {
             fn drop(&mut self) {
-                crate::bridge::cleanup_connect_proxy(self.pid, self.pidfd, &self.socket);
+                crate::bridge::cleanup_connect_proxy(self.pid, self.pidfd.take(), &self.socket);
             }
         }
 
@@ -436,7 +436,7 @@ impl Sandbox for Linux {
                 crate::bridge::fork_connect_proxy(&cfg.allowed_hosts, cfg.profile.seccomp_debug)?;
             ConnectProxyGuard {
                 pid: Some(pid),
-                pidfd: Some(pidfd),
+                pidfd,
                 socket: Some(sock),
             }
         } else {
@@ -448,7 +448,7 @@ impl Sandbox for Linux {
         };
 
         let connect_proxy_pid_local = connect_proxy_guard.pid;
-        let connect_proxy_pidfd_local = connect_proxy_guard.pidfd;
+        let connect_proxy_pidfd_local = connect_proxy_guard.pidfd.take();
         let connect_proxy_socket_local = connect_proxy_guard.socket.clone();
 
         // Effective proxy socket: prefer the newly forked proxy; fall
