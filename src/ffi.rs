@@ -1457,6 +1457,49 @@ pub unsafe extern "C" fn arapuca_profile_set_unix_socket_connect_policy(
     }
 }
 
+/// Keep the same-user session daemons reachable while still denying
+/// the privileged daemon sockets — the C equivalent of the CLI's
+/// `--allow-user-session-sockets` middle ground.
+///
+/// `enabled = true` resolves the policy to `DenyPrivileged` (whether
+/// it was the platform default or an explicitly requested
+/// `DenySession`), so the privileged roots stay denied and the
+/// session roots are left out. It is mutually exclusive with
+/// `arapuca_profile_set_deny_user_session_sockets(..., true)` and
+/// with `arapuca_profile_set_unix_socket_connect_policy(p, false)`
+/// (AllowAll): those combinations fail validation, matching the CLI
+/// flag-interplay rules. `enabled = false` clears the middle-ground
+/// request; it does not restore a previous policy, so use
+/// `arapuca_profile_set_unix_socket_connect_policy` for that.
+///
+/// # Safety
+/// `profile` must be a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arapuca_profile_set_allow_user_session_sockets(
+    profile: *mut ArapucaProfile,
+    enabled: bool,
+) {
+    if let Some(profile) = unsafe { profile.as_mut() } {
+        if let Some(inner) = profile.inner.as_mut() {
+            inner.allow_user_session_sockets = enabled;
+            if enabled {
+                // Mirror the CLI flag, which sets the middle-ground
+                // policy explicitly. Leave AllowAll alone: the
+                // combination is rejected by validation rather than
+                // silently overriding the operator's opt-out.
+                match inner.unix_socket_connect_policy {
+                    crate::profile::UnixSocketConnectPolicy::Default
+                    | crate::profile::UnixSocketConnectPolicy::DenySession => {
+                        inner.unix_socket_connect_policy =
+                            crate::profile::UnixSocketConnectPolicy::DenyPrivileged;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Add a deny root for the Unix socket connect policy (merged with
 /// the built-in list). The path must be absolute and must not
 /// contain `:` or `,`; invalid paths fail at launch/application.
@@ -1548,16 +1591,16 @@ pub unsafe extern "C" fn arapuca_profile_add_mach_lookup_service(
 /// work. FD scanning cannot establish their absence; use fresh-exec launch
 /// when these preconditions cannot be guaranteed.
 ///
-/// Direct apply installs two hardcoded seccomp blocks that the launch
-/// topology derives from its namespaces (there are none here, so both
-/// install wherever seccomp is supported): cross-process resource
-/// control (prlimit64/setpriority/sched_*/ioprio_set with a pid
-/// argument other than 0) in BOTH seccomp profiles, and the SysV IPC
-/// syscall set (shm*/sem*/msg*) under Strict only — Baseline embedders
-/// keep SysV. Workloads that manage child processes' resource limits
-/// through arapuca_apply will EPERM those calls. On architectures
-/// without seccomp support arapuca_apply installs nothing and returns
-/// success.
+/// Direct apply installs the cross-process resource-control block in
+/// BOTH seccomp profiles, including the user-wide and process-group
+/// selectors (setpriority PRIO_USER/PRIO_PGRP, ioprio_set
+/// IOPRIO_WHO_USER/IOPRIO_WHO_PGRP): the caller may share its session
+/// and user with the rest of the system, so who=0 selectors must not
+/// reach it. The SysV IPC syscall set (shm*/sem*/msg*) is blocked
+/// under Strict only — Baseline embedders keep SysV. Workloads that
+/// manage child processes' resource limits through arapuca_apply will
+/// EPERM those calls. On architectures without seccomp support
+/// arapuca_apply installs nothing and returns success.
 ///
 /// Direct apply does NOT enforce the unix socket connect policy: it
 /// never creates the unotify supervisor that brokers connect(), so
@@ -2081,6 +2124,69 @@ mod tests {
             assert!(
                 err.to_string().contains("requires"),
                 "unexpected error: {err}"
+            );
+            arapuca_profile_free(p);
+        }
+    }
+
+    #[test]
+    fn profile_allow_user_session_sockets_middle_ground() {
+        let p = arapuca_profile_new();
+        assert!(!p.is_null());
+        unsafe {
+            // Default request.
+            assert_eq!(
+                (*p).inner.as_ref().unwrap().unix_socket_connect_policy,
+                crate::profile::UnixSocketConnectPolicy::Default
+            );
+            // The middle ground resolves to explicit DenyPrivileged.
+            arapuca_profile_set_allow_user_session_sockets(p, true);
+            assert_eq!(
+                (*p).inner.as_ref().unwrap().unix_socket_connect_policy,
+                crate::profile::UnixSocketConnectPolicy::DenyPrivileged
+            );
+            // Explicit DenySession (the policy setter's `true`) also
+            // downgrades to the middle ground.
+            arapuca_profile_set_unix_socket_connect_policy(p, true);
+            assert_eq!(
+                (*p).inner.as_ref().unwrap().unix_socket_connect_policy,
+                crate::profile::UnixSocketConnectPolicy::DenySession
+            );
+            arapuca_profile_set_allow_user_session_sockets(p, true);
+            assert_eq!(
+                (*p).inner.as_ref().unwrap().unix_socket_connect_policy,
+                crate::profile::UnixSocketConnectPolicy::DenyPrivileged
+            );
+            #[cfg(seccomp_supported)]
+            assert_eq!(
+                (*p).inner
+                    .as_ref()
+                    .unwrap()
+                    .effective_unix_socket_connect_policy(),
+                crate::profile::UnixSocketConnectPolicy::DenyPrivileged
+            );
+            // AllowAll is the explicit opt-out: the middle-ground
+            // flag is rejected rather than silently overriding it.
+            arapuca_profile_set_unix_socket_connect_policy(p, false);
+            assert!(
+                (*p).inner
+                    .as_ref()
+                    .unwrap()
+                    .validate_unix_socket_policy()
+                    .is_err()
+            );
+            // The legacy session-deny flag conflicts with the middle
+            // ground, matching the CLI's mutually-exclusive flags.
+            arapuca_profile_set_allow_user_session_sockets(p, false);
+            arapuca_profile_set_unix_socket_connect_policy(p, true);
+            arapuca_profile_set_deny_user_session_sockets(p, true);
+            arapuca_profile_set_allow_user_session_sockets(p, true);
+            assert!(
+                (*p).inner
+                    .as_ref()
+                    .unwrap()
+                    .validate_unix_socket_policy()
+                    .is_err()
             );
             arapuca_profile_free(p);
         }

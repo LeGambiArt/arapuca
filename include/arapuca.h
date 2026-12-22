@@ -776,6 +776,28 @@ void arapuca_profile_set_unix_socket_connect_policy(struct arapuca_ArapucaProfil
                                                     bool enabled);
 
 /**
+ * Keep the same-user session daemons reachable while still denying
+ * the privileged daemon sockets — the C equivalent of the CLI's
+ * `--allow-user-session-sockets` middle ground.
+ *
+ * `enabled = true` resolves the policy to `DenyPrivileged` (whether
+ * it was the platform default or an explicitly requested
+ * `DenySession`), so the privileged roots stay denied and the
+ * session roots are left out. It is mutually exclusive with
+ * `arapuca_profile_set_deny_user_session_sockets(..., true)` and
+ * with `arapuca_profile_set_unix_socket_connect_policy(p, false)`
+ * (AllowAll): those combinations fail validation, matching the CLI
+ * flag-interplay rules. `enabled = false` clears the middle-ground
+ * request; it does not restore a previous policy, so use
+ * `arapuca_profile_set_unix_socket_connect_policy` for that.
+ *
+ * # Safety
+ * `profile` must be a valid pointer.
+ */
+void arapuca_profile_set_allow_user_session_sockets(struct arapuca_ArapucaProfile *profile,
+                                                    bool enabled);
+
+/**
  * Add a deny root for the Unix socket connect policy (merged with
  * the built-in list). The path must be absolute and must not
  * contain `:` or `,`; invalid paths fail at launch/application.
@@ -825,16 +847,16 @@ void arapuca_profile_add_mach_lookup_service(struct arapuca_ArapucaProfile *prof
  * work. FD scanning cannot establish their absence; use fresh-exec launch
  * when these preconditions cannot be guaranteed.
  *
- * Direct apply installs two hardcoded seccomp blocks that the launch
- * topology derives from its namespaces (there are none here, so both
- * install wherever seccomp is supported): cross-process resource
- * control (prlimit64/setpriority/sched_*/ioprio_set with a pid
- * argument other than 0) in BOTH seccomp profiles, and the SysV IPC
- * syscall set (shm*/sem*/msg*) under Strict only — Baseline embedders
- * keep SysV. Workloads that manage child processes' resource limits
- * through arapuca_apply will EPERM those calls. On architectures
- * without seccomp support arapuca_apply installs nothing and returns
- * success.
+ * Direct apply installs the cross-process resource-control block in
+ * BOTH seccomp profiles, including the user-wide and process-group
+ * selectors (setpriority PRIO_USER/PRIO_PGRP, ioprio_set
+ * IOPRIO_WHO_USER/IOPRIO_WHO_PGRP): the caller may share its session
+ * and user with the rest of the system, so who=0 selectors must not
+ * reach it. The SysV IPC syscall set (shm*/sem*/msg*) is blocked
+ * under Strict only — Baseline embedders keep SysV. Workloads that
+ * manage child processes' resource limits through arapuca_apply will
+ * EPERM those calls. On architectures without seccomp support
+ * arapuca_apply installs nothing and returns success.
  *
  * Direct apply does NOT enforce the unix socket connect policy: it
  * never creates the unotify supervisor that brokers connect(), so
