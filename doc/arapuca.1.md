@@ -143,6 +143,17 @@ preserved.
     general outbound access; outbound policy remains controlled separately.
     Cannot be combined with **--deny-network**.
 
+**-\-i-know-its-unsupported**
+:   Accept zero confinement on platforms without an OS-level sandbox
+    (anything but Linux, macOS, and Windows). Without this flag
+    **arapuca run** refuses to launch on such platforms — the target
+    would run completely unisolated while the run reports a sandbox.
+    With it, the launch proceeds and prints a warning. On supported
+    platforms the flag is a no-op. The C API equivalent is
+    **arapuca_config_set_allow_unsupported_platform()**; by default
+    **arapuca_launch** returns NULL with an error on unsupported
+    platforms.
+
 **-t**, **-\-tty**
 :   Allocate a pseudo-terminal (PTY) for the sandboxed process. Enables
     interactive programs (shells, editors, TUI applications) that require

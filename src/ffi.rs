@@ -60,6 +60,10 @@ pub struct ArapucaSandbox {
 /// Opaque launch config.
 pub struct ArapucaConfig {
     inner: Option<Config>,
+    /// Escape hatch for platforms with no OS-level confinement:
+    /// arapuca_launch refuses by default (the target would run with
+    /// zero isolation); set via arapuca_config_set_allow_unsupported_platform.
+    allow_unsupported_platform: bool,
 }
 
 /// Opaque process handle.
@@ -627,7 +631,26 @@ pub extern "C" fn arapuca_config_new() -> *mut ArapucaConfig {
             audit_principal: None,
             audit_correlation_id: None,
         }),
+        allow_unsupported_platform: false,
     }))
+}
+
+/// Accept zero confinement on platforms without OS-level sandboxing.
+/// By default arapuca_launch REFUSES to run on such platforms (the
+/// target would execute with no isolation while audits claim a
+/// sandbox); set `allow = true` only when that trade-off is
+/// explicitly accepted. On Linux, macOS, and Windows this is a no-op.
+///
+/// # Safety
+/// `config` must be a valid pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arapuca_config_set_allow_unsupported_platform(
+    config: *mut ArapucaConfig,
+    allow: bool,
+) {
+    if let Some(config) = unsafe { config.as_mut() } {
+        config.allow_unsupported_platform = allow;
+    }
 }
 
 /// Set the profile on a config (clones the profile).
@@ -1025,6 +1048,23 @@ pub unsafe extern "C" fn arapuca_launch(
         set_error("config already freed");
         return std::ptr::null_mut();
     };
+
+    // Fail closed on platforms with no OS-level confinement: the
+    // target would run completely unisolated while the audit stream
+    // reports a sandbox. Operators who accept that can opt in via
+    // arapuca_config_set_allow_unsupported_platform.
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        if let Err(e) = sandbox.available() {
+            if !cfg.allow_unsupported_platform {
+                set_error(&format!(
+                    "{e}; refusing to launch without confinement \
+                     (opt in with arapuca_config_set_allow_unsupported_platform)"
+                ));
+                return std::ptr::null_mut();
+            }
+        }
+    }
 
     // Validate command.
     let cmd_str = match unsafe { validate_cstr(cmd) } {
@@ -2000,6 +2040,21 @@ mod tests {
                 "unexpected error: {err}"
             );
             arapuca_profile_free(p);
+        }
+    }
+
+    #[test]
+    fn config_allow_unsupported_platform_roundtrip() {
+        let c = arapuca_config_new();
+        assert!(!c.is_null());
+        unsafe {
+            // Default: refuse zero confinement.
+            assert!(!(*c).allow_unsupported_platform);
+            arapuca_config_set_allow_unsupported_platform(c, true);
+            assert!((*c).allow_unsupported_platform);
+            arapuca_config_set_allow_unsupported_platform(c, false);
+            assert!(!(*c).allow_unsupported_platform);
+            arapuca_config_free(c);
         }
     }
 

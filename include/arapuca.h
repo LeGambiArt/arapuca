@@ -414,6 +414,19 @@ void arapuca_sandbox_free(struct arapuca_ArapucaSandbox *sb);
 struct arapuca_ArapucaConfig *arapuca_config_new(void);
 
 /**
+ * Accept zero confinement on platforms without OS-level sandboxing.
+ * By default arapuca_launch REFUSES to run on such platforms (the
+ * target would execute with no isolation while audits claim a
+ * sandbox); set `allow = true` only when that trade-off is
+ * explicitly accepted. On Linux, macOS, and Windows this is a no-op.
+ *
+ * # Safety
+ * `config` must be a valid pointer.
+ */
+void arapuca_config_set_allow_unsupported_platform(struct arapuca_ArapucaConfig *config,
+                                                   bool allow);
+
+/**
  * Set the profile on a config (clones the profile).
  *
  * # Safety
