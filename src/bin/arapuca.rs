@@ -1272,11 +1272,11 @@ fn run_subcommand(args: &[String]) {
             }
             "--allow-proxy-env" => {
                 allow_proxy_env = true;
-                #[cfg(not(target_os = "macos"))]
-                eprintln!(
-                    "arapuca run: --allow-proxy-env is macOS-only; \
-                     ignored on this platform"
-                );
+                // Effective on Linux and macOS. Injected only when the
+                // target has outbound egress (see each platform's
+                // credential gate).
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                eprintln!("arapuca run: --allow-proxy-env has no effect on this platform");
             }
             "--allow-keychain" => {
                 allow_keychain = true;

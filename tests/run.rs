@@ -1548,3 +1548,48 @@ fn value_flag_rejects_swallowed_flag() {
         );
     }
 }
+
+#[test]
+fn allow_proxy_env_follows_the_egress_gate() {
+    // Host-network launch: proxy vars are re-injected from the
+    // launcher's own environment.
+    let out = Command::new(arapuca_bin())
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .args([
+            "run",
+            "--allow-proxy-env",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -n \"$HTTP_PROXY\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "host-network launch should carry HTTP_PROXY: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Network namespace without the bridge proxy is loopback-only:
+    // injecting proxy credentials there would leak a secret the
+    // target can never legitimately use.
+    let out = Command::new(arapuca_bin())
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .args([
+            "run",
+            "--allow-proxy-env",
+            "--deny-network",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -z \"$HTTP_PROXY\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "netns launch must not carry HTTP_PROXY: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

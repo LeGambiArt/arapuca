@@ -20,8 +20,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use crate::audit::{
-    AuditContext, AuditEvent, AuditVerbosity, LayerDetail, SCHEMA_VERSION, SandboxLayer,
-    SkipReason, sanitize_audit_string,
+    AuditContext, AuditEvent, AuditVerbosity, InjectReason, InjectedEnvVar, LayerDetail,
+    SCHEMA_VERSION, SandboxLayer, SkipReason, sanitize_audit_string,
 };
 use crate::cgroup::{CgroupLimits, CgroupManager};
 use crate::platform::Sandbox;
@@ -738,12 +738,49 @@ impl Sandbox for Linux {
         let filter_result = crate::env::filter_caller_env(&cfg.env);
         env_vars.extend(filter_result.passed);
 
+        // --allow-proxy-env for tools that must reach the network
+        // through a local proxy. Mirrors the darwin side's credential
+        // gate: proxy URLs can embed credentials, so the vars are
+        // never injected into a target with no outbound egress --
+        // that would hand the untrusted process a secret it can read
+        // but never legitimately use. On Linux egress exists when
+        // there is no network namespace (host network), or when the
+        // namespace runs the CONNECT/bridge proxy (egress confined to
+        // the allowed hosts). A namespace without the bridge is
+        // loopback-only. Injected keys are recorded separately in the
+        // EnvPolicy audit event so an auditor can tell launcher
+        // injections apart from caller vars that passed the filter.
+        let mut injected_keys = Vec::new();
+        if cfg.profile.allow_proxy_env && (!effective_use_netns || effective_proxy_socket.is_some())
+        {
+            for key in &[
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                if let Ok(val) = std::env::var(key) {
+                    if !val.is_empty() {
+                        env_vars.push(((*key).to_string(), val));
+                        injected_keys.push(InjectedEnvVar {
+                            key: (*key).to_string(),
+                            reason: InjectReason::ProxyEnv,
+                        });
+                    }
+                }
+            }
+        }
+
         // ── Emit EnvPolicy ─────────────────────────────────────────
         if let Some(ref ctx) = audit_ctx {
             ctx.emit(AuditEvent::EnvPolicy {
                 timestamp: ctx.timestamp(),
                 passed_keys: env_vars.iter().map(|(k, _)| k.clone()).collect(),
-                injected_keys: Vec::new(),
+                injected_keys,
                 dropped: filter_result.dropped,
             })?;
         }
