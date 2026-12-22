@@ -946,7 +946,15 @@ impl crate::audit::AuditSink for FfiAuditSink {
             .unwrap_or_else(|_| r#"{"error":"audit event serialization failed"}"#.into());
         let cstr = match CString::new(json) {
             Ok(s) => s,
-            Err(_) => return,
+            // serde_json escapes control characters, so a raw NUL here
+            // is not expected; if it ever happens, fall back to a marker
+            // event rather than dropping the emit silently — the
+            // consumer learns an event was lost and why.
+            Err(_) => {
+                set_error("audit event contained an interior null byte");
+                CString::new(r#"{"error":"audit event contained interior null byte"}"#)
+                    .expect("static string")
+            }
         };
         let ptr = cstr.as_ptr();
         let len = cstr.as_bytes().len();
@@ -1221,13 +1229,17 @@ pub unsafe extern "C" fn arapuca_process_resource_stats(
     proc_: *const ArapucaProcess,
     out: *mut ArapucaResourceUsage,
 ) -> i32 {
+    clear_error();
     let Some(proc_) = (unsafe { proc_.as_ref() }) else {
+        set_error("process pointer is null");
         return -1;
     };
     let Some(out) = (unsafe { out.as_mut() }) else {
+        set_error("output pointer is null");
         return -1;
     };
     let Some(process) = proc_.inner.as_ref() else {
+        set_error("process has already been freed");
         return -1;
     };
 
