@@ -2044,6 +2044,46 @@ pub fn fork_connect_proxy(
     Ok((uds_path, child_pid, proxy_pidfd))
 }
 
+/// Reap a killed child with a deadline instead of an unbounded
+/// blocking wait. A SIGKILLed child normally dies within milliseconds,
+/// but a child stuck in a non-killable (uninterruptible) sleep — a hung
+/// FUSE-style mount under /etc or /lib, exactly the paths the proxy
+/// startup touches — defers delivery indefinitely; a blocking waitpid
+/// would then hang library teardown forever. On deadline, leave the
+/// zombie to init (it reparents at parent exit) and say so.
+#[cfg(target_os = "linux")]
+fn reap_with_deadline(pid: i32) {
+    const REAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+    let start = std::time::Instant::now();
+    loop {
+        // SAFETY: waitpid with a valid child pid and WNOHANG.
+        let ret = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        if ret == pid {
+            return;
+        }
+        if ret == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            // ECHILD (not our child / already reaped) and any other
+            // error: nothing more a wait can do.
+            return;
+        }
+        // ret == 0: child still running. Poll until the deadline;
+        // SIGKILL is already sent, so this window only covers the
+        // pathological non-killable sleep.
+        if start.elapsed() >= REAP_DEADLINE {
+            log::warn!(
+                "connect proxy: child {pid} did not die within {REAP_DEADLINE:?} of SIGKILL; \
+                 leaving the zombie to init"
+            );
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Kill a CONNECT proxy child and remove its socket directory.
 ///
 /// Safe to call with `None` values (no-op). Intended to be called on
@@ -2080,17 +2120,11 @@ pub fn cleanup_connect_proxy(
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
-    // Reap the zombie. Blocking wait outside the pidfd branch: a
-    // missing pidfd must not leave the zombie unreaped, and WNOHANG
-    // could return before the signal is even delivered.
+    // Reap the zombie outside the pidfd branch: a missing pidfd must
+    // not leave the zombie unreaped. Bounded by a deadline so a child
+    // stuck in a non-killable sleep cannot hang teardown.
     if let Some(pid) = pid {
-        // SAFETY: waitpid with valid pid. Retry on EINTR.
-        loop {
-            let ret = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-            if ret != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
-            }
-        }
+        reap_with_deadline(pid);
     }
     // Drop the pidfd only after the reap: the fd is the child's
     // identity guarantee, and dropping it first throws that away.
