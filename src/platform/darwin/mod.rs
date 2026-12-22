@@ -652,6 +652,18 @@ impl Sandbox for Darwin {
 
         // Emit SandboxReady before spawn.
         if let Some(ref ctx) = audit_ctx {
+            // Same contract as the Linux launcher: after the
+            // MarkCloexec sweep, the only descriptors crossing the
+            // exec chain are stdio and the remapped extra-fd window
+            // at [3, 3+N).
+            let inherited: Vec<i32> = (0..fds_to_inherit.len()).map(|i| 3 + i as i32).collect();
+            ctx.emit(AuditEvent::FdInheritance {
+                timestamp: ctx.timestamp(),
+                inherited_fds: inherited,
+                stdin_redirected: cfg.stdin.is_some() || cfg.tty,
+                stdout_redirected: cfg.stdout.is_some() || cfg.tty,
+                stderr_redirected: cfg.stderr.is_some() || cfg.tty,
+            })?;
             let mut applied = vec![
                 SandboxLayer::Seatbelt,
                 SandboxLayer::Setsid,
