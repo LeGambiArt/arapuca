@@ -253,16 +253,27 @@ impl Sandbox for Darwin {
             };
             // Record special macOS capabilities too: these grant additional
             // Mach lookups (and Keychain file reads), so they must leave an
-            // audit trail alongside the network mode.
+            // audit trail alongside the network mode. The generated
+            // profile.sb is deleted at cleanup, so this event is the only
+            // durable record of which services were granted — the names,
+            // not a count, which cannot distinguish two different
+            // allowlists of the same size.
             let keychain_detail = if cfg.profile.allow_keychain {
                 "keychain=allowed"
             } else {
                 "keychain=denied"
             };
-            let seatbelt_detail = format!(
-                "{network_detail},{keychain_detail},mach-lookup-services={}",
-                cfg.profile.mach_lookup_services.len()
-            );
+            let mach_detail = if cfg.profile.mach_lookup_services.is_empty() {
+                "mach-lookup-services=none".to_string()
+            } else {
+                // Names already passed validate_mach_lookup_services,
+                // whose charset excludes separators and quotes.
+                format!(
+                    "mach-lookup-services={}",
+                    cfg.profile.mach_lookup_services.join(",")
+                )
+            };
+            let seatbelt_detail = format!("{network_detail},{keychain_detail},{mach_detail}");
             ctx.emit(AuditEvent::LayerApplied {
                 timestamp: ctx.timestamp(),
                 layer: SandboxLayer::Seatbelt,
