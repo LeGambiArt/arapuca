@@ -1545,7 +1545,7 @@ fn run_subcommand(args: &[String]) {
         Ok(p) => p,
         Err(e) => {
             #[cfg(target_os = "linux")]
-            cleanup_connect_proxy(
+            arapuca::bridge::cleanup_connect_proxy(
                 connect_proxy_pid,
                 connect_proxy_pidfd,
                 &connect_proxy_socket,
@@ -1563,7 +1563,7 @@ fn run_subcommand(args: &[String]) {
         process.cleanup();
 
         #[cfg(target_os = "linux")]
-        cleanup_connect_proxy(
+        arapuca::bridge::cleanup_connect_proxy(
             connect_proxy_pid,
             connect_proxy_pidfd,
             &connect_proxy_socket,
@@ -1644,65 +1644,13 @@ fn run_subcommand(args: &[String]) {
     process.cleanup();
 
     #[cfg(target_os = "linux")]
-    cleanup_connect_proxy(
+    arapuca::bridge::cleanup_connect_proxy(
         connect_proxy_pid,
         connect_proxy_pidfd,
         &connect_proxy_socket,
     );
 
     std::process::exit(exit_code);
-}
-
-#[cfg(target_os = "linux")]
-fn cleanup_connect_proxy(pid: Option<i32>, pidfd: Option<i32>, socket: &Option<PathBuf>) {
-    // Send SIGKILL via pidfd (race-free) or fall back to kill().
-    // Without this fallback, waitpid blocks forever if pidfd_open
-    // failed (kernel < 5.3, EMFILE, etc.).
-    let sent_via_pidfd = if let Some(fd) = pidfd {
-        if fd >= 0 {
-            // SAFETY: pidfd_send_signal with valid pidfd.
-            unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    fd,
-                    libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0u32,
-                );
-            }
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    if !sent_via_pidfd {
-        if let Some(pid) = pid {
-            // SAFETY: kill with valid pid.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-    }
-    if let Some(pid) = pid {
-        // SAFETY: waitpid with valid pid. Retry on EINTR.
-        loop {
-            let ret = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-            if ret != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break;
-            }
-        }
-    }
-    if let Some(fd) = pidfd {
-        if fd >= 0 {
-            // SAFETY: close valid pidfd.
-            unsafe { libc::close(fd) };
-        }
-    }
-    if let Some(sock) = socket {
-        if let Some(parent) = sock.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
-    }
 }
 
 // ─── PTY I/O proxy loop ───────────────────────────────────────

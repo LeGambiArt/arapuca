@@ -1941,11 +1941,16 @@ pub fn fork_connect_proxy(
     let fail_proxy = |msg: String| -> crate::Error {
         // SAFETY: child_pid is valid.
         unsafe { libc::kill(child_pid, libc::SIGKILL) };
+        // SAFETY: blocking waitpid with valid pid. Retry on EINTR.
+        loop {
+            let ret = unsafe { libc::waitpid(child_pid, std::ptr::null_mut(), 0) };
+            if ret != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
         if proxy_pidfd >= 0 {
             // SAFETY: proxy_pidfd is a valid pidfd.
             unsafe { libc::close(proxy_pidfd) };
-            // SAFETY: waitpid with valid pid and WNOHANG.
-            unsafe { libc::waitpid(child_pid, std::ptr::null_mut(), libc::WNOHANG) };
         }
         let _ = std::fs::remove_dir_all(uds_path.parent().unwrap());
         crate::Error::Process(format!("connect proxy: {msg}"))
@@ -2008,17 +2013,50 @@ pub fn cleanup_connect_proxy(
     pidfd: Option<i32>,
     socket: &Option<std::path::PathBuf>,
 ) {
-    if let Some(pid) = pid {
-        // SAFETY: pid is a valid child PID.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
+    // Send SIGKILL via pidfd (race-free) or fall back to kill().
+    // Without this fallback, waitpid blocks forever if pidfd_open
+    // failed (kernel < 5.3, EMFILE, etc.) — and a failed
+    // pidfd_send_signal must fall back too, or nothing is killed.
+    let mut sent_via_pidfd = false;
     if let Some(fd) = pidfd {
-        // SAFETY: fd is a valid pidfd.
-        unsafe { libc::close(fd) };
-        // Reap the zombie.
+        if fd >= 0 {
+            // SAFETY: pidfd_send_signal with valid pidfd.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd,
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                )
+            };
+            sent_via_pidfd = ret >= 0;
+        }
+    }
+    if !sent_via_pidfd {
         if let Some(pid) = pid {
-            // SAFETY: waitpid with valid pid and WNOHANG.
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            // SAFETY: kill with valid pid.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    // Reap the zombie. Blocking wait outside the pidfd branch: a
+    // missing pidfd must not leave the zombie unreaped, and WNOHANG
+    // could return before the signal is even delivered.
+    if let Some(pid) = pid {
+        // SAFETY: waitpid with valid pid. Retry on EINTR.
+        loop {
+            let ret = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            if ret != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
+    }
+    // Close the pidfd only after the reap: the fd is the child's
+    // identity guarantee, and closing it first throws that away.
+    if let Some(fd) = pidfd {
+        if fd >= 0 {
+            // SAFETY: close valid pidfd.
+            unsafe { libc::close(fd) };
         }
     }
     if let Some(path) = socket {
