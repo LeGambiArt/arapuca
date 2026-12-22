@@ -475,6 +475,17 @@ time.sleep(120)
     );
 }
 
+/// The supervisor-mode child execs with "--supervisor" as its first
+/// argument (the pinned path's argv[0] is /proc/self/fd/N).
+fn is_supervisor_child(pid: i32) -> bool {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let mut args = cmdline.split(|&b| b == 0);
+    args.next(); // argv[0]
+    args.any(|a| a == b"--supervisor")
+}
+
 #[test]
 fn early_supervisor_death_terminates_run() {
     // Supervisor death at any point of startup — before the wrapper
@@ -505,16 +516,31 @@ fn early_supervisor_death_terminates_run() {
         let mut run = SpawnedRun::spawn(cmd);
         let cli_pid = run.child.id();
 
-        // Kill wave: every child of the CLI as it appears, for a
-        // window that certainly covers the supervisor spawn and the
-        // wrapper handover (check child, supervisor, wrapper).
-        let wave_deadline = Instant::now() + Duration::from_millis(300);
+        // Kill the supervisor the moment it appears. A blanket wave
+        // over the CLI's children also kills the launcher's internal
+        // helpers (the wrapper-capability probe, the namespace
+        // availability probes): each is a short-lived child of the
+        // CLI, and killing one makes the launch fail closed (exit
+        // 125) before any supervisor exists. Under suite load the
+        // helpers' lifetimes grow into a blanket wave's reach and
+        // every attempt dies that way. Targeting the "--supervisor"
+        // child keeps the oracle on the earliest supervisor death —
+        // the pre-ack window this regression is about.
+        let wave_deadline = Instant::now() + Duration::from_secs(10);
+        let mut killed_supervisor = false;
         while Instant::now() < wave_deadline {
             for pid in children_of(cli_pid) {
-                // SAFETY: kill with a positive pid only signals that process.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
+                if is_supervisor_child(pid) {
+                    // SAFETY: kill with a positive pid only signals that
+                    // process.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    killed_supervisor = true;
                 }
+            }
+            if killed_supervisor {
+                break;
             }
             if let Ok(Some(_)) = run.child.try_wait() {
                 break;
