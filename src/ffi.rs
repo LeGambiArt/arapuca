@@ -1787,7 +1787,20 @@ pub unsafe extern "C" fn arapuca_make_tmp_dir(task_id: *const c_char) -> *mut c_
 
 /// Find the arapuca wrapper binary.
 ///
-/// Returns the path or NULL if not found.
+/// Returns the path to the arapuca wrapper binary, or NULL if no
+/// acceptable candidate exists.
+///
+/// The candidate must pass the ownership check described on
+/// `arapuca::env::wrapper_path`: same uid as the consumer executable
+/// (or root), not group- or world-writable, within a bounded walk of
+/// the executable's directory tree. PATH is not consulted. A call
+/// that returned a path under older versions may return NULL now —
+/// treat NULL as "no enforceable wrapper" and either install the
+/// wrapper relative to the executable or enable selfexec mode via
+/// `arapuca_enable_selfexec_mode()`.
+///
+/// The result is informational: callers that exec it themselves take
+/// over the enforcement responsibility the launcher would carry.
 /// Caller MUST free with `arapuca_free_string()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn arapuca_wrapper_path() -> *mut c_char {
