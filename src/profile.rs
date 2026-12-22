@@ -403,6 +403,13 @@ pub struct Profile {
     /// namespace with loopback up and baseline seccomp so listeners remain
     /// confined to that namespace.
     pub allow_network_listeners: bool,
+    /// Keep the same-user session daemons reachable while still
+    /// denying the privileged daemon sockets (the
+    /// `--allow-user-session-sockets` middle ground). Mutually
+    /// exclusive with the legacy `deny_user_session_sockets` flag and
+    /// with an explicit `AllowAll`: those combinations are rejected
+    /// at validation, matching the CLI's flag-interplay checks.
+    pub allow_user_session_sockets: bool,
     /// Accept zero OS-level confinement on platforms that have no
     /// sandbox backend (anything but Linux, macOS, and Windows). The
     /// default is `false`: `Other::launch` and direct apply refuse to
@@ -458,6 +465,18 @@ impl Profile {
         }
     }
 
+    /// Whether the unix socket connect broker must run for this
+    /// profile. `deny_unix_sockets` supersedes the connect policy:
+    /// when AF_UNIX socket creation is denied wholesale, there is
+    /// nothing for the broker to mediate.
+    pub fn unix_socket_connect_policy_active(&self) -> bool {
+        !self.deny_unix_sockets
+            && matches!(
+                self.effective_unix_socket_connect_policy(),
+                UnixSocketConnectPolicy::DenySession | UnixSocketConnectPolicy::DenyPrivileged
+            )
+    }
+
     /// Effective Unix-socket connect policy after platform
     /// resolution.
     ///
@@ -467,7 +486,20 @@ impl Profile {
     /// MicroVm), where denial is an inert no-op. Explicit variants
     /// pass through unchanged and are validated strictly.
     pub fn effective_unix_socket_connect_policy(&self) -> UnixSocketConnectPolicy {
-        match self.unix_socket_connect_policy {
+        // The middle ground is requested explicitly, so it applies to
+        // both the platform Default and an explicitly requested
+        // DenySession (the CLI flag behaves the same way). AllowAll
+        // stays AllowAll here; validation rejects the combination.
+        let requested = match self.unix_socket_connect_policy {
+            UnixSocketConnectPolicy::Default if self.allow_user_session_sockets => {
+                UnixSocketConnectPolicy::DenyPrivileged
+            }
+            UnixSocketConnectPolicy::DenySession if self.allow_user_session_sockets => {
+                UnixSocketConnectPolicy::DenyPrivileged
+            }
+            other => other,
+        };
+        match requested {
             UnixSocketConnectPolicy::Default => {
                 if cfg!(seccomp_supported) && matches!(self.isolation, Isolation::Process) {
                     UnixSocketConnectPolicy::DenySession
@@ -495,6 +527,7 @@ impl Profile {
             UnixSocketConnectPolicy::DenySession | UnixSocketConnectPolicy::DenyPrivileged
         ) || !self.unix_socket_deny_roots.is_empty()
             || self.deny_user_session_sockets
+            || self.allow_user_session_sockets
     }
 
     /// Validate the PID-namespace opt-out: it is meaningless (and
@@ -581,9 +614,10 @@ impl Profile {
     /// they cannot be enforced (including MicroVm, where host sockets
     /// are unreachable and the roots would be silently dropped).
     /// The platform `Default` is exempt: it resolves per backend, so
-    /// it validates everywhere; the legacy `deny_user_session_sockets`
-    /// flag is subsumed by the default and only carries meaning
-    /// under an explicit policy.
+    /// it validates everywhere. Explicit deny roots and the legacy
+    /// `deny_user_session_sockets` flag are security configuration,
+    /// not defaults: they fail closed where they cannot be
+    /// enforced.
     fn validate_unix_connect_policy(&self) -> crate::Result<()> {
         use std::fmt::Write as _;
 
@@ -621,6 +655,22 @@ impl Profile {
                  an active unix socket connect policy"
                     .into(),
             ));
+        }
+        if self.allow_user_session_sockets {
+            if self.unix_socket_connect_policy == UnixSocketConnectPolicy::AllowAll {
+                return Err(crate::Error::Validation(
+                    "allow_user_session_sockets is mutually exclusive with \
+                     unix_socket_connect_policy = AllowAll"
+                        .into(),
+                ));
+            }
+            if self.deny_user_session_sockets {
+                return Err(crate::Error::Validation(
+                    "allow_user_session_sockets is mutually exclusive with \
+                     deny_user_session_sockets"
+                        .into(),
+                ));
+            }
         }
         for root in &self.unix_socket_deny_roots {
             if root.as_os_str().is_empty() {
@@ -771,6 +821,20 @@ mod unix_policy_tests {
         // Under the explicit opt-out there is no policy to attach to.
         profile.unix_socket_connect_policy = UnixSocketConnectPolicy::AllowAll;
         assert!(profile.validate_unix_socket_policy().is_err());
+    }
+
+    #[test]
+    fn deny_unix_sockets_supersedes_the_connect_policy() {
+        let mut profile = crate::Profile {
+            deny_unix_sockets: true,
+            ..Default::default()
+        };
+        assert!(!profile.unix_socket_connect_policy_active());
+        #[cfg(seccomp_supported)]
+        {
+            profile.deny_unix_sockets = false;
+            assert!(profile.unix_socket_connect_policy_active());
+        }
     }
 
     #[test]

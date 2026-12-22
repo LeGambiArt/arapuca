@@ -470,11 +470,7 @@ pub fn unotify_env(profile: &crate::Profile) -> Option<(String, String)> {
     #[cfg(not(seccomp_supported))]
     let policy_active = false;
     #[cfg(seccomp_supported)]
-    let policy_active = matches!(
-        profile.effective_unix_socket_connect_policy(),
-        crate::UnixSocketConnectPolicy::DenySession
-            | crate::UnixSocketConnectPolicy::DenyPrivileged
-    );
+    let policy_active = profile.unix_socket_connect_policy_active();
     if !profile.audit_file_access && !profile.audit_network && !policy_active {
         return None;
     }
@@ -868,6 +864,22 @@ mod tests {
         }
         #[cfg(not(seccomp_supported))]
         assert!(unotify_env(&profile).is_none());
+    }
+
+    #[cfg(seccomp_supported)]
+    #[test]
+    fn unotify_env_omits_uds_when_af_unix_is_denied() {
+        let mut profile = crate::Profile {
+            deny_unix_sockets: true,
+            ..Default::default()
+        };
+        // No audit features: no unotify config at all.
+        assert!(unotify_env(&profile).is_none());
+        // Audit-only config must not carry the uds token/roots.
+        profile.audit_file_access = true;
+        let (_, v) = unotify_env(&profile).expect("audit config");
+        assert!(!v.split(',').any(|p| p == "uds"), "{v}");
+        assert!(!v.contains("uds_deny_roots="), "{v}");
     }
 
     #[test]

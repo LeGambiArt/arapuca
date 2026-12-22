@@ -128,11 +128,10 @@ impl Sandbox for Linux {
         // and filesystem paths are configured, wrap through it.
         let wrapper = Self::wrapper_path();
         let use_wrapper = wrapper.is_some();
-        let uds_policy_active = matches!(
-            cfg.profile.effective_unix_socket_connect_policy(),
-            crate::profile::UnixSocketConnectPolicy::DenySession
-                | crate::profile::UnixSocketConnectPolicy::DenyPrivileged
-        );
+        // deny_unix_sockets blocks AF_UNIX socket creation in
+        // seccomp, so the connect broker has nothing to mediate: no
+        // supervisor, no UDS config, and no degradation warning.
+        let uds_policy_active = cfg.profile.unix_socket_connect_policy_active();
         // Explicitly requested deny policies fail closed everywhere
         // below; a defaulted policy that cannot be enforced degrades
         // loudly (warn + audit skip) like the namespace layers.

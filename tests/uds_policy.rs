@@ -2029,3 +2029,78 @@ fn user_session_roots_present_under_the_default() {
         "the legacy opt-in must re-add both session roots: {v3}"
     );
 }
+
+#[cfg(all(target_os = "linux", seccomp_supported))]
+fn direct_child_pids(pid: u32) -> Vec<u32> {
+    let path = format!("/proc/{pid}/task/{pid}/children");
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+#[cfg(all(target_os = "linux", seccomp_supported))]
+fn has_supervisor_child(pid: u32) -> bool {
+    direct_child_pids(pid).into_iter().any(|child| {
+        let cmdline = std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        cmdline.split('\0').any(|arg| arg == "--supervisor")
+    })
+}
+
+#[cfg(all(target_os = "linux", seccomp_supported))]
+#[test]
+fn no_unix_sockets_skips_connect_policy_supervisor() {
+    if yama_scope() >= 2 {
+        eprintln!("skipping: plain supervisor topology needs yama 0-1");
+        return;
+    }
+    if !arapuca::unotify::unotify_available() || !arapuca::unotify::addfd_available() {
+        eprintln!("skipping: unotify/NOTIF_ADDFD unavailable");
+        return;
+    }
+    // Control: the default policy does spawn the connect supervisor.
+    let mut control = Command::new(arapuca_bin())
+        .args(["run", "--seccomp", "baseline", "--", "/bin/sleep", "10"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(
+        has_supervisor_child(control.id()),
+        "the default policy must spawn the connect supervisor on a capable host"
+    );
+    let _ = control.kill();
+    let _ = control.wait();
+
+    // AF_UNIX is denied wholesale by seccomp, so no connect broker
+    // (and no degradation warning) is needed.
+    let mut child = Command::new(arapuca_bin())
+        .args([
+            "run",
+            "--seccomp",
+            "baseline",
+            "--no-unix-sockets",
+            "--",
+            "/bin/sleep",
+            "10",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(
+        !has_supervisor_child(child.id()),
+        "--no-unix-sockets must not spawn the connect supervisor"
+    );
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("left unenforced"),
+        "--no-unix-sockets must not warn about an unenforced connect policy: {stderr}"
+    );
+}
