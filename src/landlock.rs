@@ -279,6 +279,14 @@ pub fn abi_version() -> u32 {
     if ret < 0 { 0 } else { ret as u32 }
 }
 
+/// Whether the running kernel's Landlock ABI carries `Scope::Signal`
+/// (ABI 6, Linux 6.12+). Callers gate the scope request on this and
+/// skip loudly (audit event) on old kernels instead of relying on
+/// the crate's silent best-effort downgrade.
+pub fn signal_scope_supported() -> bool {
+    abi_version() >= 6
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,12 +319,4 @@ mod tests {
         eprintln!("landlock ABI version: {v}");
         // Just assert it doesn't panic.
     }
-}
-
-/// Whether the running kernel's Landlock ABI carries `Scope::Signal`
-/// (ABI 6, Linux 6.12+). Callers gate the scope request on this and
-/// skip loudly (audit event) on old kernels instead of relying on
-/// the crate's silent best-effort downgrade.
-pub fn signal_scope_supported() -> bool {
-    abi_version() >= 6
 }

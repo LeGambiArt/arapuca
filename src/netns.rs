@@ -77,20 +77,6 @@ pub fn mount_ns_available() -> bool {
 /// Timeout for the netns probe.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn probe_does_not_panic() {
-        // On most Linux systems this returns true.
-        // On restricted systems or non-Linux, it returns false.
-        // Either is valid — just verify no panic.
-        let result = available();
-        eprintln!("netns available: {result}");
-    }
-}
-
 /// Runs `unshare --user --ipc --map-root-user -- /bin/true` — the
 /// exact invocation an IPC-namespace launch needs (CLONE_NEWIPC
 /// requires CAP_SYS_ADMIN over the user namespace).
@@ -103,5 +89,19 @@ pub fn ipcns_available() -> bool {
     match result {
         Ok(status) => status.success(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_does_not_panic() {
+        // On most Linux systems this returns true.
+        // On restricted systems or non-Linux, it returns false.
+        // Either is valid — just verify no panic.
+        let result = available();
+        eprintln!("netns available: {result}");
     }
 }

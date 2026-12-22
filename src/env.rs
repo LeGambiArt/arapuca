@@ -855,12 +855,8 @@ mod tests {
                     .any(|r| *r == format!("/run/user/{uid}/systemd/private"))
             );
             // Builtin privileged roots ride the default config too.
-            assert!(roots.iter().any(|r| *r == "/run/docker.sock"));
-            assert!(
-                roots
-                    .iter()
-                    .any(|r| *r == "/run/systemd/io.systemd.Manager")
-            );
+            assert!(roots.contains(&"/run/docker.sock"));
+            assert!(roots.contains(&"/run/systemd/io.systemd.Manager"));
         }
         #[cfg(not(seccomp_supported))]
         assert!(unotify_env(&profile).is_none());
@@ -888,8 +884,10 @@ mod tests {
         // roots only, session daemons reachable.
         #[cfg(seccomp_supported)]
         {
-            let mut profile = crate::Profile::default();
-            profile.unix_socket_connect_policy = crate::UnixSocketConnectPolicy::DenyPrivileged;
+            let mut profile = crate::Profile {
+                unix_socket_connect_policy: crate::UnixSocketConnectPolicy::DenyPrivileged,
+                ..Default::default()
+            };
             // SAFETY: getuid takes no arguments.
             let uid = unsafe { libc::getuid() };
             let (_, v) = unotify_env(&profile).expect("config");
@@ -1021,7 +1019,7 @@ mod tests {
 
     #[test]
     fn filter_drops_interpreter_injection() {
-        let blocked = vec![
+        let blocked = [
             "BASH_ENV",
             "ENV",
             "PYTHONPATH",

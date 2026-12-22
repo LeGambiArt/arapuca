@@ -825,13 +825,14 @@ mod unix_policy_tests {
 
     #[test]
     fn deny_unix_sockets_supersedes_the_connect_policy() {
-        let mut profile = crate::Profile {
+        let profile = crate::Profile {
             deny_unix_sockets: true,
             ..Default::default()
         };
         assert!(!profile.unix_socket_connect_policy_active());
         #[cfg(seccomp_supported)]
         {
+            let mut profile = profile;
             profile.deny_unix_sockets = false;
             assert!(profile.unix_socket_connect_policy_active());
         }
@@ -854,11 +855,16 @@ mod unix_policy_tests {
 
     #[test]
     fn mach_lookup_services_are_exact_safe_names() {
-        let mut profile = Profile::default();
-        profile.mach_lookup_services = vec!["mul-xpc (Apple)_OpenStep".into()];
+        let profile = Profile {
+            mach_lookup_services: vec!["mul-xpc (Apple)_OpenStep".into()],
+            ..Default::default()
+        };
         assert!(profile.validate_mach_lookup_services().is_ok());
 
-        profile.mach_lookup_services = vec!["service\") (allow default) (deny nothing \"".into()];
+        let mut profile = Profile {
+            mach_lookup_services: vec!["service\") (allow default) (deny nothing \"".into()],
+            ..Default::default()
+        };
         assert!(profile.validate_mach_lookup_services().is_err());
         profile.mach_lookup_services = vec!["com.apple.*".into()];
         assert!(profile.validate_mach_lookup_services().is_err());
@@ -1000,9 +1006,11 @@ mod userns_tests {
 
     #[test]
     fn userns_rejects_netns_and_pidns_combinations() {
-        let mut profile = Profile::default();
-        profile.use_userns = true;
-        profile.use_netns = true;
+        let mut profile = Profile {
+            use_userns: true,
+            use_netns: true,
+            ..Default::default()
+        };
         assert!(profile.validate_userns().is_err());
         profile.use_netns = false;
         profile.use_pidns = true;
@@ -1023,8 +1031,10 @@ mod scope_signals_tests {
         // enforces Baseline even when Strict was requested. Without the
         // shared derivation the two could diverge and the record would
         // misreport the enforced filter.
-        let mut p = Profile::default();
-        p.seccomp_profile = SeccompProfile::Strict;
+        let mut p = Profile {
+            seccomp_profile: SeccompProfile::Strict,
+            ..Default::default()
+        };
         assert_eq!(p.effective_seccomp_profile(), SeccompProfile::Strict);
         p.allow_network_listeners = true;
         // The downgrade is Linux-only: only there does the wrapper

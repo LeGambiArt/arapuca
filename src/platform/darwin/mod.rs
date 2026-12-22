@@ -870,26 +870,20 @@ mod tests {
 
     #[test]
     fn cpu_budget_respects_the_explicit_cap() {
+        let budget = |cpu_timeout_secs: u64, max_cpu_pct: u32| crate::Profile {
+            cpu_timeout_secs,
+            max_cpu_pct,
+            ..Default::default()
+        };
         // Explicit cap wins when the pct share would allow more: 200%
         // over a 300s window derives 600s, but the cap is 300s.
-        let mut profile = crate::Profile::default();
-        profile.cpu_timeout_secs = 300;
-        profile.max_cpu_pct = 200;
-        assert_eq!(Darwin::cpu_budget_seconds(&profile), 300);
-
+        assert_eq!(Darwin::cpu_budget_seconds(&budget(300, 200)), 300);
         // pct share under the cap is honored: 50% over 7200s = 3600s.
-        profile.cpu_timeout_secs = 7200;
-        profile.max_cpu_pct = 50;
-        assert_eq!(Darwin::cpu_budget_seconds(&profile), 3600);
-
+        assert_eq!(Darwin::cpu_budget_seconds(&budget(7200, 50)), 3600);
         // pct-only keeps the 30-minute window.
-        profile.cpu_timeout_secs = 0;
-        profile.max_cpu_pct = 100;
-        assert_eq!(Darwin::cpu_budget_seconds(&profile), 1800);
-
+        assert_eq!(Darwin::cpu_budget_seconds(&budget(0, 100)), 1800);
         // Neither knob set: no cap.
-        profile.max_cpu_pct = 0;
-        assert_eq!(Darwin::cpu_budget_seconds(&profile), 0);
+        assert_eq!(Darwin::cpu_budget_seconds(&budget(0, 0)), 0);
     }
 
     fn test_config_with_extra_fds(fds: Vec<i32>) -> crate::Config {
