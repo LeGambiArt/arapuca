@@ -317,7 +317,11 @@ impl CgroupManager {
         limits: &CgroupLimits,
     ) -> crate::Result<ControllerWriteStatus> {
         let mut status = ControllerWriteStatus {
-            swap_disabled: true,
+            // Honest default: nothing was disabled. The flag flips to
+            // true only when the memory.swap.max write succeeds, so
+            // runs without an applied memory controller report false
+            // instead of claiming a swap limit that never existed.
+            swap_disabled: false,
             memory_applied: false,
             pids_applied: false,
             cpu_applied: false,
@@ -333,9 +337,13 @@ impl CgroupManager {
                 write_cgroup_file(cg_path, "memory.max", &mem_max.to_string())?;
                 let mem_high = mem_max / 10 * 9;
                 write_cgroup_file(cg_path, "memory.high", &mem_high.to_string())?;
-                if let Err(e) = write_cgroup_file(cg_path, "memory.swap.max", "0") {
-                    log::warn!("cgroup: memory.swap.max: {e} (continuing)");
-                    status.swap_disabled = false;
+                match write_cgroup_file(cg_path, "memory.swap.max", "0") {
+                    Ok(()) => {
+                        status.swap_disabled = true;
+                    }
+                    Err(e) => {
+                        log::warn!("cgroup: memory.swap.max: {e} (continuing)");
+                    }
                 }
                 status.memory_applied = true;
             } else {

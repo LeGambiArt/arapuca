@@ -1195,7 +1195,7 @@ impl Sandbox for Linux {
                             }
                         }
                         if let Some(p) = result.path {
-                            if !result.swap_disabled {
+                            if result.memory_applied && !result.swap_disabled {
                                 log::warn!("cgroup: memory.swap.max could not be set");
                             }
                             if let Some(ref ctx) = audit_ctx {
