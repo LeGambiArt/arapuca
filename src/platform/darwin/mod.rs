@@ -426,6 +426,7 @@ impl Sandbox for Darwin {
             llm_socket,
             allow_network,
             allow_keychain: cfg.profile.allow_keychain,
+            allow_exec: cfg.profile.allow_exec,
             mach_lookup_services: cfg.profile.mach_lookup_services.clone(),
             allow_network_listeners: cfg.profile.allow_network_listeners,
             tty: cfg.tty,
