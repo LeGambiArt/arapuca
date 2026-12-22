@@ -348,6 +348,10 @@ On Linux (kernel 5.13+), **arapuca** enforces:
 :   Restricts filesystem access to the paths listed in
     **ARAPUCA_READ_PATHS** and **ARAPUCA_WRITE_PATHS**. All other
     paths are inaccessible. Supports ABI versions 1 through 6.
+    On kernels whose ABI cannot carry every requested access right
+    the ruleset applies partially; the wrapper's Landlock layer
+    record then reads `degraded` (surfaced as a warning by the
+    launcher's wrapper-audit validation) instead of `applied`.
 
 **Seccomp BPF**
 :   Installs a syscall filter with two tiers:
