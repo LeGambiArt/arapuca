@@ -413,15 +413,29 @@ fn launch_vm(
             }
 
             // Close all FDs except stdin/stdout/stderr and the
-            // passt parent_fd (if networking is enabled).
+            // passt parent_fd (if networking is enabled). The child
+            // becomes the VM in-process (krun_set_exec never execves),
+            // so this is its only sweep: an unchecked close_range
+            // failure (pre-5.9 kernel returns ENOSYS) would silently
+            // pass every inherited fd to the guest. Fail closed like
+            // the surrounding prctl calls.
             let keep_fd = net_fd.unwrap_or(-1);
-            if keep_fd >= 3 {
+            let closed = if keep_fd >= 3 {
+                let mut ok = true;
                 if keep_fd > 3 {
-                    libc::syscall(libc::SYS_close_range, 3u32, (keep_fd - 1) as u32, 0u32);
+                    ok = ok
+                        && libc::syscall(libc::SYS_close_range, 3u32, (keep_fd - 1) as u32, 0u32)
+                            == 0;
                 }
-                libc::syscall(libc::SYS_close_range, (keep_fd + 1) as u32, u32::MAX, 0u32);
+                ok && libc::syscall(libc::SYS_close_range, (keep_fd + 1) as u32, u32::MAX, 0u32)
+                    == 0
             } else {
-                libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
+                libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) == 0
+            };
+            if !closed {
+                let msg = b"arapuca: microvm: fd sweep failed; refusing to start the VM\n";
+                libc::write(2, msg.as_ptr().cast(), msg.len());
+                libc::_exit(1);
             }
         }
 
