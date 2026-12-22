@@ -8,9 +8,11 @@
 use std::path::Path;
 
 use landlock::{
-    ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    RulesetStatus, Scope, make_bitflags, path_beneath_rules,
+    ABI, Access, AccessFs, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope,
+    make_bitflags, path_beneath_rules,
 };
+
+pub use landlock::RulesetStatus;
 
 use crate::{Error, Profile};
 
@@ -51,7 +53,7 @@ pub fn apply(
     profile: &Profile,
     target_binary: Option<&Path>,
     scope_signals: bool,
-) -> crate::Result<()> {
+) -> crate::Result<RulesetStatus> {
     let read_paths = &profile.read_paths;
     let write_paths = &profile.write_paths;
 
@@ -148,7 +150,7 @@ pub fn apply(
     match status.ruleset {
         RulesetStatus::FullyEnforced => {
             log::info!("landlock: applied (FullyEnforced, ABI {:?})", abi_version());
-            Ok(())
+            Ok(RulesetStatus::FullyEnforced)
         }
         RulesetStatus::PartiallyEnforced => {
             let abi = abi_version();
@@ -169,7 +171,7 @@ pub fn apply(
             if !missing.is_empty() {
                 log::warn!("landlock: ABI {abi} — not enforced: {}", missing.join(", "));
             }
-            Ok(())
+            Ok(RulesetStatus::PartiallyEnforced)
         }
         RulesetStatus::NotEnforced => Err(Error::Landlock("ruleset not enforced".into())),
     }

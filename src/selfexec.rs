@@ -322,12 +322,28 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
         // Derived and ABI-gated launcher-side; the env var carries
         // the effective bool.
         let scope_signals = std::env::var("ARAPUCA_SCOPE_SIGNALS").as_deref() == Ok("1");
-        if let Err(e) = crate::landlock::apply(&profile, Some(target), scope_signals) {
-            audit_layer(audit_fd, "Landlock", false, Some(&e.to_string()));
-            write_stderr(&format!("arapuca: selfexec: landlock: {e}\n"));
-            unsafe { libc::_exit(1) };
+        match crate::landlock::apply(&profile, Some(target), scope_signals) {
+            Err(e) => {
+                audit_layer(audit_fd, "Landlock", false, Some(&e.to_string()));
+                write_stderr(&format!("arapuca: selfexec: landlock: {e}\n"));
+                unsafe { libc::_exit(1) };
+            }
+            Ok(crate::landlock::RulesetStatus::FullyEnforced) => {
+                audit_layer(audit_fd, "Landlock", true, None);
+            }
+            Ok(_) => {
+                // Partial enforcement is weaker than the profile asked
+                // for (old kernel ABI): record it as degraded so audit
+                // consumers cannot read a partially applied ruleset as
+                // fully enforced.
+                crate::wrapper::audit_layer_status(
+                    audit_fd,
+                    "Landlock",
+                    "degraded",
+                    Some("partially enforced (kernel ABI below requested rights)"),
+                );
+            }
         }
-        audit_layer(audit_fd, "Landlock", true, None);
     }
 
     // ── Proxy bridge ──────────────────────────────────────────────
