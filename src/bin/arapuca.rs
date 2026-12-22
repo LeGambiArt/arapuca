@@ -2282,6 +2282,13 @@ fn fork_connect_proxy(
             }
         }
 
+        // Bound glibc's DNS resolver before the first resolution (the
+        // library-side twin in bridge.rs has the full rationale: the
+        // resolver reads RES_OPTIONS once, at the pre-init lookup
+        // directly below).
+        // SAFETY: single-threaded fork child before any thread start.
+        unsafe { std::env::set_var("RES_OPTIONS", "timeout:5 attempts:1") };
+
         // Pre-initialize NSS before seccomp — forces dlopen of all
         // NSS modules. Using an unresolvable FQDN traverses the
         // entire nsswitch hosts chain (files, mymachines, resolve,

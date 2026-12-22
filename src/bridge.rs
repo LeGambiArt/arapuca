@@ -1924,6 +1924,15 @@ pub fn fork_connect_proxy(
             }
         }
 
+        // Bound glibc's DNS resolver before the first resolution: the
+        // resolver reads RES_OPTIONS once at initialization, which the
+        // pre-init lookup below triggers, so a later setenv would have
+        // no effect. Without a bound, attacker-controlled slow DNS can
+        // hold every one of MAX_CONNECTIONS relay slots for the
+        // system default timeout (~25-30s with retries).
+        // SAFETY: single-threaded fork child before any thread start.
+        unsafe { std::env::set_var("RES_OPTIONS", "timeout:5 attempts:1") };
+
         // Pre-initialize NSS before seccomp — forces dlopen of all
         // NSS modules. Using an unresolvable FQDN traverses the
         // entire nsswitch hosts chain. Must happen before seccomp
