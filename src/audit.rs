@@ -396,6 +396,10 @@ pub enum DropReason {
     ShellInjection,
     WindowsShimInjection,
     RuntimeInjection,
+    /// Disables or redirects package-source integrity: TLS
+    /// verification toggles, module/proxy redirection, checksum
+    /// bypasses, and CA injection for language package managers.
+    SupplyChain,
 }
 
 /// An environment variable that was dropped during filtering.

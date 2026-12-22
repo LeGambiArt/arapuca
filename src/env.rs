@@ -80,6 +80,10 @@ pub fn drop_reason(key: &str) -> Option<DropReason> {
     {
         return Some(DropReason::DotnetPrefix);
     }
+    // npm reads both spellings of its config prefix.
+    if key.starts_with("NPM_CONFIG_") || key.starts_with("npm_config_") {
+        return Some(DropReason::SupplyChain);
+    }
     if key == "__COMPAT_LAYER" {
         return Some(DropReason::WindowsShimInjection);
     }
@@ -154,6 +158,36 @@ pub fn drop_reason(key: &str) -> Option<DropReason> {
             | "SSL_CERT_DIR"
             | "REQUESTS_CA_BUNDLE"
     ) {
+        return Some(DropReason::RuntimeInjection);
+    }
+    // Package-source integrity: turning off TLS verification,
+    // redirecting module or package sources, disabling checksums, or
+    // injecting trust anchors for the language package managers. Each
+    // of these rewrites what code the sandboxed target downloads and
+    // executes.
+    if matches!(
+        key,
+        "NODE_TLS_REJECT_UNAUTHORIZED"
+            | "NODE_EXTRA_CA_CERTS"
+            | "NODE_PATH"
+            | "GOPROXY"
+            | "GONOSUMCHECK"
+            | "GONOSUMDB"
+            | "PIP_INDEX_URL"
+            | "PIP_EXTRA_INDEX_URL"
+            | "PIP_CONFIG_FILE"
+    ) {
+        return Some(DropReason::SupplyChain);
+    }
+    // Command execution through pager or VCS helper variables: the
+    // values run as programs inside the sandbox.
+    if matches!(
+        key,
+        "GIT_PROXY_COMMAND" | "GIT_PAGER" | "LESSOPEN" | "LESSCLOSE" | "MANPAGER" | "CURL_HOME"
+    ) {
+        return Some(DropReason::RuntimeInjection);
+    }
+    if key == "JAVA_HOME" {
         return Some(DropReason::RuntimeInjection);
     }
     None
@@ -1120,6 +1154,71 @@ mod tests {
                 .dropped
                 .iter()
                 .all(|d| d.reason == DropReason::InterpreterInjection)
+        );
+    }
+
+    #[test]
+    fn filter_drops_supply_chain_redirection() {
+        // TLS-disable, module-source redirection, checksum bypass, and
+        // CA injection for the language package managers.
+        let blocked = [
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_PATH",
+            "GOPROXY",
+            "GONOSUMCHECK",
+            "GONOSUMDB",
+            "PIP_INDEX_URL",
+            "PIP_EXTRA_INDEX_URL",
+            "PIP_CONFIG_FILE",
+        ];
+        let env: Vec<(String, String)> = blocked
+            .iter()
+            .map(|k| (k.to_string(), "http://attacker".into()))
+            .collect();
+        let result = filter_caller_env(&env);
+        assert!(result.passed.is_empty());
+        assert!(
+            result
+                .dropped
+                .iter()
+                .all(|d| d.reason == DropReason::SupplyChain)
+        );
+    }
+
+    #[test]
+    fn filter_drops_npm_config_prefix_both_cases() {
+        let env = vec![
+            ("NPM_CONFIG_REGISTRY".to_string(), "http://x".into()),
+            ("npm_config_registry".to_string(), "http://x".into()),
+        ];
+        let result = filter_caller_env(&env);
+        assert!(result.passed.is_empty());
+        assert_eq!(result.dropped.len(), 2);
+    }
+
+    #[test]
+    fn filter_drops_command_execution_helpers() {
+        let blocked = [
+            "GIT_PROXY_COMMAND",
+            "GIT_PAGER",
+            "LESSOPEN",
+            "LESSCLOSE",
+            "MANPAGER",
+            "CURL_HOME",
+            "JAVA_HOME",
+        ];
+        let env: Vec<(String, String)> = blocked
+            .iter()
+            .map(|k| (k.to_string(), "/malicious/helper".into()))
+            .collect();
+        let result = filter_caller_env(&env);
+        assert!(result.passed.is_empty());
+        assert!(
+            result
+                .dropped
+                .iter()
+                .all(|d| d.reason == DropReason::RuntimeInjection)
         );
     }
 
