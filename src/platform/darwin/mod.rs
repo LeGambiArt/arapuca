@@ -60,18 +60,19 @@ impl Darwin {
         (factor * duration_secs as f64) as u64
     }
 
-    /// Compose the wrapper's CPU-time budget from the profile. An
-    /// explicit cpu_timeout_secs is the hard cap and the window the
-    /// max_cpu_pct share is measured against; with no explicit cap the
-    /// share is measured against a 30-minute window (the pre-existing
-    /// default) and the derived value is the only cap. The result must
-    /// never exceed the explicit cap: wrapper_env may already carry
-    /// ARAPUCA_RLIMIT_CPU from cpu_timeout_secs and a later duplicate
-    /// silently wins.
+    /// The wrapper's CPU-time budget from the profile. An explicit
+    /// cpu_timeout_secs IS the RLIMIT_CPU budget, matching the
+    /// documented independence from max_cpu_pct and the Linux
+    /// behavior (where max_cpu_pct only shapes scheduling via cgroup
+    /// cpu.max): wrapper_env already pushes
+    /// ARAPUCA_RLIMIT_CPU=cpu_timeout_secs and a later duplicate
+    /// silently wins, so this must push the same value. With no
+    /// explicit budget, max_cpu_pct derives one against a 30-minute
+    /// window (the pre-existing default) — darwin has no cgroup, so
+    /// the share is the only approximation of the scheduling knob.
     fn cpu_budget_seconds(profile: &crate::Profile) -> u64 {
         if profile.cpu_timeout_secs > 0 {
-            let window = profile.cpu_timeout_secs;
-            Self::cpu_pct_to_seconds(profile.max_cpu_pct, window).min(window)
+            profile.cpu_timeout_secs
         } else {
             Self::cpu_pct_to_seconds(profile.max_cpu_pct, 30 * 60)
         }
@@ -869,17 +870,18 @@ mod tests {
     }
 
     #[test]
-    fn cpu_budget_respects_the_explicit_cap() {
+    fn cpu_budget_is_independent_of_max_cpu_pct() {
         let budget = |cpu_timeout_secs: u64, max_cpu_pct: u32| crate::Profile {
             cpu_timeout_secs,
             max_cpu_pct,
             ..Default::default()
         };
-        // Explicit cap wins when the pct share would allow more: 200%
-        // over a 300s window derives 600s, but the cap is 300s.
+        // The explicit budget wins regardless of the share knob: the
+        // rustdoc promises independence from max_cpu_pct and Linux
+        // enforces it. The 50% case is the discriminating one — a
+        // min(share, cap) composition would yield 150 here.
         assert_eq!(Darwin::cpu_budget_seconds(&budget(300, 200)), 300);
-        // pct share under the cap is honored: 50% over 7200s = 3600s.
-        assert_eq!(Darwin::cpu_budget_seconds(&budget(7200, 50)), 3600);
+        assert_eq!(Darwin::cpu_budget_seconds(&budget(300, 50)), 300);
         // pct-only keeps the 30-minute window.
         assert_eq!(Darwin::cpu_budget_seconds(&budget(0, 100)), 1800);
         // Neither knob set: no cap.
