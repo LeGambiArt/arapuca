@@ -201,6 +201,7 @@ arapuca run \
 | `--pids N` | Max processes in the run's cgroup. Helpers count against it: with the default unix socket connect policy active the supervisor takes one slot, so `--pids 8` leaves 7 for the target and its children. |
 | `--task-id NAME` | Identifier for cgroup and audit |
 | `--allow-host H:P` | Allow HTTPS to host:port or `*.domain:port` via CONNECT proxy (Linux) |
+| `--allow-keychain` | Allow macOS Keychain access; points HOME at the real home dir. Widens the sandbox: the target can read any Keychain item the invoking user can — trusted tools only (macOS) |
 | `--deny-network` | Block all network; capture DNS queries as audit events (Linux) |
 | `--userns` | Run under a user namespace (current uid/gid mapped 1:1, capless, host network shared; isolation only — Linux) |
 | `--proxy-socket P` | Run in a network namespace whose loopback is bridged to the Unix socket at `P` (Linux) |
