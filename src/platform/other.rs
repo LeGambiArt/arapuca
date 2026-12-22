@@ -148,6 +148,7 @@ impl Sandbox for Other {
 
         super::fd::validate_extra_fds(&cfg.extra_fds, cfg)?;
         let mut fds_to_inherit = std::mem::ManuallyDrop::new(cfg.extra_fds.clone());
+        let target_window_len = fds_to_inherit.len();
 
         // SAFETY: pre_exec runs between fork and exec. Only async-signal-safe
         // functions are used (setsid, fcntl, dup2, close). ManuallyDrop
@@ -164,9 +165,10 @@ impl Sandbox for Other {
             });
         }
 
-        let child = command
-            .spawn()
-            .map_err(|e| Error::Process(format!("start process: {e}")))?;
+        let reserved_window = super::fd::reserve_target_window(target_window_len);
+        let spawn_result = command.spawn();
+        super::fd::close_reserved(&reserved_window);
+        let child = spawn_result.map_err(|e| Error::Process(format!("start process: {e}")))?;
 
         if let Some(ref ctx) = audit_ctx {
             if let Err(e) = ctx.emit(AuditEvent::ProcessStarted {

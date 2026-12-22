@@ -674,6 +674,9 @@ impl Sandbox for Darwin {
             })?;
         }
 
+        // Capture the remap-window size before the Vec moves into the
+        // pre_exec closure; the reservation below needs it.
+        let target_window_len = fds_to_inherit.len();
         // SAFETY: pre_exec runs between fork and exec. Only async-signal-safe
         // functions are used (setsid, fcntl, dup2, close, ioctl).
         // ManuallyDrop prevents free() on the Vec in the child process.
@@ -732,7 +735,13 @@ impl Sandbox for Darwin {
 
         let pre_spawn_time = std::time::SystemTime::now();
 
-        let child = command.spawn().map_err(|e| {
+        // Hold the remap window so the runtime's spawn-time allocations
+        // (the child-error pipe) cannot land inside it; see
+        // fd::reserve_target_window.
+        let reserved_window = super::fd::reserve_target_window(target_window_len);
+        let spawn_result = command.spawn();
+        super::fd::close_reserved(&reserved_window);
+        let child = spawn_result.map_err(|e| {
             if let Some(m) = pty_master_fd {
                 // SAFETY: valid FD from openpty, cleanup on spawn failure.
                 unsafe { libc::close(m) };
