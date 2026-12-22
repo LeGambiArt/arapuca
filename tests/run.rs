@@ -18,8 +18,9 @@ fn arapuca_bin() -> PathBuf {
 
 #[test]
 fn path_confinement_blocks_unallowed_reads() {
-    // Create the file outside /tmp (which is a default write path).
-    // Use the current directory (repo root) which is NOT in defaults.
+    // Create the file outside the granted paths (/tmp is not granted
+    // by default at all). Use the current directory (repo root),
+    // which is NOT in defaults.
     let dir = tempfile::Builder::new()
         .prefix("arapuca-confinement-")
         .tempdir_in(std::env::current_dir().unwrap())
@@ -47,7 +48,7 @@ fn path_confinement_blocks_unallowed_reads() {
 #[test]
 fn read_only_enforcement() {
     // Use a directory outside defaults so the :ro flag is the only
-    // access grant. /tmp is a default write path so it can't be used.
+    // access grant. /tmp is not granted by default, so it can't be used.
     let dir = tempfile::Builder::new()
         .prefix("arapuca-ro-")
         .tempdir_in(std::env::current_dir().unwrap())
@@ -1227,7 +1228,7 @@ fn cwd_with_write_mount_allows_writing() {
     );
 }
 
-// ─── /tmp write restriction tests ─────────────────────────────
+// ─── /tmp access restriction tests ─────────────────────────────
 
 #[test]
 fn private_tmpdir_writable_but_slash_tmp_blocked() {
@@ -1249,7 +1250,7 @@ fn private_tmpdir_writable_but_slash_tmp_blocked() {
     );
     assert!(
         stdout.contains("TMP_BLOCKED"),
-        "/tmp should be read-only by default: {stdout}"
+        "/tmp should not be accessible by default: {stdout}"
     );
 }
 
