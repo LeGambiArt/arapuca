@@ -89,7 +89,12 @@ assert uid_fields == [str(outside_uid), str(outside_uid), "1"], uid_map
 gid_fields = gid_map.split()
 assert gid_fields == [str(outside_gid), str(outside_gid), "1"], gid_map
 assert int(cap_eff, 16) == 0, cap_eff
-assert shadow_uid == 65534, shadow_uid
+# Root's files only show as the overflow uid (65534) for a
+# non-root launcher whose map leaves uid 0 unmapped; when the
+# launcher itself is root (containers), uid 0 maps 1:1 and shadow
+# keeps its real owner.
+expected_shadow = 0 if outside_uid == 0 else 65534
+assert shadow_uid == expected_shadow, (shadow_uid, outside_uid)
 print("IDENTITY_OK")
 "#;
     // The outside identity travels via the target environment (--env
