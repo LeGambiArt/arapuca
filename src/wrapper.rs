@@ -102,9 +102,17 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
 /// is observability, not a security gate.
 #[cfg(unix)]
 pub fn audit_layer(fd: Option<i32>, layer: &str, ok: bool, error: Option<&str>) {
+    audit_layer_status(fd, layer, if ok { "applied" } else { "failed" }, error);
+}
+
+/// Emit a layer record with an explicit status string — for layers
+/// whose outcome is not binary (e.g. a partially applied override).
+/// Both `layer` and `status` are caller-controlled literals; detail
+/// is JSON-escaped here.
+#[cfg(unix)]
+pub fn audit_layer_status(fd: Option<i32>, layer: &str, status: &str, detail: Option<&str>) {
     let Some(fd) = fd else { return };
-    let status = if ok { "applied" } else { "failed" };
-    let json = if let Some(err) = error {
+    let json = if let Some(err) = detail {
         let escaped = json_escape(err);
         format!(r#"{{"layer":"{layer}","status":"{status}","error":"{escaped}"}}"#)
     } else {
@@ -138,15 +146,34 @@ pub fn write_stderr(msg: &str) {
     let _ = unsafe { libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len()) };
 }
 
+/// Outcome of the resolv.conf override, distinguishing the two
+/// halves of the operation so the audit record can be truthful
+/// about each: the bind mount is what makes DNS capture work; the
+/// read-only remount only hardens the file against the target.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvOutcome {
+    /// Bind mount and read-only remount both applied: DNS capture is
+    /// active and the target cannot rewrite the file.
+    Applied,
+    /// Bind mount applied (DNS capture works) but the read-only
+    /// remount failed: the bind-mounted resolv.conf stays writable by
+    /// the target, which can rewrite or empty it to degrade DNS
+    /// observability. Egress stays confined by the network namespace.
+    Degraded(i32),
+    /// Bind mount failed: no override, the target keeps the host
+    /// resolv.conf view and DNS capture sees nothing.
+    Failed(i32),
+}
+
 /// Bind-mount a custom resolv.conf with `nameserver 127.0.0.1` over
 /// `/etc/resolv.conf` for DNS capture. Called inside the mount
 /// namespace before Landlock.
 ///
 /// Uses PID in the temp filename to avoid races under concurrent
 /// launches. Remounts read-only after the bind mount.
-/// Returns true on success, false on failure.
 #[cfg(target_os = "linux")]
-pub fn override_resolv_conf() -> bool {
+pub fn override_resolv_conf() -> ResolvOutcome {
     let tmpdir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
     let pid = std::process::id();
     let mut rand_buf = [0u8; 8];
@@ -178,24 +205,29 @@ pub fn override_resolv_conf() -> bool {
     {
         Ok(f) => f,
         Err(_) => {
+            // Capture errno before any libc call can clobber it.
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             write_stderr("arapuca: failed to create resolv.conf override\n");
-            return false;
+            return ResolvOutcome::Failed(errno);
         }
     };
     if f.write_all(b"nameserver 127.0.0.1\n").is_err() {
+        // Same ordering: errno first, then the stderr write and the
+        // cleanup unlink (both of which can overwrite errno).
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         write_stderr("arapuca: failed to write resolv.conf override\n");
         let _ = std::fs::remove_file(&path);
-        return false;
+        return ResolvOutcome::Failed(errno);
     }
     drop(f);
 
     let src = match std::ffi::CString::new(path.as_str()) {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(_) => return ResolvOutcome::Failed(0),
     };
     let dst = match std::ffi::CString::new("/etc/resolv.conf") {
         Ok(s) => s,
-        Err(_) => return false,
+        Err(_) => return ResolvOutcome::Failed(0),
     };
 
     let ret = unsafe {
@@ -208,12 +240,13 @@ pub fn override_resolv_conf() -> bool {
         )
     };
     if ret != 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         write_stderr(&format!(
             "arapuca: resolv.conf bind mount failed: {}\n",
             std::io::Error::last_os_error()
         ));
         let _ = std::fs::remove_file(&path);
-        return false;
+        return ResolvOutcome::Failed(errno);
     }
 
     let ret = unsafe {
@@ -221,16 +254,32 @@ pub fn override_resolv_conf() -> bool {
             std::ptr::null(),
             dst.as_ptr(),
             std::ptr::null(),
-            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+            // In a user namespace the nosuid/nodev/noexec flags are
+            // LOCKED on the mount: a remount that omits them tries to
+            // clear them and the kernel refuses with EPERM. Passing
+            // them explicitly preserves them (and is correct for a
+            // config file regardless of namespace).
+            libc::MS_BIND
+                | libc::MS_REMOUNT
+                | libc::MS_RDONLY
+                | libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOEXEC,
             std::ptr::null(),
         )
     };
     if ret != 0 {
-        write_stderr("arapuca: resolv.conf remount-ro failed\n");
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        write_stderr(&format!(
+            "arapuca: resolv.conf remount-ro failed (errno {errno}): \
+             resolv.conf stays writable by the target\n"
+        ));
+        let _ = std::fs::remove_file(&path);
+        return ResolvOutcome::Degraded(errno);
     }
 
     let _ = std::fs::remove_file(&path);
-    true
+    ResolvOutcome::Applied
 }
 
 #[cfg(test)]
@@ -240,6 +289,31 @@ mod tests {
     #[test]
     fn json_escape_plain() {
         assert_eq!(json_escape("hello world"), "hello world");
+    }
+
+    /// The degraded resolv.conf record: a partial application must
+    /// serialize with its own status, not as an "applied" line with
+    /// an error bolted on (that shape would be indistinguishable
+    /// from a clean apply downstream).
+    #[cfg(unix)]
+    #[test]
+    fn audit_layer_status_writes_partial_application_records() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        audit_layer_status(
+            Some(fds[1]),
+            "ResolvConfOverride",
+            "degraded",
+            Some("read-only remount failed (errno 1)"),
+        );
+        unsafe { libc::close(fds[1]) };
+        let mut buf = [0u8; 512];
+        // SAFETY: read end of the pipe we just wrote to.
+        let n = unsafe { libc::read(fds[0], buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        unsafe { libc::close(fds[0]) };
+        let line = String::from_utf8_lossy(&buf[..n.max(0) as usize]);
+        let expected = "{\"layer\":\"ResolvConfOverride\",\"status\":\"degraded\",\"error\":\"read-only remount failed (errno 1)\"}";
+        assert_eq!(line.trim(), expected);
     }
 
     #[test]

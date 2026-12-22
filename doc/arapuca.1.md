@@ -331,6 +331,15 @@ On Linux (kernel 5.13+), **arapuca** enforces:
 :   Set before Landlock and seccomp. Prevents privilege escalation via
     setuid binaries.
 
+**DNS capture (resolv.conf override)**
+:   Under **-\-deny-network** the sandbox bind-mounts a `nameserver
+    127.0.0.1` resolv.conf over `/etc/resolv.conf` before Landlock. The
+    audit record distinguishes the two halves: `applied` (bind mount and
+    read-only remount both fine), `degraded` (bind mount active, DNS
+    capture works, but the read-only remount failed — the target can
+    rewrite the file and degrade query observability; egress stays
+    confined), or `failed` (no override).
+
 **PR_SET_PDEATHSIG**
 :   Sends **SIGKILL** to the subprocess if the parent process dies.
     Prevents orphaned sandboxed processes.

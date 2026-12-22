@@ -292,8 +292,30 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
 
         // Bind-mount resolv.conf when DNS capture is active.
         if std::env::var("ARAPUCA_DNS_AUDIT_FD").is_ok() {
-            let ok = crate::wrapper::override_resolv_conf();
-            audit_layer(audit_fd, "ResolvConfOverride", ok, None);
+            match crate::wrapper::override_resolv_conf() {
+                crate::wrapper::ResolvOutcome::Applied => {
+                    audit_layer(audit_fd, "ResolvConfOverride", true, None);
+                }
+                crate::wrapper::ResolvOutcome::Degraded(errno) => {
+                    crate::wrapper::audit_layer_status(
+                        audit_fd,
+                        "ResolvConfOverride",
+                        "degraded",
+                        Some(&format!(
+                            "read-only remount failed (errno {errno}): DNS capture is active \
+                             but the target can rewrite resolv.conf"
+                        )),
+                    );
+                }
+                crate::wrapper::ResolvOutcome::Failed(errno) => {
+                    audit_layer(
+                        audit_fd,
+                        "ResolvConfOverride",
+                        false,
+                        Some(&format!("bind mount failed (errno {errno})")),
+                    );
+                }
+            }
         }
 
         let target = std::path::Path::new(&cmd);

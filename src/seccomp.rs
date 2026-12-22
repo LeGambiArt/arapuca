@@ -826,11 +826,20 @@ fn tier2_eperm_syscalls() -> Vec<i64> {
 /// Summary of the seccomp filter policy for audit reporting.
 pub(crate) struct SeccompSummary {
     pub tier1_kill_count: usize,
-    /// Count of unconditional EPERM syscalls only (symlinkat, linkat, etc.).
-    /// Does not include argument-filtered rules (socket domain check,
-    /// prctl argument check, execveat AT_EMPTY_PATH check, clone namespace
-    /// flags check) — those are reported as separate bool flags below.
+    /// Count of unconditional EPERM syscalls only (symlinkat, linkat,
+    /// etc.; baseline: tkill + perf_event_open). Does not include
+    /// argument-filtered rules (socket domain check, prctl argument
+    /// check, execveat AT_EMPTY_PATH check, clone namespace flags
+    /// check) or the conditionally installed SysV set — both are
+    /// reported as separate bool flags below.
     pub tier2_eperm_count: usize,
+    /// Cross-process resource-control rules (prlimit64/setpriority/
+    /// sched_*/ioprio_set with pid argument != 0) installed: gated
+    /// on the target sharing the host PID namespace, both tiers.
+    pub cross_process_rc_blocked: bool,
+    /// SysV IPC syscall set blocked (strict tier, gated on the
+    /// launch shape not isolating the IPC namespace).
+    pub sysvipc_blocked: bool,
     pub socket_filter: bool,
     pub deny_unix_sockets: bool,
     pub prctl_filter: bool,
@@ -841,11 +850,18 @@ pub(crate) struct SeccompSummary {
     pub kill_filter: bool,
 }
 
-pub(crate) fn summary(profile: &crate::SeccompProfile, deny_unix_sockets: bool) -> SeccompSummary {
+pub(crate) fn summary(
+    profile: &crate::SeccompProfile,
+    deny_unix_sockets: bool,
+    block_cross_process_rc: bool,
+    block_sysvipc: bool,
+) -> SeccompSummary {
     match profile {
         crate::SeccompProfile::Strict => SeccompSummary {
             tier1_kill_count: tier1_kill_syscalls().len(),
             tier2_eperm_count: tier2_eperm_syscalls().len(),
+            cross_process_rc_blocked: block_cross_process_rc,
+            sysvipc_blocked: block_sysvipc,
             socket_filter: true,
             deny_unix_sockets,
             prctl_filter: true,
@@ -857,7 +873,10 @@ pub(crate) fn summary(profile: &crate::SeccompProfile, deny_unix_sockets: bool) 
         },
         crate::SeccompProfile::Baseline => SeccompSummary {
             tier1_kill_count: baseline_kill_syscalls().len(),
-            tier2_eperm_count: 2, // tkill + perf_event_open
+            tier2_eperm_count: 2, // tkill + perf_event_open (unconditional)
+            cross_process_rc_blocked: block_cross_process_rc,
+            // Baseline keeps SysV IPC in both launch shapes.
+            sysvipc_blocked: false,
             socket_filter: false,
             deny_unix_sockets,
             prctl_filter: true,
@@ -2921,6 +2940,27 @@ fn add_sysvipc_rules(rules: &mut HashMap<i64, Vec<SeccompRule>>) {
 #[cfg(test)]
 mod cross_process_resource_tests {
     use super::*;
+
+    #[test]
+    fn summary_reports_the_effective_rule_blocks() {
+        // The audit record must reflect what was installed: the block
+        // booleans carry the argument-filtered tiers the count
+        // deliberately excludes, and baseline never blocks SysV.
+        let s = summary(&crate::SeccompProfile::Strict, false, true, true);
+        assert!(s.cross_process_rc_blocked && s.sysvipc_blocked);
+        assert_eq!(s.tier2_eperm_count, tier2_eperm_syscalls().len());
+
+        let s = summary(&crate::SeccompProfile::Strict, false, false, false);
+        assert!(!s.cross_process_rc_blocked && !s.sysvipc_blocked);
+
+        // Baseline: the rc block installs (pidns-gated), SysV never.
+        let s = summary(&crate::SeccompProfile::Baseline, false, true, true);
+        assert!(s.cross_process_rc_blocked);
+        assert!(!s.sysvipc_blocked);
+        // Pinned: tkill + perf_event_open are the only unconditional
+        // EPERM syscalls in the baseline tier.
+        assert_eq!(s.tier2_eperm_count, 2);
+    }
 
     /// SysV IPC under the strict block: shmget must EPERM when the
     /// block is on, work when it is off, and stay available under

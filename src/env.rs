@@ -369,14 +369,12 @@ pub fn wrapper_env(profile: &crate::Profile) -> crate::Result<Vec<(String, Strin
     // Always emit — never rely on absence encoding a default.
     // Linux::launch() calls env_clear() so ambient vars don't leak,
     // but defense-in-depth: explicit is better than implicit.
-    let seccomp_profile = if cfg!(target_os = "linux") && profile.allow_network_listeners {
-        // AF_INET/AF_INET6 are required for loopback listeners. The network
-        // namespace below remains the actual egress boundary.
-        crate::SeccompProfile::Baseline.as_str()
-    } else {
-        profile.seccomp_profile.as_str()
-    };
-    env.push(("ARAPUCA_SECCOMP_PROFILE".into(), seccomp_profile.into()));
+    // Derived from the shared helper so the wrapper's filter and the
+    // launcher's audit record can never diverge.
+    env.push((
+        "ARAPUCA_SECCOMP_PROFILE".into(),
+        profile.effective_seccomp_profile().as_str().into(),
+    ));
     env.push((
         "ARAPUCA_ALLOW_EXEC".into(),
         if profile.allow_exec { "1" } else { "0" }.into(),

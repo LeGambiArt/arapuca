@@ -423,6 +423,21 @@ impl Profile {
             .unwrap_or(self.seccomp_profile == SeccompProfile::Strict)
     }
 
+    /// The seccomp profile the wrapper will actually enforce.
+    /// `allow_network_listeners` needs AF_INET/AF_INET6 sockets for
+    /// loopback listeners, so the wrapper's tier downgrades Strict to
+    /// Baseline (Linux only; the network namespace remains the actual
+    /// egress boundary). The audit event and the wrapper environment
+    /// must both derive from here so the enforcement record never
+    /// diverges from the installed filter.
+    pub fn effective_seccomp_profile(&self) -> SeccompProfile {
+        if cfg!(target_os = "linux") && self.allow_network_listeners {
+            SeccompProfile::Baseline
+        } else {
+            self.seccomp_profile.clone()
+        }
+    }
+
     /// Effective Unix-socket connect policy after platform
     /// resolution.
     ///
@@ -888,6 +903,29 @@ mod userns_tests {
 #[cfg(test)]
 mod scope_signals_tests {
     use super::*;
+
+    #[test]
+    fn effective_seccomp_profile_downgrades_for_listeners() {
+        // The audit record and the wrapper env both derive from this:
+        // allow_network_listeners needs AF_INET sockets, so the wrapper
+        // enforces Baseline even when Strict was requested. Without the
+        // shared derivation the two could diverge and the record would
+        // misreport the enforced filter.
+        let mut p = Profile::default();
+        p.seccomp_profile = SeccompProfile::Strict;
+        assert_eq!(p.effective_seccomp_profile(), SeccompProfile::Strict);
+        p.allow_network_listeners = true;
+        // The downgrade is Linux-only: only there does the wrapper
+        // seccomp tier exist to downgrade (macOS confinement is
+        // Seatbelt, not seccomp).
+        #[cfg(target_os = "linux")]
+        assert_eq!(p.effective_seccomp_profile(), SeccompProfile::Baseline);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(p.effective_seccomp_profile(), SeccompProfile::Strict);
+        // Baseline passes through unchanged.
+        p.seccomp_profile = SeccompProfile::Baseline;
+        assert_eq!(p.effective_seccomp_profile(), SeccompProfile::Baseline);
+    }
 
     #[test]
     fn scope_signals_derives_from_seccomp_profile() {
