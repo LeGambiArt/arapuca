@@ -1919,6 +1919,16 @@ fn validate_wrapper_audit(read_fd: RawFd) -> bool {
                 sanitize_audit_string(line)
             );
         }
+        if line.contains(r#""status":"skipped""#) {
+            // A layer consciously not installed on this platform
+            // (e.g. seccomp off x86_64/aarch64): nothing was
+            // enforced, so surface it rather than let it read as
+            // silence.
+            log::warn!(
+                "wrapper audit: layer skipped: {}",
+                sanitize_audit_string(line)
+            );
+        }
     }
     has_failures
 }

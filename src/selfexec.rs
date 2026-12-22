@@ -469,7 +469,10 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     }
     #[cfg(not(seccomp_supported))]
     {
-        audit_layer(audit_fd, "Seccomp", true, None);
+        write_stderr("arapuca: selfexec: seccomp not available on this architecture — skipping\n");
+        // "skipped", not "applied": nothing was installed, and an
+        // audit consumer must not read this record as enforcement.
+        crate::wrapper::audit_layer_status(audit_fd, "Seccomp", "skipped", None);
     }
 
     // ── Install USER_NOTIF filter LAST + send listener FD ────────
