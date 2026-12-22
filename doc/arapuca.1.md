@@ -141,6 +141,19 @@ preserved.
     hyphen are rejected (so a mistyped flag cannot be consumed as the name).
     macOS only.
 
+**-\-allow-keychain**
+:   Allow macOS Keychain access. Grants `mach-lookup` for the Keychain
+    services (com.apple.SecurityServer, com.apple.ocspd, and — without
+    networking — com.apple.trustd/trustd.agent) and read access to the
+    system Keychain directories and the metadata store; the user's login
+    keychain directory is added to the read paths. HOME is pointed at the
+    launching user's real home directory, because the Keychain search list
+    is derived from it and the sandbox's default temp HOME omits the login
+    keychain — confinement is unaffected (the mount profile, not `$HOME`,
+    bounds what is accessible). This widens the sandbox: the process can
+    read any Keychain item the invoking user can. Enable only for trusted
+    tools that need Keychain-backed credentials. macOS only.
+
 **-\-allow-network-listeners**
 :   Allow TCP bind and inbound connections. Off by default. On Linux this
     enables a network namespace with loopback up and baseline seccomp; the
