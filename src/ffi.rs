@@ -452,8 +452,13 @@ pub unsafe extern "C" fn arapuca_profile_set_dns_capture(
 
 /// Set micro-VM isolation on a profile with a distro image source.
 ///
-/// After this call, launching with this profile creates a VM instead
-/// of a process-level sandbox. Requires the `microvm` feature.
+/// Records Isolation::MicroVm on the profile. NOTE: the C launch
+/// path dispatches through the platform backend and does not honor
+/// the isolation field — use the `arapuca microvm` CLI subcommand or
+/// the library API for VM launches. The field still participates in
+/// validation (an explicitly requested unix-socket deny policy on a
+/// MicroVm profile fails instead of silently dropping). Requires
+/// the `microvm` feature.
 ///
 /// # Safety
 /// `profile` and `distro`/`version` must be valid pointers.
@@ -1391,9 +1396,12 @@ pub unsafe extern "C" fn arapuca_profile_set_scope_signals(
 /// this flag resolves to an explicitly requested full-deny policy
 /// (fail-closed where the backend cannot enforce it), exactly like
 /// --deny-user-session-sockets on the CLI. Under an explicitly set
-/// AllowAll or middle-ground policy the flag fails validation rather
-/// than silently overriding the operator's choice. Linux
-/// x86_64/aarch64 process isolation only.
+/// AllowAll the flag fails validation rather than silently skipping
+/// the denial; under the explicit middle ground
+/// (unix_socket_connect_policy = DenyPrivileged) it is valid and
+/// re-adds the session roots. Setting the flag back to false does
+/// not demote an already-explicit policy. Linux x86_64/aarch64
+/// process isolation only.
 ///
 /// # Safety
 /// `profile` must be a valid pointer.
@@ -1541,12 +1549,15 @@ pub unsafe extern "C" fn arapuca_profile_add_mach_lookup_service(
 ///
 /// Direct apply installs two hardcoded seccomp blocks that the launch
 /// topology derives from its namespaces (there are none here, so both
-/// always install): cross-process resource control (prlimit64/
-/// setpriority/sched_*/ioprio_set with a pid argument other than 0) in
-/// BOTH seccomp profiles, and the SysV IPC syscall set
-/// (shm*/sem*/msg*) under Strict only — Baseline embedders keep SysV.
-/// Workloads that manage child processes' resource limits through
-/// arapuca_apply will EPERM those calls.
+/// install wherever seccomp is supported): cross-process resource
+/// control (prlimit64/setpriority/sched_*/ioprio_set with a pid
+/// argument other than 0) in BOTH seccomp profiles, and the SysV IPC
+/// syscall set (shm*/sem*/msg*) under Strict only — Baseline embedders
+/// keep SysV. Workloads that manage child processes' resource limits
+/// through arapuca_apply will EPERM those calls. On architectures
+/// without seccomp support arapuca_apply installs nothing and returns
+/// success (consistent with the launch path, which gates only the
+/// unsupported-PLATFORM case).
 ///
 /// # Safety
 /// `profile` must be a valid pointer.

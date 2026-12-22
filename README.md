@@ -276,7 +276,9 @@ middle ground that keeps the session daemons reachable, and
 pathname peers of every socket type — a datagram socket the target
 explicitly connects to is brokered like any other (the broker has no
 socket-type gate); datagram `sendto`/`sendmsg` sends are not
-intercepted at all. journald (`/dev/log` and its aliases under
+intercepted at all — and are equally invisible to
+`--audit-network` (only brokered connects produce events).
+journald (`/dev/log` and its aliases under
 `/run/systemd/journal`) stays reachable by design: the deny list
 targets manager channels, not the journal. Not covered:
 abstract-namespace sockets and same-uid agent sockets outside the

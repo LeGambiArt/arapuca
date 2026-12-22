@@ -2465,9 +2465,10 @@ impl UnotifyConfig {
 ///
 /// Matched against the peer's bind()-time literal path
 /// (component-wise, after `/var/run/` → `/run/` alias
-/// normalization). Only the two same-user session daemon sockets
-/// (`/run/user/<uid>/bus`, `/run/user/<uid>/systemd/private`) are
-/// denied from under the user runtime dir — merged in launcher-side
+/// normalization). From under the user runtime dir only the session
+/// bus socket (`/run/user/<uid>/bus`) and the whole user-manager
+/// directory (`/run/user/<uid>/systemd` — the private D-Bus socket
+/// plus the varlink Manager sibling) are denied — merged launcher-side
 /// with the real uid — because `systemd-run --user` can start
 /// processes outside every arapuca layer. Everything else under
 /// `/run/user/<uid>/` stays reachable: rootless daemon sockets

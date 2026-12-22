@@ -149,7 +149,10 @@ preserved.
     **arapuca run** refuses to launch on such platforms — the target
     would run completely unisolated while the run reports a sandbox.
     With it, the launch proceeds and prints a warning. On supported
-    platforms the flag is a no-op. The C API equivalent is
+    platforms the flag is a no-op. The flag does NOT override the
+    unix-socket connect validation: an explicitly requested deny
+    policy still fails the launch where it cannot be enforced. The
+    C API equivalent is
     **arapuca_config_set_allow_unsupported_platform()**; by default
     **arapuca_launch** returns NULL with an error on unsupported
     platforms.
@@ -235,6 +238,23 @@ They are not used by **arapuca run** (which uses CLI flags instead).
     is reached and **SIGKILL** at the hard limit. Set to 0 or omit to
     leave unlimited.
 
+**ARAPUCA_PID_NS**
+
+:   Set to `1` by the launcher when the launch shape includes a PID
+    namespace. The wrapper calls **unshare(CLONE_NEWPID)** and forks;
+    the cross-process resource-control seccomp block is skipped (host
+    pids are unnameable there). Absent means host PID namespace: the
+    block installs. Fail-closed default: embedders hand-building the
+    wrapper environment must set it or the block stays on.
+
+**ARAPUCA_IPC_NS**
+
+:   Set to `1` by the launcher when the launch shape isolated the IPC
+    namespace (via `unshare --ipc`). The wrapper skips the strict-tier
+    SysV IPC seccomp block in that case (cross-namespace `shmat` is
+    impossible). Absent means host IPC namespace: the block installs
+    under strict.
+
 **ARAPUCA_RLIMIT_FSIZE**
 
 :   Maximum file size in bytes. Enforced via **setrlimit**(2)
@@ -286,7 +306,9 @@ On Linux (kernel 5.13+), **arapuca** enforces:
     Scope: pathname **connect(2)** of every socket type — a
     datagram socket the target explicitly connects to is brokered
     like any other; datagram **sendto**/**sendmsg** sends are not
-    intercepted. journald (/dev/log and its /run/systemd/journal
+    intercepted — and are equally invisible to **-\-audit-network**
+    (only brokered connects produce events). journald (/dev/log and
+    its /run/systemd/journal
     aliases) stays reachable by design: the deny list targets
     manager channels, not the journal. Abstract-namespace sockets
     and same-uid agent sockets outside the
@@ -330,7 +352,10 @@ On Linux (kernel 5.13+), **arapuca** enforces:
     namespace launch shape (`--deny-network`, `--userns`) or
     **baseline**. Namespace launch shapes (netns/pidns/userns)
     isolate SysV IPC instead and skip the block, so in-sandbox SysV
-    use keeps working there. **baseline** keeps SysV IPC in both
+    use keeps working there — EXCEPT when `unshare --ipc` is
+    unavailable on the host: the launch continues without the
+    namespace (a loud skip is audited) and the seccomp block still
+    installs, fail-closed. **baseline** keeps SysV IPC in both
     shapes. POSIX shared memory (`shm_open` -> `/dev/shm` files) is
     not covered: it is ordinary file access, gated by the Landlock
     path grants.
@@ -344,12 +369,16 @@ On Linux (kernel 5.13+), **arapuca** enforces:
 
 **DNS capture (resolv.conf override)**
 :   Under **-\-deny-network** the sandbox bind-mounts a `nameserver
-    127.0.0.1` resolv.conf over `/etc/resolv.conf` before Landlock. The
-    audit record distinguishes the two halves: `applied` (bind mount and
+    127.0.0.1` resolv.conf over `/etc/resolv.conf` before Landlock.
+    The wrapper's layer record on the internal audit pipe
+    distinguishes the two halves: `applied` (bind mount and
     read-only remount both fine), `degraded` (bind mount active, DNS
     capture works, but the read-only remount failed — the target can
     rewrite the file and degrade query observability; egress stays
-    confined), or `failed` (no override).
+    confined), or `failed` (no override). The launcher consumes
+    that pipe for failure validation (a `failed` record fails the
+    launch, `degraded` logs a warning); the record is not forwarded
+    into the caller's audit event stream.
 
 **PR_SET_PDEATHSIG**
 :   Sends **SIGKILL** to the subprocess if the parent process dies.
