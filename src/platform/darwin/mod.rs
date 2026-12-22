@@ -52,13 +52,29 @@ impl Darwin {
     ///
     /// The Go implementation uses: cpu_pct / 100 * duration_seconds.
     /// Example: 200% for 30 minutes = 2.0 * 1800 = 3600 seconds.
-    fn cpu_pct_to_seconds(cpu_pct: u32, duration_minutes: u64) -> u64 {
-        if cpu_pct == 0 || duration_minutes == 0 {
+    fn cpu_pct_to_seconds(cpu_pct: u32, duration_secs: u64) -> u64 {
+        if cpu_pct == 0 || duration_secs == 0 {
             return 0;
         }
         let factor = f64::from(cpu_pct) / 100.0;
-        let duration_secs = duration_minutes * 60;
         (factor * duration_secs as f64) as u64
+    }
+
+    /// Compose the wrapper's CPU-time budget from the profile. An
+    /// explicit cpu_timeout_secs is the hard cap and the window the
+    /// max_cpu_pct share is measured against; with no explicit cap the
+    /// share is measured against a 30-minute window (the pre-existing
+    /// default) and the derived value is the only cap. The result must
+    /// never exceed the explicit cap: wrapper_env may already carry
+    /// ARAPUCA_RLIMIT_CPU from cpu_timeout_secs and a later duplicate
+    /// silently wins.
+    fn cpu_budget_seconds(profile: &crate::Profile) -> u64 {
+        if profile.cpu_timeout_secs > 0 {
+            let window = profile.cpu_timeout_secs;
+            Self::cpu_pct_to_seconds(profile.max_cpu_pct, window).min(window)
+        } else {
+            Self::cpu_pct_to_seconds(profile.max_cpu_pct, 30 * 60)
+        }
     }
 
     /// Start a memory monitoring thread that polls RSS and kills the
@@ -93,9 +109,11 @@ impl Darwin {
                     break;
                 }
 
-                // Read RSS via ps.
+                // Read the process group's total RSS: forked children
+                // count against the limit too, and the kill below targets
+                // the whole group. `ps -g` prints one line per member.
                 let output = Command::new("ps")
-                    .args(["-o", "rss=", "-p", &pid.to_string()])
+                    .args(["-o", "rss=", "-g", &pid.to_string()])
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .output();
@@ -103,7 +121,9 @@ impl Darwin {
                 let rss_kb = match output {
                     Ok(out) => {
                         let s = String::from_utf8_lossy(&out.stdout);
-                        s.trim().parse::<u64>().unwrap_or(0)
+                        s.lines()
+                            .filter_map(|l| l.trim().parse::<u64>().ok())
+                            .sum::<u64>()
                     }
                     Err(_) => continue,
                 };
@@ -465,9 +485,9 @@ impl Sandbox for Darwin {
             let wrapper_env = crate::env::wrapper_env(&cfg.profile)?;
             env_vars.extend(wrapper_env);
 
-            // Add RLIMIT_CPU if cpu_pct is set (convert % to seconds).
-            // Use 30 minutes as default max duration.
-            let cpu_seconds = Self::cpu_pct_to_seconds(cfg.profile.max_cpu_pct, 30);
+            // Compose the CPU-time budget for the wrapper (see
+            // cpu_budget_seconds for the cap composition rules).
+            let cpu_seconds = Self::cpu_budget_seconds(&cfg.profile);
             if cpu_seconds > 0 {
                 env_vars.push(("ARAPUCA_RLIMIT_CPU".into(), cpu_seconds.to_string()));
             }
@@ -826,13 +846,39 @@ mod tests {
     #[test]
     fn cpu_pct_to_seconds_basic() {
         // 200% for 30 min = 3600 seconds.
-        assert_eq!(Darwin::cpu_pct_to_seconds(200, 30), 3600);
+        assert_eq!(Darwin::cpu_pct_to_seconds(200, 1800), 3600);
         // 100% for 30 min = 1800 seconds.
-        assert_eq!(Darwin::cpu_pct_to_seconds(100, 30), 1800);
+        assert_eq!(Darwin::cpu_pct_to_seconds(100, 1800), 1800);
+        // 50% of a 2-hour window.
+        assert_eq!(Darwin::cpu_pct_to_seconds(50, 7200), 3600);
         // 0% = no limit.
-        assert_eq!(Darwin::cpu_pct_to_seconds(0, 30), 0);
+        assert_eq!(Darwin::cpu_pct_to_seconds(0, 1800), 0);
         // 0 duration = no limit.
         assert_eq!(Darwin::cpu_pct_to_seconds(200, 0), 0);
+    }
+
+    #[test]
+    fn cpu_budget_respects_the_explicit_cap() {
+        // Explicit cap wins when the pct share would allow more: 200%
+        // over a 300s window derives 600s, but the cap is 300s.
+        let mut profile = crate::Profile::default();
+        profile.cpu_timeout_secs = 300;
+        profile.max_cpu_pct = 200;
+        assert_eq!(Darwin::cpu_budget_seconds(&profile), 300);
+
+        // pct share under the cap is honored: 50% over 7200s = 3600s.
+        profile.cpu_timeout_secs = 7200;
+        profile.max_cpu_pct = 50;
+        assert_eq!(Darwin::cpu_budget_seconds(&profile), 3600);
+
+        // pct-only keeps the 30-minute window.
+        profile.cpu_timeout_secs = 0;
+        profile.max_cpu_pct = 100;
+        assert_eq!(Darwin::cpu_budget_seconds(&profile), 1800);
+
+        // Neither knob set: no cap.
+        profile.max_cpu_pct = 0;
+        assert_eq!(Darwin::cpu_budget_seconds(&profile), 0);
     }
 
     fn test_config_with_extra_fds(fds: Vec<i32>) -> crate::Config {
