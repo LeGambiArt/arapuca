@@ -1026,10 +1026,16 @@ pub struct AllowedHost {
 impl AllowedHost {
     /// Create a new allowed host rule.
     ///
-    /// `host` must be ASCII-lowercase. Use a leading `.` for suffix
-    /// matching (e.g., `.googleapis.com`). `port` must be 1-65535.
+    /// The host is normalized to ASCII-lowercase here, so direct Rust
+    /// callers cannot construct a rule that silently fails to match
+    /// (`parse_connect_request` lowercases the request host before
+    /// matching). Use a leading `.` for suffix matching (e.g.,
+    /// `.googleapis.com`). `port` must be 1-65535.
     pub fn new(host: String, port: u16) -> Self {
-        Self { host, port }
+        Self {
+            host: host.to_ascii_lowercase(),
+            port,
+        }
     }
 
     /// Check whether this rule matches a given host:port.
@@ -2473,6 +2479,13 @@ mod tests {
     }
 
     // ─── AllowedHost matching tests ─────────────────────────────
+
+    #[test]
+    fn allowed_host_constructor_lowercases() {
+        let rule = AllowedHost::new("API.Example.COM".into(), 443);
+        assert_eq!(rule.host, "api.example.com");
+        assert!(rule.matches("api.example.com", 443));
+    }
 
     #[test]
     fn allowed_host_exact_match() {
