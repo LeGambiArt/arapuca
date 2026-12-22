@@ -64,6 +64,31 @@ jobs:
       - name: Check (fmt + clippy + unit tests)
         run: make check
 
+  check-linux-musl:
+    # musl defines several libc types differently from glibc (the
+    # ioctl request argument is c_int there, c_ulong here; rlimit
+    # resource types differ), so glibc-green code can fail to compile
+    # on the static target the release workflow ships. Building it on
+    # every PR catches that class at review time instead of release
+    # time. This mirrors the release matrix entry (default features);
+    # the release workflow additionally runs the test suite on musl.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Check (x86_64-unknown-linux-musl)
+        run: cargo check --locked --target x86_64-unknown-linux-musl
+
+      - name: Build (x86_64-unknown-linux-musl)
+        run: cargo build --locked --target x86_64-unknown-linux-musl
+
   integration:
     runs-on: ubuntu-latest
     container:
