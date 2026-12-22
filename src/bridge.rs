@@ -1756,7 +1756,7 @@ fn build_connect_proxy_filters(
 pub fn fork_connect_proxy(
     allowed_hosts: &[AllowedHost],
     seccomp_debug: bool,
-) -> crate::Result<(std::path::PathBuf, i32, i32)> {
+) -> crate::Result<(std::path::PathBuf, i32, Option<std::os::fd::OwnedFd>)> {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixListener;
 
@@ -1934,11 +1934,25 @@ pub fn fork_connect_proxy(
 
     // Open pidfd immediately — child PID is guaranteed valid.
     // SAFETY: pidfd_open with valid pid and flags=0.
-    let proxy_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) } as i32;
+    let pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) } as i32;
+    // A failed pidfd_open (kernels < 5.3, EMFILE, ...) must not
+    // silently become fd -1: cleanup treats the pidfd as optional and
+    // falls back to kill() plus a blocking waitpid, so keep the failure
+    // visible instead of storing an invalid descriptor.
+    let mut proxy_pidfd = if pidfd_raw >= 0 {
+        // SAFETY: pidfd_raw is a freshly opened, owned pidfd.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(pidfd_raw) })
+    } else {
+        log::warn!(
+            "connect proxy: pidfd_open failed: {}",
+            std::io::Error::last_os_error()
+        );
+        None
+    };
 
     // Helper: clean up the child process and socket directory, then
     // return an error. Used on all parent-side failure paths.
-    let fail_proxy = |msg: String| -> crate::Error {
+    let mut fail_proxy = |msg: String| -> crate::Error {
         // SAFETY: child_pid is valid.
         unsafe { libc::kill(child_pid, libc::SIGKILL) };
         // SAFETY: blocking waitpid with valid pid. Retry on EINTR.
@@ -1948,9 +1962,9 @@ pub fn fork_connect_proxy(
                 break;
             }
         }
-        if proxy_pidfd >= 0 {
-            // SAFETY: proxy_pidfd is a valid pidfd.
-            unsafe { libc::close(proxy_pidfd) };
+        if proxy_pidfd.is_some() {
+            // SAFETY: proxy_pidfd holds a valid pidfd.
+            drop(proxy_pidfd.take());
         }
         let _ = std::fs::remove_dir_all(uds_path.parent().unwrap());
         crate::Error::Process(format!("connect proxy: {msg}"))
@@ -2010,28 +2024,28 @@ pub fn fork_connect_proxy(
 #[cfg(target_os = "linux")]
 pub fn cleanup_connect_proxy(
     pid: Option<i32>,
-    pidfd: Option<i32>,
+    pidfd: Option<std::os::fd::OwnedFd>,
     socket: &Option<std::path::PathBuf>,
 ) {
+    use std::os::fd::AsRawFd;
+
     // Send SIGKILL via pidfd (race-free) or fall back to kill().
     // Without this fallback, waitpid blocks forever if pidfd_open
     // failed (kernel < 5.3, EMFILE, etc.) — and a failed
     // pidfd_send_signal must fall back too, or nothing is killed.
     let mut sent_via_pidfd = false;
-    if let Some(fd) = pidfd {
-        if fd >= 0 {
-            // SAFETY: pidfd_send_signal with valid pidfd.
-            let ret = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    fd,
-                    libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0u32,
-                )
-            };
-            sent_via_pidfd = ret >= 0;
-        }
+    if let Some(ref fd) = pidfd {
+        // SAFETY: pidfd_send_signal with valid pidfd.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        sent_via_pidfd = ret >= 0;
     }
     if !sent_via_pidfd {
         if let Some(pid) = pid {
@@ -2051,14 +2065,9 @@ pub fn cleanup_connect_proxy(
             }
         }
     }
-    // Close the pidfd only after the reap: the fd is the child's
-    // identity guarantee, and closing it first throws that away.
-    if let Some(fd) = pidfd {
-        if fd >= 0 {
-            // SAFETY: close valid pidfd.
-            unsafe { libc::close(fd) };
-        }
-    }
+    // Drop the pidfd only after the reap: the fd is the child's
+    // identity guarantee, and dropping it first throws that away.
+    drop(pidfd);
     if let Some(path) = socket {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);

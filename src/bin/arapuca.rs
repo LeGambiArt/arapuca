@@ -1347,10 +1347,10 @@ fn run_subcommand(args: &[String]) {
 
     // ── CONNECT proxy for --allow-host ────────────────────────
     #[cfg(target_os = "linux")]
-    let (connect_proxy_socket, connect_proxy_pid, connect_proxy_pidfd) =
+    let (connect_proxy_socket, connect_proxy_pid, mut connect_proxy_pidfd) =
         if !allowed_hosts.is_empty() {
             let (path, pid, pidfd) = fork_connect_proxy(&allowed_hosts, seccomp_debug);
-            (Some(path), Some(pid), Some(pidfd))
+            (Some(path), Some(pid), pidfd)
         } else {
             (None, None, None)
         };
@@ -1547,7 +1547,7 @@ fn run_subcommand(args: &[String]) {
             #[cfg(target_os = "linux")]
             arapuca::bridge::cleanup_connect_proxy(
                 connect_proxy_pid,
-                connect_proxy_pidfd,
+                connect_proxy_pidfd.take(),
                 &connect_proxy_socket,
             );
             eprintln!("arapuca run: launch failed: {e}");
@@ -1565,7 +1565,7 @@ fn run_subcommand(args: &[String]) {
         #[cfg(target_os = "linux")]
         arapuca::bridge::cleanup_connect_proxy(
             connect_proxy_pid,
-            connect_proxy_pidfd,
+            connect_proxy_pidfd.take(),
             &connect_proxy_socket,
         );
 
@@ -1646,7 +1646,7 @@ fn run_subcommand(args: &[String]) {
     #[cfg(target_os = "linux")]
     arapuca::bridge::cleanup_connect_proxy(
         connect_proxy_pid,
-        connect_proxy_pidfd,
+        connect_proxy_pidfd.take(),
         &connect_proxy_socket,
     );
 
@@ -2131,8 +2131,8 @@ fn parse_allow_host(spec: &str) -> (String, u16) {
 fn fork_connect_proxy(
     allowed_hosts: &[arapuca::bridge::AllowedHost],
     seccomp_debug: bool,
-) -> (PathBuf, i32, i32) {
-    use std::os::fd::AsRawFd;
+) -> (PathBuf, i32, Option<std::os::fd::OwnedFd>) {
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::net::UnixListener;
 
     let proxy_dir = tempfile::Builder::new()
@@ -2310,8 +2310,22 @@ fn fork_connect_proxy(
     unsafe { libc::close(pipe_write) };
 
     // Open pidfd immediately — child PID is guaranteed valid.
-    // SAFETY: pidfd_open with valid pid.
-    let proxy_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) } as i32;
+    // SAFETY: pidfd_open with valid pid and flags=0.
+    let pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) } as i32;
+    // A failed pidfd_open must not silently become fd -1: cleanup
+    // treats the pidfd as optional and falls back to kill() plus a
+    // blocking waitpid, so keep the failure visible instead of
+    // storing an invalid descriptor.
+    let proxy_pidfd = if pidfd_raw >= 0 {
+        // SAFETY: pidfd_raw is a freshly opened, owned pidfd.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(pidfd_raw) })
+    } else {
+        eprintln!(
+            "arapuca run: proxy pidfd_open failed: {}",
+            std::io::Error::last_os_error()
+        );
+        None
+    };
 
     // Wait for readiness (5s timeout).
     let mut pfd = libc::pollfd {

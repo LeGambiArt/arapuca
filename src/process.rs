@@ -93,7 +93,7 @@ pub struct Process {
     pub(crate) connect_proxy_pid: Option<i32>,
     /// pidfd for the CONNECT proxy child. Closed on drop.
     #[cfg(target_os = "linux")]
-    pub(crate) connect_proxy_pidfd: Option<i32>,
+    pub(crate) connect_proxy_pidfd: Option<std::os::fd::OwnedFd>,
     /// Socket path for the CONNECT proxy (for cleanup).
     #[cfg(target_os = "linux")]
     pub(crate) connect_proxy_socket: Option<PathBuf>,
@@ -1026,7 +1026,7 @@ impl Drop for Process {
         #[cfg(target_os = "linux")]
         crate::bridge::cleanup_connect_proxy(
             self.connect_proxy_pid,
-            self.connect_proxy_pidfd,
+            self.connect_proxy_pidfd.take(),
             &self.connect_proxy_socket,
         );
 
