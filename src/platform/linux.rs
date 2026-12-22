@@ -1371,6 +1371,9 @@ impl Sandbox for Linux {
                 4_096
             }
         };
+        // Capture the final remap-window size before the Vec is moved
+        // into the pre_exec closure; the reservation below needs it.
+        let target_window_len = fds_to_inherit.len();
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() == -1 {
@@ -1554,7 +1557,13 @@ impl Sandbox for Linux {
         // cleanup on success).
         pipe_guard.defuse();
 
-        let mut child = command.spawn().map_err(|e| {
+        // Hold the remap window so the runtime's spawn-time allocations
+        // (the child-error pipe) cannot land inside it; see
+        // fd::reserve_target_window.
+        let reserved_window = super::fd::reserve_target_window(target_window_len);
+        let spawn_result = command.spawn();
+        super::fd::close_reserved(&reserved_window);
+        let mut child = spawn_result.map_err(|e| {
             if let Some(ref ctx) = audit_ctx {
                 let _ = ctx.emit(AuditEvent::LayerFailed {
                     timestamp: ctx.timestamp(),

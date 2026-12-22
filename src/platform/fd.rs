@@ -53,6 +53,13 @@ pub(super) fn validate_extra_fds(fds: &[RawFd], cfg: &Config) -> crate::Result<(
 /// wrapper on the caller's Vec prevents free() from running in the
 /// child process.
 ///
+/// Callers must reserve the target window in the parent before
+/// `spawn` (see [`reserve_target_window`]): descriptors still
+/// occupying the window here are close-on-exec-marked leftovers,
+/// which the `dup2` below is free to clobber, but a runtime
+/// spawn-time allocation (the child-error pipe) must never be one of
+/// them.
+///
 /// Uses a two-pass approach to avoid FD collisions when source FDs
 /// overlap with the target range [3..3+N):
 /// - Phase 1: evacuate sources in the target range to high FDs.
@@ -80,7 +87,12 @@ pub(super) unsafe fn remap_fds(
         }
     }
 
-    // Phase 2: place into final positions.
+    // Phase 2: place into final positions. Occupants of a target slot
+    // at this point are close-on-exec-marked leftovers (the caller's
+    // non-extra descriptors swept by the launcher) that are meant to
+    // die here or at exec; runtime spawn-time allocations must have
+    // been kept out of the window by the parent-side reservation (see
+    // reserve_target_window).
     for (i, &fd) in fds.iter().enumerate() {
         let target = base + i as i32;
         if fd != target {
@@ -103,6 +115,80 @@ pub(super) unsafe fn remap_fds(
     }
 
     Ok(())
+}
+
+/// Reserve the extra-fd target window `[3, 3+n)` in this process.
+///
+/// `std` builds its child-error-reporting pipe with the lowest free
+/// descriptors at `spawn()` time, before the fork. When the low window
+/// is free, that pipe lands exactly where [`remap_fds`] will later
+/// place the caller's descriptors, and the `dup2` over it turns a
+/// diagnosable exec failure into a silent success: the parent reads
+/// EOF from the clobbered pipe where the child's error should have
+/// been, and reports a healthy child that died. Reserving the free
+/// slots before `spawn` pushes the runtime's allocations above the
+/// window. Slots already occupied by the caller need no reservation:
+/// the runtime's allocations skip occupied numbers anyway, and any
+/// descriptor the caller holds in the window is close-on-exec-marked
+/// by the launcher's sweep, so the child's copy dying at `dup2` is the
+/// intended disposition.
+///
+/// Descriptors the launcher itself opens during setup are not a
+/// concern: the ones bound for the target are pushed into the remap
+/// set (so phase 1 evacuates them), and the ones that stay behind sit
+/// above the window by the time `spawn` runs.
+///
+/// Returns the placeholder descriptors; pass them to
+/// [`close_reserved`] once `spawn()` has returned, on both the success
+/// and failure paths. The placeholders carry close-on-exec, so a
+/// skipped cleanup cannot outlive the launcher's own execs, but they
+/// should still be closed promptly. Best effort under concurrent
+/// descriptor allocation in other threads: a lost race leaves a slot
+/// unreserved, which restores the previous behavior for that slot
+/// rather than creating a new hazard.
+pub(super) fn reserve_target_window(n: usize) -> Vec<RawFd> {
+    let mut held = Vec::new();
+    if n == 0 {
+        return held;
+    }
+    for slot in 3..3 + n as i32 {
+        // SAFETY: F_GETFD is a query with no pointer arguments.
+        if unsafe { libc::fcntl(slot, libc::F_GETFD) } != -1 {
+            continue;
+        }
+        // F_DUPFD_CLOEXEC returns the lowest free fd >= slot. Every
+        // descriptor below the slot is busy at this point (0-2 always
+        // are, and earlier iterations either reserved their slot or
+        // found it occupied), so a uncontended result is exactly
+        // `slot`.
+        // SAFETY: duplicating a stdio descriptor onto a free slot.
+        let mut placeholder = -1;
+        for &src in &[0, 1, 2] {
+            placeholder = unsafe { libc::fcntl(src, libc::F_DUPFD_CLOEXEC, slot) };
+            if placeholder >= 0 {
+                break;
+            }
+        }
+        if placeholder == slot {
+            held.push(placeholder);
+        } else if placeholder >= 0 {
+            // Another thread grabbed the slot first; the placeholder is
+            // useless, and the slot is now occupied, which the runtime
+            // will skip anyway.
+            // SAFETY: descriptor created above, not otherwise used.
+            unsafe { libc::close(placeholder) };
+        }
+    }
+    held
+}
+
+/// Release the placeholders from [`reserve_target_window`].
+pub(super) fn close_reserved(held: &[RawFd]) {
+    for &fd in held {
+        // SAFETY: fd came from reserve_target_window and is not
+        // otherwise used; double-close is harmless.
+        unsafe { libc::close(fd) };
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +283,61 @@ mod tests {
     fn validate_exactly_max() {
         let fds: Vec<RawFd> = (3..3 + MAX_EXTRA_FDS as i32).collect();
         assert!(validate_extra_fds(&fds, &test_config()).is_ok());
+    }
+
+    #[test]
+    fn reserve_target_window_pushes_allocations_above() {
+        let (exited, code) = run_remap_test(|| {
+            // Free the low window so the scenario is deterministic.
+            for fd in 3..=7 {
+                unsafe { libc::close(fd) };
+            }
+            let held = reserve_target_window(2);
+            if held.len() != 2 || held[0] != 3 || held[1] != 4 {
+                unsafe { libc::_exit(1) };
+            }
+            // pipe() takes the lowest free descriptors: with 3 and 4
+            // reserved it must start at 5, never inside the window.
+            let (r, w) = make_pipe();
+            if r < 5 {
+                unsafe { libc::_exit(2) };
+            }
+            unsafe { libc::close(r) };
+            unsafe { libc::close(w) };
+            close_reserved(&held);
+            // After release the slots are free again.
+            if unsafe { libc::fcntl(3, libc::F_GETFD) } != -1
+                || unsafe { libc::fcntl(4, libc::F_GETFD) } != -1
+            {
+                unsafe { libc::_exit(3) };
+            }
+            unsafe { libc::_exit(42) };
+        });
+        assert!(exited);
+        assert_eq!(code, 42, "window reservation failed");
+    }
+
+    #[test]
+    fn reserve_target_window_skips_occupied_slots() {
+        let (exited, code) = run_remap_test(|| {
+            // Free the low window, then occupy both target slots with a
+            // pipe so the reservation finds nothing to do.
+            for fd in 3..=7 {
+                unsafe { libc::close(fd) };
+            }
+            let (r, w) = make_pipe(); // deterministic: (3, 4)
+            if r != 3 {
+                unsafe { libc::_exit(2) };
+            }
+            let held = reserve_target_window(2);
+            if !held.is_empty() {
+                unsafe { libc::_exit(1) };
+            }
+            let _ = w;
+            unsafe { libc::_exit(42) };
+        });
+        assert!(exited);
+        assert_eq!(code, 42, "occupied slot was not skipped");
     }
 
     // ── remap_fds tests ───────────────────────────────────────────
@@ -386,8 +527,10 @@ mod tests {
 /// caller's `extra_fds`, remapped to `[3, 3+E)` by [`remap_fds`].
 ///
 /// The internal pipes the launcher adds (audit, DNS audit, unotify,
-/// pid report, cgroup sync) sit *above* that window and are consumed
-/// by the wrapper itself, never by the target.
+/// pid report, cgroup sync) are pushed into the same remap set, so
+/// they land inside the window too -- the "target" of the launcher's
+/// spawn is the enforcement wrapper, which consumes them before
+/// exec'ing the real target.
 #[cfg(target_os = "linux")]
 pub(crate) const TARGET_FD_BASE: i32 = 3;
 
