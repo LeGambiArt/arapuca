@@ -2616,9 +2616,15 @@ pub fn fork_unotify_supervisor(
         unsafe { libc::close(sp_parent) };
         unsafe { libc::close(readiness_read) };
 
-        // Close all FDs >= 3 except those we need.
-        unsafe {
-            crate::bridge::close_fds_except(&[sp_child, readiness_write, audit_write_fd]);
+        // Close all FDs >= 3 except those we need. The supervisor never
+        // execs, so an incomplete sweep aborts: the parent observes it
+        // through the readiness pipe EOF/timeout.
+        // SAFETY: fds are valid.
+        if unsafe { crate::bridge::close_fds_except(&[sp_child, readiness_write, audit_write_fd]) }
+            .is_err()
+        {
+            // SAFETY: exiting a forked child with no allocated state.
+            unsafe { libc::_exit(1) };
         }
 
         // Ignore SIGPIPE (audit pipe writes may fail).

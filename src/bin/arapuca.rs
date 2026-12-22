@@ -2203,8 +2203,14 @@ fn fork_connect_proxy(
         // SAFETY: pipe_read is a valid fd from pipe2.
         unsafe { libc::close(pipe_read) };
 
-        // Close all FDs >= 3 except pipe_write and listener_fd.
-        unsafe { arapuca::bridge::close_fds_except(&[pipe_write, listener_fd]) };
+        // Close all FDs >= 3 except pipe_write and listener_fd. The proxy
+        // never execs, so an incomplete sweep aborts: the parent observes
+        // it through the readiness timeout.
+        // SAFETY: fds are valid.
+        if unsafe { arapuca::bridge::close_fds_except(&[pipe_write, listener_fd]) }.is_err() {
+            // SAFETY: exiting a forked child with no allocated state.
+            unsafe { libc::_exit(1) };
+        }
 
         // Ignore SIGPIPE so that writing to a broken UDS connection
         // returns EPIPE instead of killing the proxy process.
