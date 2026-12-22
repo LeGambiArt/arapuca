@@ -40,6 +40,16 @@ pub struct ProfileData {
     /// Keychain reads fail silently and Keychain-backed authentication
     /// reports "not logged in".
     pub allow_keychain: bool,
+    /// Allow executing new binaries from write paths.
+    ///
+    /// The Linux side gates Execute on the target binary and its ELF
+    /// interpreter when this is false; the write-path direction below
+    /// mirrors that half. The system directories (/usr, /bin,
+    /// /opt/homebrew) stay executable regardless: most macOS tooling
+    /// shells out, and a profile that denies /bin/sh breaks every
+    /// workload rather than narrowing the sandbox. The target's own
+    /// parent directory is always in exec_paths.
+    pub allow_exec: bool,
     /// Exact global Mach service names allowed for XPC lookup.
     pub mach_lookup_services: Vec<String>,
     /// Allow TCP listeners. macOS Seatbelt cannot strictly scope the bind
@@ -281,8 +291,8 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
     writeln!(profile, "(allow file-write* (literal \"/dev/null\"))").unwrap();
     writeln!(profile).unwrap();
 
-    // Exec permissions: system paths + user exec paths + write paths
-    // (uv creates virtualenvs in write paths that need to be executable).
+    // Exec permissions: system paths + user exec paths (+ write paths
+    // when allow_exec is set — see the gated block below).
     writeln!(profile, "; Exec").unwrap();
     writeln!(profile, "(allow process-exec (subpath \"/usr\"))").unwrap();
     writeln!(profile, "(allow process-exec (subpath \"/bin\"))").unwrap();
@@ -290,9 +300,17 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
     for p in &data.exec_paths {
         writeln!(profile, "(allow process-exec (subpath \"{p}\"))").unwrap();
     }
-    // Write paths are also exec paths (virtualenvs).
-    for p in &data.write_paths {
-        writeln!(profile, "(allow process-exec (subpath \"{p}\"))").unwrap();
+    // Write paths are exec paths only when the profile allows exec
+    // (e.g. uv creates virtualenvs in write paths that need to be
+    // executable). With allow_exec false, Linux grants Execute only
+    // on the target binary and its interpreter; the write-path rules
+    // here are the matching half of that gate. The system paths
+    // above stay unconditional on purpose — see ProfileData's
+    // allow_exec documentation.
+    if data.allow_exec {
+        for p in &data.write_paths {
+            writeln!(profile, "(allow process-exec (subpath \"{p}\"))").unwrap();
+        }
     }
     writeln!(profile).unwrap();
 
@@ -659,6 +677,7 @@ mod tests {
             llm_socket: Some("/tmp/sock/llm.sock".into()),
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -783,6 +802,7 @@ mod tests {
             llm_socket: None,
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -816,6 +836,7 @@ mod tests {
             llm_socket: None,
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: true,
@@ -844,6 +865,7 @@ mod tests {
             llm_socket: None,
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -881,6 +903,7 @@ mod tests {
             llm_socket: None,
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -929,6 +952,7 @@ mod tests {
             llm_socket: None,
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -965,6 +989,7 @@ mod tests {
             llm_socket: None,
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -990,6 +1015,7 @@ mod tests {
             llm_socket: None,
             allow_network: true,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -1066,6 +1092,7 @@ mod tests {
             llm_socket: None,
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -1078,6 +1105,7 @@ mod tests {
         // Keychain enabled: securityd/ocspd Mach lookups + keychain files.
         let on = ProfileData {
             allow_keychain: true,
+            allow_exec: true,
             ..off
         };
         let content_on = std::fs::read_to_string(generate_profile(&dir_on, &on).unwrap()).unwrap();
@@ -1105,6 +1133,7 @@ mod tests {
             llm_socket: None,
             allow_network: true,
             allow_keychain: true,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -1139,6 +1168,7 @@ mod tests {
             llm_socket: Some("/tmp/sock/proxy.sock".into()),
             allow_network: false,
             allow_keychain: false,
+            allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             tty: false,
@@ -1173,5 +1203,33 @@ mod tests {
 
         // Cleanup.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn test_generate_profile_no_exec_write_paths_when_disallowed() {
+        let dir = std::env::temp_dir().join("arapuca-test-profile-noexec");
+        // generate_profile writes profile.sb mode 0400; a leftover from
+        // a previous run blocks the rewrite with EACCES.
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let data = ProfileData {
+            read_paths: vec![],
+            write_paths: vec!["/private/tmp/work".into()],
+            exec_paths: vec!["/usr/local/bin".into()],
+            control_socket: None,
+            llm_socket: None,
+            allow_network: false,
+            allow_keychain: false,
+            allow_exec: false,
+            mach_lookup_services: vec![],
+            allow_network_listeners: false,
+            tty: false,
+        };
+        let path = generate_profile(&dir, &data).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        // Write path is NOT an exec path when allow_exec is false...
+        assert!(!content.contains("process-exec (subpath \"/private/tmp/work\")"));
+        // ...while the system paths and the explicit exec paths stay.
+        assert!(content.contains("process-exec (subpath \"/usr\")"));
+        assert!(content.contains("process-exec (subpath \"/usr/local/bin\")"));
     }
 }
