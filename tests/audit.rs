@@ -268,6 +268,123 @@ fn sandbox_ready_lists_layers() {
     }
 }
 
+/// The SeccompPolicy event must report the filter the wrapper will
+/// actually install, not the requested one: allow_network_listeners
+/// downgrades the wrapper tier Strict→Baseline (AF_INET sockets are
+/// needed for loopback listeners). A record reporting strict-tier
+/// counts for a baseline install is the exact misreport this closes.
+#[test]
+fn seccomp_policy_event_reports_the_effective_filter() {
+    let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+    let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+    let mut cfg = basic_config(sink);
+    // Strict is the default profile; listeners force the downgrade.
+    assert_eq!(cfg.profile.seccomp_profile, arapuca::SeccompProfile::Strict);
+    cfg.profile.allow_network_listeners = true;
+
+    let sb = new().unwrap();
+    let mut proc = sb.launch(&cfg, "/bin/true", &[]).unwrap();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+    assert!(status.success());
+
+    let events = vec_sink.0.lock().unwrap();
+    let policy = events
+        .iter()
+        .find(|e| matches!(e, AuditEvent::SeccompPolicy { .. }))
+        .expect("SeccompPolicy event must be emitted");
+    match policy {
+        AuditEvent::SeccompPolicy {
+            socket_filter,
+            cross_process_rc_blocked,
+            sysvipc_blocked,
+            ..
+        } => {
+            // Baseline-tier install: no AF_INET/AF_INET6 socket filter.
+            assert!(
+                !*socket_filter,
+                "the event must report the downgraded baseline filter, \
+                 not the requested strict one"
+            );
+            // The netns launch shape implies a PID namespace and an IPC
+            // namespace: both seccomp block gates are skipped there.
+            assert!(!*cross_process_rc_blocked);
+            assert!(!*sysvipc_blocked);
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// The block gates must be visible in the record: a plain strict
+/// launch (no namespaces) installs both blocks; a namespace launch
+/// skips them so in-sandbox management keeps working.
+#[test]
+fn seccomp_policy_event_reports_the_block_gates() {
+    let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+    let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+    let cfg = basic_config(sink);
+
+    let sb = new().unwrap();
+    let mut proc = sb.launch(&cfg, "/bin/true", &[]).unwrap();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+    assert!(status.success());
+
+    let events = vec_sink.0.lock().unwrap();
+    match events
+        .iter()
+        .find(|e| matches!(e, AuditEvent::SeccompPolicy { .. }))
+        .expect("SeccompPolicy event")
+    {
+        AuditEvent::SeccompPolicy {
+            socket_filter,
+            cross_process_rc_blocked,
+            sysvipc_blocked,
+            ..
+        } => {
+            assert!(*socket_filter, "plain launch installs the strict filter");
+            assert!(
+                *cross_process_rc_blocked,
+                "plain launch shares the host PID namespace: the rc block installs"
+            );
+            assert!(
+                *sysvipc_blocked,
+                "plain launch shares the host IPC namespace: the SysV block installs"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    // Namespace control: with the network namespace active (which
+    // implies PID + IPC namespaces) both blocks are skipped.
+    let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+    let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+    let mut cfg = basic_config(sink);
+    cfg.profile.use_netns = true;
+    cfg.profile.dns_capture = true;
+
+    let mut proc = sb.launch(&cfg, "/bin/true", &[]).unwrap();
+    proc.wait().unwrap();
+    proc.cleanup();
+
+    let events = vec_sink.0.lock().unwrap();
+    match events
+        .iter()
+        .find(|e| matches!(e, AuditEvent::SeccompPolicy { .. }))
+        .expect("SeccompPolicy event")
+    {
+        AuditEvent::SeccompPolicy {
+            cross_process_rc_blocked,
+            sysvipc_blocked,
+            ..
+        } => {
+            assert!(!*cross_process_rc_blocked);
+            assert!(!*sysvipc_blocked);
+        }
+        _ => unreachable!(),
+    }
+}
+
 #[test]
 fn no_events_without_sink() {
     let cfg = Config {

@@ -129,6 +129,12 @@ pub enum AuditEvent {
         timestamp: AuditTimestamp,
         tier1_kill_count: usize,
         tier2_eperm_count: usize,
+        /// Cross-process resource-control rules installed (both
+        /// tiers; gated on the target sharing the host PID namespace).
+        cross_process_rc_blocked: bool,
+        /// SysV IPC syscall set blocked (strict tier; gated on the
+        /// launch shape not isolating the IPC namespace).
+        sysvipc_blocked: bool,
         socket_filter: bool,
         deny_unix_sockets: bool,
         prctl_filter: bool,
@@ -282,6 +288,9 @@ pub enum AuditEvent {
 }
 
 /// Current schema version. Incremented only for breaking changes.
+/// Additive changes (new fields on `#[non_exhaustive]` events, e.g.
+/// the SeccompPolicy block-gate booleans) do NOT bump the version:
+/// NDJSON consumers must tolerate unknown fields.
 pub const SCHEMA_VERSION: u32 = 1;
 
 // ─── Supporting types ──────────────────────────────────────────────

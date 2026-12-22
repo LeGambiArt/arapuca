@@ -1468,15 +1468,33 @@ impl Sandbox for Linux {
             })?;
 
             #[cfg(seccomp_supported)]
-            {
+            if use_wrapper {
+                // Report the filter the wrapper will actually install:
+                // allow_network_listeners downgrades the wrapper's tier
+                // to Baseline, and the block gates derive from the same
+                // launcher-side namespace decisions the wrapper consumes
+                // (ARAPUCA_PID_NS / ARAPUCA_IPC_NS). A wrapper-less launch
+                // installs no seccomp filter and emits no event.
+                let effective_profile = cfg.profile.effective_seccomp_profile();
+                if effective_profile != cfg.profile.seccomp_profile {
+                    log::info!(
+                        "seccomp: allow_network_listeners downgrades the wrapper \
+                         tier to baseline (the network namespace is the egress \
+                         boundary)"
+                    );
+                }
                 let seccomp = crate::seccomp::summary(
-                    &cfg.profile.seccomp_profile,
+                    &effective_profile,
                     cfg.profile.deny_unix_sockets,
+                    !effective_use_pidns,
+                    effective_profile == crate::SeccompProfile::Strict && !effective_use_ipcns,
                 );
                 ctx.emit(AuditEvent::SeccompPolicy {
                     timestamp: ctx.timestamp(),
                     tier1_kill_count: seccomp.tier1_kill_count,
                     tier2_eperm_count: seccomp.tier2_eperm_count,
+                    cross_process_rc_blocked: seccomp.cross_process_rc_blocked,
+                    sysvipc_blocked: seccomp.sysvipc_blocked,
                     socket_filter: seccomp.socket_filter,
                     deny_unix_sockets: seccomp.deny_unix_sockets,
                     prctl_filter: seccomp.prctl_filter,
@@ -1860,6 +1878,15 @@ fn validate_wrapper_audit(read_fd: RawFd) -> bool {
                 sanitize_audit_string(line)
             );
             has_failures = true;
+        }
+        if line.contains(r#""status":"degraded""#) {
+            // Partial application (e.g. the resolv.conf read-only
+            // remount failing while the bind mount holds): not
+            // launch-fatal, but the operator must see it.
+            log::warn!(
+                "wrapper audit: partial layer application: {}",
+                sanitize_audit_string(line)
+            );
         }
     }
     has_failures

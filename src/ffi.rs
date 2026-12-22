@@ -1562,8 +1562,13 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
         // it).
         let block_cross_process_rc = true;
         let block_sysvipc = true;
+        // Same shared derivation as the launch path: with
+        // allow_network_listeners the effective tier is Baseline, and
+        // direct apply must install the filter the launch topology
+        // would — not the requested one.
+        let effective_profile = inner.effective_seccomp_profile();
         if let Err(e) = crate::seccomp::apply(
-            &inner.seccomp_profile,
+            &effective_profile,
             inner.deny_unix_sockets,
             block_dumpable_zero,
             inner.effective_deny_fs_metadata(),

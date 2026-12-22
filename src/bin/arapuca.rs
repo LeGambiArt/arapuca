@@ -313,8 +313,30 @@ fn main() {
         // Bind-mount resolv.conf when DNS capture is active (before
         // Landlock, since we need to write a temp file).
         if std::env::var("ARAPUCA_DNS_AUDIT_FD").is_ok() {
-            let ok = arapuca::wrapper::override_resolv_conf();
-            audit_layer(audit_fd, "ResolvConfOverride", ok, None);
+            match arapuca::wrapper::override_resolv_conf() {
+                arapuca::wrapper::ResolvOutcome::Applied => {
+                    arapuca::wrapper::audit_layer(audit_fd, "ResolvConfOverride", true, None);
+                }
+                arapuca::wrapper::ResolvOutcome::Degraded(errno) => {
+                    arapuca::wrapper::audit_layer_status(
+                        audit_fd,
+                        "ResolvConfOverride",
+                        "degraded",
+                        Some(&format!(
+                            "read-only remount failed (errno {errno}): DNS capture is active \
+                             but the target can rewrite resolv.conf"
+                        )),
+                    );
+                }
+                arapuca::wrapper::ResolvOutcome::Failed(errno) => {
+                    arapuca::wrapper::audit_layer(
+                        audit_fd,
+                        "ResolvConfOverride",
+                        false,
+                        Some(&format!("bind mount failed (errno {errno})")),
+                    );
+                }
+            }
         }
 
         // ── Unotify supervisor ─────────────────────────────────
