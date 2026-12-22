@@ -517,7 +517,9 @@ impl Sandbox for Linux {
             } else {
                 log::warn!(
                     "ipc namespace requested but unshare --ipc is unavailable \
-                     on this host; continuing without it"
+                     on this host; continuing without it — under strict the \
+                     SysV seccomp block still installs, so in-sandbox SysV \
+                     IPC (PostgreSQL shared buffers, MIT-SHM) will EPERM"
                 );
                 if let Some(ref ctx) = audit_ctx {
                     ctx.emit(AuditEvent::LayerSkipped {

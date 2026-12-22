@@ -72,8 +72,12 @@ pub enum ImageSource {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SeccompProfile {
     /// Blocks AF_INET/AF_INET6 sockets, symlink, memfd_create,
-    /// io_uring, pidfd, and other syscalls. Designed for untrusted
-    /// code (scripts, build tools, agents).
+    /// io_uring, pidfd, and other syscalls. Additionally EPERMs the
+    /// whole SysV IPC syscall set whenever the launch does not
+    /// isolate the IPC namespace, and cross-process resource control
+    /// (both tiers share that block) whenever the target shares the
+    /// host PID namespace. Designed for untrusted code (scripts,
+    /// build tools, agents).
     #[default]
     Strict,
     /// Blocks only sandbox-escape syscalls (ptrace, mount, namespace
@@ -311,13 +315,16 @@ pub struct Profile {
     pub unix_socket_deny_roots: Vec<PathBuf>,
     /// Legacy opt-in for denying `connect()` to the same-user session
     /// daemons — the user's D-Bus (`/run/user/<uid>/bus`) and the
-    /// systemd user manager (`/run/user/<uid>/systemd/private`). The
-    /// platform default already denies both (see
+    /// systemd user manager directory (`/run/user/<uid>/systemd`,
+    /// which covers the private D-Bus socket and the varlink Manager
+    /// sibling). The platform default already denies both (see
     /// [`Profile::unix_socket_connect_policy`]); the flag only adds
     /// them under an explicit `DenyPrivileged` policy (the
     /// `--allow-user-session-sockets` middle ground) and is a
     /// subsumed no-op otherwise — it never fails validation on its
-    /// own.
+    /// own. Note the CLI and FFI spellings resolve the flag to an
+    /// explicit DenySession request (fail-closed); this raw library
+    /// field does not.
     pub deny_user_session_sockets: bool,
     /// Audit file access via seccomp user notification.
     ///
