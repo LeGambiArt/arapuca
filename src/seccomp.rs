@@ -928,7 +928,27 @@ fn baseline_kill_syscalls() -> Vec<i64> {
         libc::SYS_userfaultfd,
         SYS_LSM_SET_SELF_ATTR,
         // io_uring_* in ENOSYS tier — libraries probe and fall back.
-        libc::SYS_memfd_create,
+        //
+        // memfd_create is deliberately NOT killed here. The
+        // fileless-exec vector it fed (io_uring bypassing Landlock on
+        // kernels < 6.0, execveat(fd, "", AT_EMPTY_PATH)) is closed
+        // by the two structural rules below: io_uring ENOSYS and the
+        // execveat AT_EMPTY_PATH EPERM filter in build_baseline_filter
+        // — which stays load-bearing, because Landlock cannot see
+        // memfds at all: /proc/self/fd/N resolves to the memfd's
+        // shmem path on an internal mount, and Landlock's path walk
+        // allows disconnected roots there (same for AT_EMPTY_PATH).
+        // The accepted residual is exec of memfd content as a
+        // program via execve("/proc/self/fd/N") — a fresh image that
+        // still inherits no_new_privs, every seccomp filter, the
+        // Landlock domain, the namespaces, and the cgroup, i.e. zero
+        // capability delta over anonymous mmap(PROT_EXEC), which
+        // both tiers allow. Killing memfd_create only broke libffi
+        // >= 3.5's closure allocator, which falls back to a memfd
+        // whenever /proc/self/maps is unreadable (PID-namespace
+        // shapes: the pid is ENOENT in the parent /proc mount;
+        // strict: Landlock denies the read). Strict keeps the kill
+        // as an untrusted-code tripwire.
         libc::SYS_pidfd_getfd,
         // Not pidfd_send_signal — same reasoning as the strict list:
         // kill(2) of a specific pid is permitted under baseline, so
@@ -3307,6 +3327,155 @@ mod cross_process_resource_tests {
             "cross-process move_pages/migrate_pages must EPERM under the block \
              (1 = self pid-0 call was blocked, 2/3 = move_pages reached the kernel, \
              4/5 = migrate_pages reached the kernel, 99 = apply failed)"
+        );
+    }
+}
+
+/// memfd_create tiering: baseline allows it (libffi >= 3.5's
+/// closure allocator falls back to a memfd whenever
+/// /proc/self/maps is unreadable — PID-namespace shapes, or any
+/// Landlock-denying strict launch), strict keeps the kill as an
+/// untrusted-code tripwire.
+#[cfg(test)]
+mod memfd_tests {
+    use super::*;
+
+    /// libc has no memfd_create wrapper on every target we build
+    /// for; go through the raw syscall.
+    fn memfd(name: &str, flags: u32) -> i32 {
+        let cname = std::ffi::CString::new(name).unwrap();
+        unsafe { libc::syscall(libc::SYS_memfd_create, cname.as_ptr(), flags) as i32 }
+    }
+
+    #[test]
+    fn memfd_create_allowed_under_baseline_killed_under_strict() {
+        // Baseline: the memfd must be creatable.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if apply(
+                &crate::SeccompProfile::Baseline,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .is_err()
+            {
+                unsafe { libc::_exit(99) };
+            }
+            let fd = memfd("baseline-probe", libc::MFD_CLOEXEC);
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            unsafe {
+                libc::_exit(if fd >= 0 {
+                    42
+                } else if errno == libc::EPERM {
+                    1
+                } else {
+                    2
+                })
+            };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status), "baseline child killed");
+        let code = libc::WEXITSTATUS(status);
+        assert_eq!(
+            code, 42,
+            "baseline must allow memfd_create (1 = EPERM, 2 = other errno, \
+             99 = apply failed)"
+        );
+
+        // Strict: the filter kills the process — KILL_PROCESS, not
+        // an errno the probe could observe.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if apply(
+                &crate::SeccompProfile::Strict,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .is_err()
+            {
+                unsafe { libc::_exit(99) };
+            }
+            memfd("strict-probe", libc::MFD_CLOEXEC);
+            // Reaching here means the filter did not kill.
+            unsafe { libc::_exit(1) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+            "strict must kill memfd_create with SIGSYS"
+        );
+    }
+
+    /// Pin the accepted residual: under baseline, exec of memfd
+    /// content as a program via /proc/self/fd/N stays reachable —
+    /// the exec'd image inherits no_new_privs and every filter, so
+    /// it crosses no sandbox boundary, exactly like anonymous
+    /// mmap(PROT_EXEC) which both tiers allow. ENOEXEC is the
+    /// oracle: the execve reached the kernel's format check, i.e.
+    /// nothing in the sandbox stack denied it. If a future change
+    /// denies it, this test trips and the baseline contract in the
+    /// baseline_kill_syscalls comment must be re-decided.
+    #[test]
+    fn baseline_residual_exec_of_memfd_via_proc_fd_is_open() {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if apply(
+                &crate::SeccompProfile::Baseline,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            )
+            .is_err()
+            {
+                unsafe { libc::_exit(99) };
+            }
+            let fd = memfd("residual-probe", 0);
+            if fd < 0 {
+                unsafe { libc::_exit(2) };
+            }
+            let payload = b"not an elf\n";
+            let rc =
+                unsafe { libc::write(fd, payload.as_ptr().cast::<libc::c_void>(), payload.len()) };
+            if rc < 0 {
+                unsafe { libc::_exit(3) };
+            }
+            let path = std::ffi::CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+            let argv: [*const libc::c_char; 2] = [path.as_ptr(), std::ptr::null()];
+            let envp: [*const libc::c_char; 1] = [std::ptr::null()];
+            unsafe {
+                libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            unsafe { libc::_exit(if errno == libc::ENOEXEC { 42 } else { 1 }) };
+        }
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status), "child killed");
+        let code = libc::WEXITSTATUS(status);
+        assert_eq!(
+            code, 42,
+            "exec of a memfd via /proc/self/fd/N must reach the kernel format check \
+             under baseline (1 = denied by a filter, 2 = memfd_create failed, \
+             3 = write failed, 99 = apply failed)"
         );
     }
 }
