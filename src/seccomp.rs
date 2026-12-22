@@ -2731,7 +2731,11 @@ fn fs_metadata_syscalls() -> Vec<i64> {
 /// verified against linux/fs.h by the 2026-11-23 review).
 fn add_fs_metadata_ioctl_rules(rules: &mut HashMap<i64, Vec<SeccompRule>>) -> crate::Result<()> {
     const FS_IOC_FSSETXATTR: u64 = 0x401C_5820;
-    for request in [libc::FS_IOC_SETFLAGS, FS_IOC_FSSETXATTR] {
+    // libc's ioctl request constants are c_int on musl and c_ulong on
+    // glibc; widen explicitly so the array typechecks on both (the cast
+    // is a no-op on glibc, where clippy would otherwise flag it).
+    #[allow(clippy::unnecessary_cast)]
+    for request in [libc::FS_IOC_SETFLAGS as u64, FS_IOC_FSSETXATTR] {
         let condition =
             SeccompCondition::new(1, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, request)
                 .map_err(|e| Error::Seccomp(format!("fs metadata ioctl condition: {e}")))?;
