@@ -867,6 +867,28 @@ fn main() {
 
 // ─── Run subcommand ───────────────────────────────────────────
 
+/// Consume the value of a value-taking flag, rejecting a swallowed
+/// dash-prefixed token.
+///
+/// `arapuca run --task-id --deny-network -- cmd` would otherwise pass
+/// "--deny-network" as the task id (the charset allows hyphens) and
+/// silently drop the denial. Flags whose values may legitimately start
+/// with "-" (file paths) pass `allow_dash`; numeric and enum-valued
+/// flags do not need the check because their own parsing rejects
+/// dash-prefixed values with a specific message.
+fn flag_value(flag_args: &[String], i: &mut usize, flag: &str, allow_dash: bool) -> String {
+    *i += 1;
+    let value = flag_args.get(*i).unwrap_or_else(|| {
+        eprintln!("{flag} requires a value");
+        std::process::exit(125);
+    });
+    if !allow_dash && value.starts_with('-') && value.len() > 1 {
+        eprintln!("{flag} requires a value, got '{value}' (looks like a flag)");
+        std::process::exit(125);
+    }
+    value.clone()
+}
+
 fn run_subcommand(args: &[String]) {
     use arapuca::platform::Sandbox;
 
@@ -1112,26 +1134,13 @@ fn run_subcommand(args: &[String]) {
                 }
             }
             "--task-id" => {
-                i += 1;
-                task_id = Some(
-                    flag_args
-                        .get(i)
-                        .unwrap_or_else(|| {
-                            eprintln!("--task-id requires a value");
-                            std::process::exit(125);
-                        })
-                        .clone(),
-                );
+                task_id = Some(flag_value(flag_args, &mut i, "--task-id", false));
             }
             "--allow-host" => {
-                i += 1;
-                let spec = flag_args.get(i).unwrap_or_else(|| {
-                    eprintln!("--allow-host requires host:port");
-                    std::process::exit(125);
-                });
+                let spec = flag_value(flag_args, &mut i, "--allow-host", false);
                 #[cfg(target_os = "linux")]
                 {
-                    let (host, port) = parse_allow_host(spec);
+                    let (host, port) = parse_allow_host(&spec);
                     allowed_hosts.push(arapuca::bridge::AllowedHost::new(host, port));
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -1278,11 +1287,7 @@ fn run_subcommand(args: &[String]) {
                 );
             }
             "--allow-xpc" => {
-                i += 1;
-                let service = flag_args.get(i).unwrap_or_else(|| {
-                    eprintln!("--allow-xpc requires a Mach service name");
-                    std::process::exit(125);
-                });
+                let service = flag_value(flag_args, &mut i, "--allow-xpc", false);
                 mach_lookup_services.push(service.clone());
                 #[cfg(not(target_os = "macos"))]
                 eprintln!(
@@ -3550,16 +3555,7 @@ fn vm_run(args: &[String]) {
                 timeout = Some(secs);
             }
             "--task-id" => {
-                i += 1;
-                task_id = Some(
-                    flag_args
-                        .get(i)
-                        .unwrap_or_else(|| {
-                            eprintln!("--task-id requires a value");
-                            std::process::exit(125);
-                        })
-                        .clone(),
-                );
+                task_id = Some(flag_value(flag_args, &mut i, "--task-id", false));
             }
             other => {
                 eprintln!("unknown flag: {other}");

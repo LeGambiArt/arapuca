@@ -126,7 +126,7 @@ fn allow_xpc_cannot_swallow_a_flag_as_service_name() {
     assert_eq!(output.status.code(), Some(125));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("invalid Mach service name"),
+        stderr.contains("looks like a flag"),
         "should reject flag-as-service-name: {stderr}"
     );
 }
