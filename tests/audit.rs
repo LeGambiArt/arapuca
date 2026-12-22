@@ -18,6 +18,15 @@ impl AuditSink for VecSink {
     }
 }
 
+fn netns_available() -> bool {
+    std::process::Command::new("unshare")
+        .args(["--user", "--net", "--map-root-user", "--", "/bin/true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn event_names(events: &[AuditEvent]) -> Vec<&'static str> {
     events
         .iter()
@@ -277,6 +286,10 @@ fn sandbox_ready_lists_layers() {
 fn seccomp_policy_event_reports_the_effective_filter() {
     let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
     let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+    if !netns_available() {
+        eprintln!("skipping: requires user/net namespaces");
+        return;
+    }
     let mut cfg = basic_config(sink);
     // Strict is the default profile; listeners force the downgrade.
     assert_eq!(cfg.profile.seccomp_profile, arapuca::SeccompProfile::Strict);
@@ -357,6 +370,10 @@ fn seccomp_policy_event_reports_the_block_gates() {
 
     // Namespace control: with the network namespace active (which
     // implies PID + IPC namespaces) both blocks are skipped.
+    if !netns_available() {
+        eprintln!("skipping netns arm: requires user/net namespaces");
+        return;
+    }
     let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
     let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
     let mut cfg = basic_config(sink);

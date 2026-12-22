@@ -77,7 +77,7 @@ jobs:
     needs: check-linux
     steps:
       - name: Install deps
-        run: dnf install -y gcc make cargo openssl-devel python3 iproute
+        run: dnf install -y gcc make cargo openssl-devel python3 iproute strace
 
       - uses: actions/checkout@v7.0.1
 

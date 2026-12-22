@@ -346,6 +346,7 @@ pub(crate) fn validate_single_threaded() -> crate::Result<()> {
 /// Returns an error if filter construction or installation fails.
 /// This is fail-closed — an error means the process is NOT filtered.
 #[must_use = "seccomp errors must be handled — the process may be unfiltered"]
+#[allow(clippy::too_many_arguments)]
 pub fn apply(
     profile: &crate::SeccompProfile,
     deny_unix_sockets: bool,
@@ -354,6 +355,7 @@ pub fn apply(
     restrict_socket_domains: bool,
     block_cross_process_rc: bool,
     block_sysvipc: bool,
+    block_process_groups: bool,
 ) -> crate::Result<()> {
     match profile {
         crate::SeccompProfile::Strict => {
@@ -364,6 +366,7 @@ pub fn apply(
                 restrict_socket_domains,
                 block_cross_process_rc,
                 block_sysvipc,
+                block_process_groups,
             )?;
             seccompiler::apply_filter(&filter).map_err(|e| Error::Seccomp(format!("{e}")))?;
             log::info!("seccomp: strict filter applied");
@@ -378,6 +381,7 @@ pub fn apply(
                 deny_fs_metadata,
                 restrict_socket_domains,
                 block_cross_process_rc,
+                block_process_groups,
             )?;
             seccompiler::apply_filter(&filter).map_err(|e| Error::Seccomp(format!("{e}")))?;
             log::info!("seccomp: baseline filter applied");
@@ -426,6 +430,7 @@ fn build_filter(
     restrict_socket_domains: bool,
     block_cross_process_rc: bool,
     block_sysvipc: bool,
+    block_process_groups: bool,
 ) -> crate::Result<BpfProgram> {
     let arch = target_arch()?;
 
@@ -481,7 +486,7 @@ fn build_filter(
         add_socket_domain_allowlist_rules(&mut eperm_rules, false)?;
     }
     if block_cross_process_rc {
-        add_cross_process_resource_rules(&mut eperm_rules)?;
+        add_cross_process_resource_rules(&mut eperm_rules, block_process_groups)?;
     }
     if block_sysvipc {
         add_sysvipc_rules(&mut eperm_rules);
@@ -955,6 +960,7 @@ fn build_baseline_filter(
     deny_fs_metadata: bool,
     restrict_socket_domains: bool,
     block_cross_process_rc: bool,
+    block_process_groups: bool,
 ) -> crate::Result<BpfProgram> {
     let arch = target_arch()?;
 
@@ -1090,7 +1096,7 @@ fn build_baseline_filter(
         add_socket_domain_allowlist_rules(&mut eperm_rules, true)?;
     }
     if block_cross_process_rc {
-        add_cross_process_resource_rules(&mut eperm_rules)?;
+        add_cross_process_resource_rules(&mut eperm_rules, block_process_groups)?;
     }
 
     // prctl(PR_SET_PDEATHSIG, *) and prctl(PR_SET_DUMPABLE, non-zero)
@@ -1645,7 +1651,7 @@ mod tests {
         // Verify the filter compiles without error.
         // We don't apply it here because that would restrict this test process.
         let (exited, code) = run_in_clean_child(|| {
-            if build_filter(false, false, false, false, false, false).is_ok() {
+            if build_filter(false, false, false, false, false, false, false).is_ok() {
                 unsafe { libc::_exit(42) };
             }
         });
@@ -1664,6 +1670,7 @@ mod tests {
             // Child: apply filter and run the test.
             if let Err(e) = apply(
                 &crate::SeccompProfile::Strict,
+                false,
                 false,
                 false,
                 false,
@@ -2136,6 +2143,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ) {
                 eprintln!("seccomp apply failed: {e}");
                 unsafe { libc::_exit(99) };
@@ -2181,6 +2189,7 @@ mod tests {
         if pid == 0 {
             if let Err(e) = apply(
                 &crate::SeccompProfile::Baseline,
+                false,
                 false,
                 false,
                 false,
@@ -2444,7 +2453,7 @@ mod tests {
         ] {
             for deny in [false, true] {
                 let (exited, code) = run_in_clean_child(|| {
-                    if apply(&profile, deny, false, false, false, false, false).is_err() {
+                    if apply(&profile, deny, false, false, false, false, false, false).is_err() {
                         unsafe { libc::_exit(99) };
                     }
                     for ty in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
@@ -2815,6 +2824,11 @@ fn add_socket_domain_allowlist_rules(
     Ok(())
 }
 
+/// `ioprio_set` selector constants (linux/ioprio.h). The libc crate
+/// does not export them.
+const IOPRIO_WHO_PGRP: u64 = 2;
+const IOPRIO_WHO_USER: u64 = 3;
+
 /// Cross-process resource-control syscalls blocked whenever the
 /// target shares the host PID namespace, in BOTH seccomp tiers:
 /// Landlock's Signal scope hooks kill/tgkill/rt_sigqueueinfo but not
@@ -2842,6 +2856,7 @@ fn add_socket_domain_allowlist_rules(
 /// managing its own children.
 fn add_cross_process_resource_rules(
     rules: &mut HashMap<i64, Vec<SeccompRule>>,
+    block_process_groups: bool,
 ) -> crate::Result<()> {
     // prlimit64(pid, resource, new, old): pid != 0
     let prlimit = SeccompRule::new(vec![
@@ -2903,7 +2918,58 @@ fn add_cross_process_resource_rules(
             .map_err(|e| Error::Seccomp(format!("ioprio_set who condition: {e}")))?,
     ])
     .map_err(|e| Error::Seccomp(format!("ioprio_set rule: {e}")))?;
-    rules.entry(libc::SYS_ioprio_set).or_default().push(ioprio);
+    // IOPRIO_WHO_USER with who=0 names the caller's whole user — in
+    // a user namespace that maps to the host UID and reaches every
+    // same-uid host process when the PID namespace is absent. Block
+    // the selector for any who.
+    let ioprio_user = SeccompRule::new(vec![
+        SeccompCondition::new(
+            0,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::Eq,
+            IOPRIO_WHO_USER,
+        )
+        .map_err(|e| Error::Seccomp(format!("ioprio_set USER condition: {e}")))?,
+    ])
+    .map_err(|e| Error::Seccomp(format!("ioprio_set USER rule: {e}")))?;
+    let entry = rules.entry(libc::SYS_ioprio_set).or_default();
+    entry.push(ioprio);
+    entry.push(ioprio_user);
+
+    // Direct apply has no setsid() guarantee: the caller may share
+    // its process group with the rest of the session, so the
+    // "who=0 means my group" selectors must not reach it. Launch
+    // shapes are already isolated in their own session/pgrp.
+    if block_process_groups {
+        let prio_pgrp = SeccompRule::new(vec![
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                libc::PRIO_PGRP as u64,
+            )
+            .map_err(|e| Error::Seccomp(format!("setpriority PGRP condition: {e}")))?,
+        ])
+        .map_err(|e| Error::Seccomp(format!("setpriority PGRP rule: {e}")))?;
+        rules
+            .entry(libc::SYS_setpriority)
+            .or_default()
+            .push(prio_pgrp);
+        let ioprio_pgrp = SeccompRule::new(vec![
+            SeccompCondition::new(
+                0,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::Eq,
+                IOPRIO_WHO_PGRP,
+            )
+            .map_err(|e| Error::Seccomp(format!("ioprio_set PGRP condition: {e}")))?,
+        ])
+        .map_err(|e| Error::Seccomp(format!("ioprio_set PGRP rule: {e}")))?;
+        rules
+            .entry(libc::SYS_ioprio_set)
+            .or_default()
+            .push(ioprio_pgrp);
+    }
 
     Ok(())
 }
@@ -2979,6 +3045,7 @@ mod cross_process_resource_tests {
                 false,
                 false,
                 true,
+                false,
             )
             .is_err()
             {
@@ -3008,6 +3075,7 @@ mod cross_process_resource_tests {
         if pid == 0 {
             if apply(
                 &crate::SeccompProfile::Strict,
+                false,
                 false,
                 false,
                 false,
@@ -3046,6 +3114,7 @@ mod cross_process_resource_tests {
                 false,
                 false,
                 true,
+                false,
             )
             .is_err()
             {
@@ -3081,7 +3150,7 @@ mod cross_process_resource_tests {
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0);
             if pid == 0 {
-                if apply(&profile, false, false, true, false, false, false).is_err() {
+                if apply(&profile, false, false, true, false, false, false, false).is_err() {
                     unsafe { libc::_exit(99) };
                 }
                 let cpath = std::ffi::CString::new(cpath).unwrap();
@@ -3120,7 +3189,7 @@ mod cross_process_resource_tests {
         assert!(pid >= 0);
         if pid == 0 {
             let profile = crate::SeccompProfile::Strict;
-            if apply(&profile, false, false, false, false, true, false).is_err() {
+            if apply(&profile, false, false, false, false, true, false, false).is_err() {
                 unsafe { libc::_exit(99) };
             }
             // Self: must stay legal.

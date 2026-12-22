@@ -270,8 +270,9 @@ fn helpers_never_pivot_from_inside_the_sandbox() {
     }
 
     // A sleeping target keeps the whole helper tree alive while the
-    // oracle scans it. The default connect policy spawns the
-    // supervisor; `--deny-network` provides the user+network
+    // oracle scans it. The explicit --deny-privileged-unix-sockets
+    // requests the connect policy (the platform default also does on
+    // capable hosts); --deny-network provides the user+network
     // namespace and the pidns relay.
     let child = Command::new("unshare")
         .args(["--user", "--net", "--map-root-user", "--"])

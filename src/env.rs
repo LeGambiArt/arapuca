@@ -813,6 +813,18 @@ fn make_temp_dir(prefix: &str) -> crate::Result<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Parse the `uds_deny_roots=` part of an ARAPUCA_UNOTIFY_CONFIG
+    /// value into its exact entries (roots are ':'-separated).
+    #[cfg(seccomp_supported)]
+    fn default_roots(config: &str) -> Vec<&str> {
+        config
+            .split(',')
+            .find_map(|p| p.strip_prefix("uds_deny_roots="))
+            .expect("uds_deny_roots part")
+            .split(':')
+            .collect()
+    }
+
     #[test]
     fn unotify_env_default_policy_includes_session_roots() {
         // The platform default resolves to DenySession wherever the
@@ -829,12 +841,30 @@ mod tests {
             // SAFETY: getuid takes no arguments.
             let uid = unsafe { libc::getuid() };
             assert!(v.contains("uds,"));
-            let roots_part = v
-                .split(',')
-                .find(|p| p.starts_with("uds_deny_roots="))
-                .expect("roots part");
-            assert!(roots_part.contains(&format!("/run/user/{uid}/bus")));
-            assert!(roots_part.contains(&format!("/run/user/{uid}/systemd")));
+            let roots = default_roots(&v);
+            // Exact entries: the bus socket and the whole user
+            // manager directory, not a directory-prefix substring
+            // (the old /run/user/<uid>/systemd/private spelling would
+            // satisfy a prefix assertion while leaving the varlink
+            // Manager sibling reachable).
+            assert!(roots.iter().any(|r| *r == format!("/run/user/{uid}/bus")));
+            assert!(
+                roots
+                    .iter()
+                    .any(|r| *r == format!("/run/user/{uid}/systemd"))
+            );
+            assert!(
+                !roots
+                    .iter()
+                    .any(|r| *r == format!("/run/user/{uid}/systemd/private"))
+            );
+            // Builtin privileged roots ride the default config too.
+            assert!(roots.iter().any(|r| *r == "/run/docker.sock"));
+            assert!(
+                roots
+                    .iter()
+                    .any(|r| *r == "/run/systemd/io.systemd.Manager")
+            );
         }
         #[cfg(not(seccomp_supported))]
         assert!(unotify_env(&profile).is_none());
@@ -851,21 +881,23 @@ mod tests {
             // SAFETY: getuid takes no arguments.
             let uid = unsafe { libc::getuid() };
             let (_, v) = unotify_env(&profile).expect("config");
-            let roots_part = v
-                .split(',')
-                .find(|p| p.starts_with("uds_deny_roots="))
-                .expect("roots part");
-            assert!(!roots_part.contains(&format!("/run/user/{uid}/bus")));
-            assert!(!roots_part.contains(&format!("/run/user/{uid}/systemd")));
+            let roots = default_roots(&v);
+            assert!(!roots.iter().any(|r| *r == format!("/run/user/{uid}/bus")));
+            assert!(
+                !roots
+                    .iter()
+                    .any(|r| *r == format!("/run/user/{uid}/systemd"))
+            );
             // The legacy opt-in re-adds them under the middle ground.
             profile.deny_user_session_sockets = true;
             let (_, v) = unotify_env(&profile).expect("config");
-            let roots_part = v
-                .split(',')
-                .find(|p| p.starts_with("uds_deny_roots="))
-                .expect("roots part");
-            assert!(roots_part.contains(&format!("/run/user/{uid}/bus")));
-            assert!(roots_part.contains(&format!("/run/user/{uid}/systemd")));
+            let roots = default_roots(&v);
+            assert!(roots.iter().any(|r| *r == format!("/run/user/{uid}/bus")));
+            assert!(
+                roots
+                    .iter()
+                    .any(|r| *r == format!("/run/user/{uid}/systemd"))
+            );
         }
     }
 

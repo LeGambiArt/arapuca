@@ -456,6 +456,10 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
             restrict_socket_domains,
             block_cross_process_rc,
             block_sysvipc,
+            // selfexec launches are session leaders (setsid in the
+            // launcher pre-exec), so the PGRP selectors only reach
+            // the target's own group.
+            false,
         ) {
             audit_layer(audit_fd, "Seccomp", false, Some(&e.to_string()));
             write_stderr(&format!("arapuca: selfexec: seccomp: {e}\n"));

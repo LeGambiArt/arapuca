@@ -566,6 +566,9 @@ fn main() {
                 restrict_socket_domains,
                 block_cross_process_rc,
                 block_sysvipc,
+                // Launch shapes isolate the target's session/pgrp
+                // (setsid), so the PGRP selectors are safe there.
+                false,
             ) {
                 audit_layer(audit_fd, "Seccomp", false, Some(&e.to_string()));
                 eprintln!("arapuca: seccomp: {e}");
@@ -1455,6 +1458,7 @@ fn run_subcommand(args: &[String]) {
         allow_keychain,
         mach_lookup_services,
         allow_network_listeners,
+        allow_unsupported_platform: i_know_its_unsupported,
         ..Default::default()
     };
     if let Err(e) = profile.validate_unix_socket_policy() {

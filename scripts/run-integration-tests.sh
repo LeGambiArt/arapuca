@@ -23,6 +23,14 @@ suites=(
     userns
     fd_inheritance
     helper_hardening
+    ipcns
+    signal_scope
+    audit
+    run
+    dispatch
+    bridge
+    stdio
+    seccomp_debug
 )
 
 overall=0

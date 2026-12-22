@@ -322,9 +322,9 @@ pub struct Profile {
     /// them under an explicit `DenyPrivileged` policy (the
     /// `--allow-user-session-sockets` middle ground) and is a
     /// subsumed no-op otherwise — it never fails validation on its
-    /// own. Note the CLI and FFI spellings resolve the flag to an
-    /// explicit DenySession request (fail-closed); this raw library
-    /// field does not.
+    /// own. CLI, FFI, and raw library spellings all make it an
+    /// explicit deny request: on a backend that cannot enforce it,
+    /// the launch fails closed instead of dropping the denial.
     pub deny_user_session_sockets: bool,
     /// Audit file access via seccomp user notification.
     ///
@@ -403,6 +403,14 @@ pub struct Profile {
     /// namespace with loopback up and baseline seccomp so listeners remain
     /// confined to that namespace.
     pub allow_network_listeners: bool,
+    /// Accept zero OS-level confinement on platforms that have no
+    /// sandbox backend (anything but Linux, macOS, and Windows). The
+    /// default is `false`: `Other::launch` and direct apply refuse to
+    /// run there, because the target would execute with no isolation
+    /// while the caller believes a sandbox was applied. Set this only
+    /// for a deliberate, audited opt-out. On Linux, macOS, and
+    /// Windows the field is inert.
+    pub allow_unsupported_platform: bool,
 }
 
 impl Profile {
@@ -437,6 +445,11 @@ impl Profile {
     /// egress boundary). The audit event and the wrapper environment
     /// must both derive from here so the enforcement record never
     /// diverges from the installed filter.
+    ///
+    /// This is a LAUNCH-TOPOLOGY derivation: direct apply
+    /// (`arapuca_apply`) creates no network namespace and must keep
+    /// the caller's requested tier instead — Baseline without the
+    /// netns would be an egress hole, not a listener mode.
     pub fn effective_seccomp_profile(&self) -> SeccompProfile {
         if cfg!(target_os = "linux") && self.allow_network_listeners {
             SeccompProfile::Baseline
@@ -470,11 +483,18 @@ impl Profile {
     /// opposed to leaving the platform `Default` in place. Explicit
     /// requests fail closed wherever the unotify backend cannot
     /// enforce them; the default degrades loudly instead.
+    ///
+    /// Explicit deny roots and the `deny_user_session_sockets` flag
+    /// count as explicit requests too: they are security controls a
+    /// caller asked for, so silently dropping them on an unavailable
+    /// backend (or in direct apply, which has no broker) is not an
+    /// option.
     pub fn unix_socket_connect_policy_explicit(&self) -> bool {
         matches!(
             self.unix_socket_connect_policy,
             UnixSocketConnectPolicy::DenySession | UnixSocketConnectPolicy::DenyPrivileged
-        )
+        ) || !self.unix_socket_deny_roots.is_empty()
+            || self.deny_user_session_sockets
     }
 
     /// Validate the PID-namespace opt-out: it is meaningless (and
@@ -735,16 +755,37 @@ mod unix_policy_tests {
     }
 
     #[test]
-    fn session_socket_flag_is_subsumed_by_the_default() {
+    fn session_socket_flag_is_an_explicit_deny_request() {
         let mut profile = crate::Profile {
             deny_user_session_sockets: true,
             ..Default::default()
         };
-        // Subsumed by the default policy: accepted everywhere, no-op.
-        assert!(profile.validate_unix_socket_policy().is_ok());
+        // The flag is explicit security configuration: it fails
+        // closed on platforms that cannot enforce it, like an
+        // explicit policy variant.
+        assert!(profile.unix_socket_connect_policy_explicit());
+        assert_eq!(
+            profile.validate_unix_socket_policy().is_ok(),
+            cfg!(seccomp_supported)
+        );
         // Under the explicit opt-out there is no policy to attach to.
         profile.unix_socket_connect_policy = UnixSocketConnectPolicy::AllowAll;
         assert!(profile.validate_unix_socket_policy().is_err());
+    }
+
+    #[test]
+    fn explicit_deny_roots_are_explicit_configuration() {
+        let profile = crate::Profile {
+            unix_socket_deny_roots: vec![PathBuf::from("/run/sensitive-daemon")],
+            ..Default::default()
+        };
+        assert!(profile.unix_socket_connect_policy_explicit());
+        assert_eq!(
+            profile.validate_unix_socket_policy().is_ok(),
+            cfg!(seccomp_supported)
+        );
+        // The plain default has no explicit security configuration.
+        assert!(!crate::Profile::default().unix_socket_connect_policy_explicit());
     }
 
     #[test]

@@ -107,17 +107,23 @@ fn seatbelt_additional_xpc_service_launches() {
 /// inside the sandbox while ordinary sysctls keep working.
 #[test]
 fn seatbelt_sysctl_denies_override_blanket_allow() {
-    let (stdout_r, stdout_w) = pipe_pair();
+    // stderr is the asserted channel. stdout goes to /dev/null: a
+    // regression that lets netstat succeed would fill the stdout
+    // pipe and deadlock the child while the test drains stderr.
+    let devnull = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
     let (stderr_r, stderr_w) = pipe_pair();
 
     let mut cfg = base_config("darwin-sysctl");
-    cfg.stdout = Some(stdout_w.as_raw_fd());
+    cfg.stdout = Some(devnull.as_raw_fd());
     cfg.stderr = Some(stderr_w.as_raw_fd());
 
     let sb = new().unwrap();
     let mut proc = sb.launch(&cfg, "/usr/sbin/netstat", &["-an"]).unwrap();
 
-    drop(stdout_w);
+    drop(devnull);
     drop(stderr_w);
 
     let mut stderr = String::new();

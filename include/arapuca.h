@@ -10,6 +10,9 @@
 
 /**
  * Current schema version. Incremented only for breaking changes.
+ * Additive changes (new fields on `#[non_exhaustive]` events, e.g.
+ * the SeccompPolicy block-gate booleans) do NOT bump the version:
+ * NDJSON consumers must tolerate unknown fields.
  */
 #define arapuca_SCHEMA_VERSION 1
 
@@ -354,8 +357,14 @@ void arapuca_profile_set_dns_capture(struct arapuca_ArapucaProfile *profile, boo
 /**
  * Set micro-VM isolation on a profile with a distro image source.
  *
- * After this call, launching with this profile creates a VM instead
- * of a process-level sandbox. Requires the `microvm` feature.
+ * Records Isolation::MicroVm on the profile. NOTE: the C launch
+ * path dispatches through the platform backend, which refuses
+ * MicroVm-tagged profiles rather than silently running a process
+ * sandbox — use the `arapuca vm run` CLI subcommand or the library
+ * API for VM launches. The field still participates in validation
+ * (an explicitly requested unix-socket deny policy on a MicroVm
+ * profile fails instead of silently dropping). Requires the
+ * `microvm` feature.
  *
  * # Safety
  * `profile` and `distro`/`version` must be valid pointers.
@@ -418,7 +427,10 @@ struct arapuca_ArapucaConfig *arapuca_config_new(void);
  * By default arapuca_launch REFUSES to run on such platforms (the
  * target would execute with no isolation while audits claim a
  * sandbox); set `allow = true` only when that trade-off is
- * explicitly accepted. On Linux, macOS, and Windows this is a no-op.
+ * explicitly accepted. The flag rides on the config's profile, which
+ * the backend also checks, so it cannot be lost between the C
+ * wrapper and the library launch path. On Linux, macOS, and Windows
+ * this is a no-op.
  *
  * # Safety
  * `config` must be a valid pointer.
@@ -734,9 +746,12 @@ void arapuca_profile_set_scope_signals(struct arapuca_ArapucaProfile *profile, b
  * this flag resolves to an explicitly requested full-deny policy
  * (fail-closed where the backend cannot enforce it), exactly like
  * --deny-user-session-sockets on the CLI. Under an explicitly set
- * AllowAll or middle-ground policy the flag fails validation rather
- * than silently overriding the operator's choice. Linux
- * x86_64/aarch64 process isolation only.
+ * AllowAll the flag fails validation rather than silently skipping
+ * the denial; under the explicit middle ground
+ * (unix_socket_connect_policy = DenyPrivileged) it is valid and
+ * re-adds the session roots. Setting the flag back to false does
+ * not demote an already-explicit policy. Linux x86_64/aarch64
+ * process isolation only.
  *
  * # Safety
  * `profile` must be a valid pointer.
@@ -812,12 +827,28 @@ void arapuca_profile_add_mach_lookup_service(struct arapuca_ArapucaProfile *prof
  *
  * Direct apply installs two hardcoded seccomp blocks that the launch
  * topology derives from its namespaces (there are none here, so both
- * always install): cross-process resource control (prlimit64/
- * setpriority/sched_*/ioprio_set with a pid argument other than 0) in
- * BOTH seccomp profiles, and the SysV IPC syscall set
- * (shm*/sem*/msg*) under Strict only — Baseline embedders keep SysV.
- * Workloads that manage child processes' resource limits through
- * arapuca_apply will EPERM those calls.
+ * install wherever seccomp is supported): cross-process resource
+ * control (prlimit64/setpriority/sched_*/ioprio_set with a pid
+ * argument other than 0) in BOTH seccomp profiles, and the SysV IPC
+ * syscall set (shm*/sem*/msg*) under Strict only — Baseline embedders
+ * keep SysV. Workloads that manage child processes' resource limits
+ * through arapuca_apply will EPERM those calls. On architectures
+ * without seccomp support arapuca_apply installs nothing and returns
+ * success.
+ *
+ * Direct apply does NOT enforce the unix socket connect policy: it
+ * never creates the unotify supervisor that brokers connect(), so
+ * the platform default is not applied here. Explicitly configured
+ * deny roots (and the session-deny flag) are rejected instead of
+ * being silently skipped. The listener-mode Baseline downgrade is a
+ * launch-topology rule (the launcher creates the network namespace
+ * that makes it safe); direct apply keeps the requested seccomp
+ * tier because it creates no namespace.
+ *
+ * On platforms with no OS-level sandbox backend at all, direct
+ * apply refuses unless the profile's allow_unsupported_platform is
+ * set (Rust callers only; the C API exposes no such setter for
+ * arapuca_apply).
  *
  * # Safety
  * `profile` must be a valid pointer.

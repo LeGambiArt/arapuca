@@ -820,3 +820,85 @@ fn no_unix_sockets_combines_with_connect_policy() {
         "--no-unix-sockets with the connect policy must launch: {stdout}\nstderr: {stderr}"
     );
 }
+
+#[test]
+fn microvm_isolation_refused_by_process_backend() {
+    // A profile tagged for the MicroVm backend must not silently run
+    // as a host process through the generic platform launch path: the
+    // effective UDS policy resolves MicroVm to the inert backend, so
+    // allowing the process launch would drop the default policy.
+    let mut cfg = config();
+    cfg.profile.isolation = arapuca::Isolation::MicroVm(arapuca::MicroVmConfig {
+        image: arapuca::ImageSource::Path(PathBuf::from("/unused")),
+        cpus: 1,
+        mem_mb: 128,
+        write_files: vec![],
+    });
+    let sb = arapuca::platform::new().unwrap();
+    let err = match sb.launch(&cfg, "/bin/true", &[]) {
+        Ok(_) => panic!("MicroVm-tagged profile must not launch as a process"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("Isolation::Process"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn direct_apply_rejects_explicit_deny_roots() {
+    // Direct apply has no unotify supervisor, so an explicit deny
+    // root cannot be enforced there. It must fail closed at
+    // validation instead of being accepted and ignored.
+    use std::ffi::CString;
+    let p = arapuca::ffi::arapuca_profile_new();
+    assert!(!p.is_null());
+    unsafe {
+        let root = CString::new("/tmp/must-not-connect").unwrap();
+        arapuca::ffi::arapuca_profile_add_unix_socket_deny_root(p, root.as_ptr());
+        assert_eq!(
+            arapuca::ffi::arapuca_apply(p),
+            -1,
+            "direct apply must reject an explicit deny root it cannot enforce"
+        );
+        arapuca::ffi::arapuca_profile_free(p);
+    }
+}
+
+#[test]
+fn direct_apply_listener_flag_keeps_requested_tier() {
+    // allow_network_listeners is a launch-topology downgrade: the
+    // launcher creates the netns that makes Baseline safe. Direct
+    // apply creates no namespace, so it must keep the requested
+    // Strict tier rather than opening AF_INET.
+    use std::ffi::CString;
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+    if pid == 0 {
+        unsafe {
+            let p = arapuca::ffi::arapuca_profile_new();
+            let strict = CString::new("strict").unwrap();
+            assert_eq!(
+                arapuca::ffi::arapuca_profile_set_seccomp(p, strict.as_ptr()),
+                0
+            );
+            arapuca::ffi::arapuca_profile_set_network_listeners(p, true);
+            assert_eq!(arapuca::ffi::arapuca_apply(p), 0);
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            libc::_exit(if fd < 0 && errno == libc::EPERM {
+                42
+            } else {
+                1
+            });
+        }
+    }
+    let mut status = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert!(libc::WIFEXITED(status), "child did not exit normally");
+    assert_eq!(
+        libc::WEXITSTATUS(status),
+        42,
+        "direct apply with allow_network_listeners must keep Strict's AF_INET block"
+    );
+}

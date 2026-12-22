@@ -353,8 +353,24 @@ fn timeout_fast_exit_no_delay() {
 }
 
 fn cgroup_available() -> bool {
+    // Probe the exact controller set the test below needs. cgroups
+    // v2 can be present while the cpu/memory/pids controllers are
+    // not delegated to this cgroup (containers, non-delegated user
+    // sessions) — the launch then fails for an environment reason
+    // the assertion cannot influence, so the probe must use the
+    // same flags or the test fails instead of skipping.
     Command::new(arapuca_bin())
-        .args(["run", "--memory", "256", "--", "/bin/true"])
+        .args([
+            "run",
+            "--memory",
+            "256",
+            "--cpus",
+            "200",
+            "--pids",
+            "100",
+            "--",
+            "/bin/true",
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -364,7 +380,7 @@ fn cgroup_available() -> bool {
 #[test]
 fn resource_limits_flag_accepted() {
     if !cgroup_available() {
-        eprintln!("skipping: cgroups not available");
+        eprintln!("skipping: cgroups not available or controllers not delegated");
         return;
     }
     let status = Command::new(arapuca_bin())
@@ -794,6 +810,16 @@ fn seccomp_baseline_allows_network_socket() {
 
 #[test]
 fn seccomp_baseline_blocks_ptrace() {
+    if !Command::new("strace")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: requires strace");
+        return;
+    }
     let output = Command::new(arapuca_bin())
         .args([
             "run",
@@ -1233,6 +1259,13 @@ fn etc_containers_enumerable_by_default() {
     // /etc/containers during configuration parsing. Individual file
     // reads under granted files worked, but directory enumeration
     // needs the directory itself in the read paths.
+    if !std::path::Path::new("/etc/containers").is_dir() {
+        // Minimal container images ship no /etc/containers; the
+        // default-read-paths oracle needs the directory to exist on
+        // the host.
+        eprintln!("skipping: /etc/containers does not exist on this host");
+        return;
+    }
     let output = Command::new(arapuca_bin())
         .args([
             "run",
@@ -1371,6 +1404,12 @@ fn proxy_socket_flag_accepted_and_netns_active() {
     // bridge connects lazily, so accepting nothing is fine — the
     // run succeeding proves the flag is wired through to a netns
     // launch with the bridge pointed at the socket.
+    if !netns_available() {
+        // The launch shape needs unshare --user --net; container
+        // runtimes without CAP_SYS_ADMIN deny it.
+        eprintln!("skipping: user/network namespaces unavailable");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("relay.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -1447,6 +1486,10 @@ fn proxy_socket_exports_no_proxy_for_loopback() {
     // with proxyTunnel, i.e. the pi agent runtime) would otherwise
     // wrap their bridge-directed API traffic in a CONNECT the far
     // end of the relay cannot answer.
+    if !netns_available() {
+        eprintln!("skipping: user/network namespaces unavailable");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("relay.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
