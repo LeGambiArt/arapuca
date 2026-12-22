@@ -280,7 +280,18 @@ pub enum ResolvOutcome {
 /// launches. Remounts read-only after the bind mount.
 #[cfg(target_os = "linux")]
 pub fn override_resolv_conf() -> ResolvOutcome {
-    let tmpdir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    // Fail closed: the private per-task temp dir arrives via TMPDIR
+    // (minimal_env always sets it on both wrapper paths), and writing
+    // the override into host-shared /tmp would contradict the default
+    // sandbox paths, which never grant it. A missing value is a
+    // launcher/wrapper mismatch, not a fallback case.
+    let tmpdir = match std::env::var("TMPDIR") {
+        Ok(d) => d,
+        Err(_) => {
+            write_stderr("arapuca: TMPDIR not set, cannot create resolv.conf override\n");
+            return ResolvOutcome::Failed(libc::ENOENT);
+        }
+    };
     let pid = std::process::id();
     let mut rand_buf = [0u8; 8];
     let rand_hex = if unsafe {
