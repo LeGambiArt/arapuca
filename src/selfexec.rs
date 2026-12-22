@@ -106,7 +106,12 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
 
     // ── Audit FD ─────────────────────────────────────────────────
     let audit_fd: Option<i32> =
-        std::env::var_os("ARAPUCA_AUDIT_FD").and_then(|v| v.to_str().and_then(|s| s.parse().ok()));
+        crate::wrapper::env_fd("ARAPUCA_AUDIT_FD", crate::wrapper::EnvFdRole::Pipe).unwrap_or_else(
+            |e| {
+                write_stderr(&format!("arapuca: selfexec: {e}\n"));
+                unsafe { libc::_exit(1) };
+            },
+        );
 
     let seccomp_debug = std::env::var("ARAPUCA_SECCOMP_DEBUG").as_deref() == Ok("1");
     let deny_unix_sockets = crate::wrapper::deny_unix_sockets_from_env().unwrap_or_else(|e| {
@@ -142,8 +147,14 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     };
 
     // ── Wait for cgroup readiness signal from parent ─────────────
-    if let Ok(fd_str) = std::env::var("ARAPUCA_CGROUP_SYNC_FD") {
-        if let Ok(fd) = fd_str.parse::<i32>() {
+    if let Some(fd) =
+        crate::wrapper::env_fd("ARAPUCA_CGROUP_SYNC_FD", crate::wrapper::EnvFdRole::Pipe)
+            .unwrap_or_else(|e| {
+                write_stderr(&format!("arapuca: selfexec: {e}\n"));
+                unsafe { libc::_exit(1) };
+            })
+    {
+        {
             let mut buf = [0u8; 1];
             let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
             unsafe { libc::close(fd) };
@@ -247,10 +258,21 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                 unsafe { libc::_exit(125) };
             }
             // The audit pipe is optional: policy-only runs pass -1.
-            let unotify_audit_fd = std::env::var("ARAPUCA_UNOTIFY_AUDIT_FD")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(-1);
+            // The audit pipe is optional: policy-only runs pass -1,
+            // which means "no pipe" rather than a descriptor number.
+            let unotify_audit_fd = match std::env::var("ARAPUCA_UNOTIFY_AUDIT_FD") {
+                Err(_) => -1,
+                Ok(v) if v.trim() == "-1" => -1,
+                Ok(_) => crate::wrapper::env_fd(
+                    "ARAPUCA_UNOTIFY_AUDIT_FD",
+                    crate::wrapper::EnvFdRole::Pipe,
+                )
+                .unwrap_or_else(|e| {
+                    write_stderr(&format!("arapuca: selfexec: {e}\n"));
+                    unsafe { libc::_exit(1) };
+                })
+                .unwrap_or(-1),
+            };
             match crate::unotify::fork_unotify_supervisor(config, unotify_audit_fd, seccomp_debug) {
                 Ok(fds) => {
                     audit_layer(audit_fd, "UnotifySupervisor", true, None);
@@ -350,10 +372,12 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     // Fork a TCP-to-UDS relay child before seccomp is applied.
     match crate::bridge::parse_bridge_env() {
         Ok(Some((port, uds_path))) => {
-            let dns_audit_fd = std::env::var("ARAPUCA_DNS_AUDIT_FD")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|&fd| fd >= 0);
+            let dns_audit_fd =
+                crate::wrapper::env_fd("ARAPUCA_DNS_AUDIT_FD", crate::wrapper::EnvFdRole::Pipe)
+                    .unwrap_or_else(|e| {
+                        write_stderr(&format!("arapuca: selfexec: {e}\n"));
+                        unsafe { libc::_exit(1) };
+                    });
             match crate::bridge::fork_bridge(port, Some(&uds_path), dns_audit_fd, seccomp_debug) {
                 Ok(bridge_port) => {
                     let proxy = format!("http://127.0.0.1:{bridge_port}");
@@ -374,10 +398,12 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
             }
         }
         Ok(None) => {
-            let dns_audit_fd = std::env::var("ARAPUCA_DNS_AUDIT_FD")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|&fd| fd >= 0);
+            let dns_audit_fd =
+                crate::wrapper::env_fd("ARAPUCA_DNS_AUDIT_FD", crate::wrapper::EnvFdRole::Pipe)
+                    .unwrap_or_else(|e| {
+                        write_stderr(&format!("arapuca: selfexec: {e}\n"));
+                        unsafe { libc::_exit(1) };
+                    });
             if let Some(dns_fd) = dns_audit_fd {
                 match crate::bridge::fork_bridge(0, None, Some(dns_fd), seccomp_debug) {
                     Ok(_) => {
@@ -401,17 +427,24 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     #[cfg(seccomp_supported)]
     let mut pidns_host_pid: Option<i32> = None;
     if std::env::var("ARAPUCA_PID_NS").as_deref() == Ok("1") {
-        let pid_report_fd: Option<i32> = std::env::var("ARAPUCA_PID_REPORT_FD")
-            .ok()
-            .and_then(|s| s.parse().ok());
-        let dns_audit_fd: Option<i32> = std::env::var("ARAPUCA_DNS_AUDIT_FD")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|&fd| fd >= 0);
-        let unotify_audit_fd: Option<i32> = std::env::var("ARAPUCA_UNOTIFY_AUDIT_FD")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|&fd| fd >= 0);
+        let pid_report_fd: Option<i32> =
+            crate::wrapper::env_fd("ARAPUCA_PID_REPORT_FD", crate::wrapper::EnvFdRole::Pipe)
+                .unwrap_or_else(|e| {
+                    write_stderr(&format!("arapuca: selfexec: {e}\n"));
+                    unsafe { libc::_exit(1) };
+                });
+        let dns_audit_fd: Option<i32> =
+            crate::wrapper::env_fd("ARAPUCA_DNS_AUDIT_FD", crate::wrapper::EnvFdRole::Pipe)
+                .unwrap_or_else(|e| {
+                    write_stderr(&format!("arapuca: selfexec: {e}\n"));
+                    unsafe { libc::_exit(1) };
+                });
+        let unotify_audit_fd: Option<i32> =
+            crate::wrapper::env_fd("ARAPUCA_UNOTIFY_AUDIT_FD", crate::wrapper::EnvFdRole::Pipe)
+                .unwrap_or_else(|e| {
+                    write_stderr(&format!("arapuca: selfexec: {e}\n"));
+                    unsafe { libc::_exit(1) };
+                });
 
         if let Err(e) = crate::pidns::unshare_pidns() {
             audit_layer(audit_fd, "PidNamespace", false, Some(&e.to_string()));

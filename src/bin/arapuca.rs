@@ -112,9 +112,12 @@ fn main() {
     // The library creates a pipe and passes the write end via this env var.
     // Closed before execve so the target command cannot write to it.
     #[cfg(unix)]
-    let audit_fd: Option<i32> = std::env::var("ARAPUCA_AUDIT_FD")
-        .ok()
-        .and_then(|s| s.parse().ok());
+    let audit_fd: Option<i32> =
+        arapuca::wrapper::env_fd("ARAPUCA_AUDIT_FD", arapuca::wrapper::EnvFdRole::Pipe)
+            .unwrap_or_else(|e| {
+                eprintln!("arapuca: {e}");
+                std::process::exit(1);
+            });
 
     // Find -- separator (scan from index 1 to prevent argv[0] manipulation).
     let sep_idx = args[1..].iter().position(|a| a == "--").map(|i| i + 1);
@@ -226,14 +229,18 @@ fn main() {
     // byte to the sync pipe. If the pipe closes without data (parent
     // failed to add PID), exit immediately.
     #[cfg(target_os = "linux")]
-    if let Ok(fd_str) = std::env::var("ARAPUCA_CGROUP_SYNC_FD") {
-        if let Ok(fd) = fd_str.parse::<i32>() {
-            let mut buf = [0u8; 1];
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
-            unsafe { libc::close(fd) };
-            if n != 1 {
+    if let Some(fd) =
+        arapuca::wrapper::env_fd("ARAPUCA_CGROUP_SYNC_FD", arapuca::wrapper::EnvFdRole::Pipe)
+            .unwrap_or_else(|e| {
+                eprintln!("arapuca: {e}");
                 std::process::exit(1);
-            }
+            })
+    {
+        let mut buf = [0u8; 1];
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
+        unsafe { libc::close(fd) };
+        if n != 1 {
+            std::process::exit(1);
         }
     }
 
@@ -358,9 +365,14 @@ fn main() {
         // handover is the synchronization point.
         #[cfg(seccomp_supported)]
         let unotify_sp_fd: Option<i32> = {
-            let sp: Option<i32> = std::env::var("ARAPUCA_UNOTIFY_SP_FD")
-                .ok()
-                .and_then(|s| s.parse().ok());
+            let sp: Option<i32> = arapuca::wrapper::env_fd(
+                "ARAPUCA_UNOTIFY_SP_FD",
+                arapuca::wrapper::EnvFdRole::SocketPair,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("arapuca: {e}");
+                std::process::exit(1);
+            });
             match (sp, unotify_config.as_ref()) {
                 (Some(fd), _) => Some(fd),
                 (None, Some(config)) if config.enforce_unix_connect => {
@@ -427,10 +439,14 @@ fn main() {
         // Activated when ARAPUCA_PROXY_BRIDGE=<port>:<uds_path> is set.
         match arapuca::bridge::parse_bridge_env() {
             Ok(Some((port, uds_path))) => {
-                let dns_audit_fd = std::env::var("ARAPUCA_DNS_AUDIT_FD")
-                    .ok()
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .filter(|&fd| fd >= 0);
+                let dns_audit_fd = arapuca::wrapper::env_fd(
+                    "ARAPUCA_DNS_AUDIT_FD",
+                    arapuca::wrapper::EnvFdRole::Pipe,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("arapuca: {e}");
+                    std::process::exit(1);
+                });
                 let bridge_port = match arapuca::bridge::fork_bridge(
                     port,
                     Some(&uds_path),
@@ -470,10 +486,14 @@ fn main() {
             Ok(None) => {
                 // DNS-only bridge: fork bridge for DNS capture without
                 // TCP relay when ARAPUCA_DNS_AUDIT_FD is set.
-                let dns_audit_fd = std::env::var("ARAPUCA_DNS_AUDIT_FD")
-                    .ok()
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .filter(|&fd| fd >= 0);
+                let dns_audit_fd = arapuca::wrapper::env_fd(
+                    "ARAPUCA_DNS_AUDIT_FD",
+                    arapuca::wrapper::EnvFdRole::Pipe,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("arapuca: {e}");
+                    std::process::exit(1);
+                });
                 if let Some(dns_fd) = dns_audit_fd {
                     match arapuca::bridge::fork_bridge(0, None, Some(dns_fd), seccomp_debug) {
                         Ok(_) => {
@@ -499,17 +519,28 @@ fn main() {
         #[cfg(seccomp_supported)]
         let mut pidns_host_pid: Option<i32> = None;
         if std::env::var("ARAPUCA_PID_NS").as_deref() == Ok("1") {
-            let pid_report_fd: Option<i32> = std::env::var("ARAPUCA_PID_REPORT_FD")
-                .ok()
-                .and_then(|s| s.parse().ok());
-            let dns_audit_fd: Option<i32> = std::env::var("ARAPUCA_DNS_AUDIT_FD")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|&fd| fd >= 0);
-            let unotify_audit_fd: Option<i32> = std::env::var("ARAPUCA_UNOTIFY_AUDIT_FD")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|&fd| fd >= 0);
+            let pid_report_fd: Option<i32> = arapuca::wrapper::env_fd(
+                "ARAPUCA_PID_REPORT_FD",
+                arapuca::wrapper::EnvFdRole::Pipe,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("arapuca: {e}");
+                std::process::exit(1);
+            });
+            let dns_audit_fd: Option<i32> =
+                arapuca::wrapper::env_fd("ARAPUCA_DNS_AUDIT_FD", arapuca::wrapper::EnvFdRole::Pipe)
+                    .unwrap_or_else(|e| {
+                        eprintln!("arapuca: {e}");
+                        std::process::exit(1);
+                    });
+            let unotify_audit_fd: Option<i32> = arapuca::wrapper::env_fd(
+                "ARAPUCA_UNOTIFY_AUDIT_FD",
+                arapuca::wrapper::EnvFdRole::Pipe,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("arapuca: {e}");
+                std::process::exit(1);
+            });
 
             if let Err(e) = arapuca::pidns::unshare_pidns() {
                 audit_layer(audit_fd, "PidNamespace", false, Some(&e.to_string()));

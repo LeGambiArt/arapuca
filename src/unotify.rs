@@ -2803,28 +2803,26 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     //    the launcher added THIS process to the cgroup and signaled
     //    readiness; the fork inherits membership from this point on,
     //    which closes the fork-before-add_pid race.
-    if let Ok(fd_str) = std::env::var("ARAPUCA_CGROUP_SYNC_FD") {
-        match fd_str.parse::<i32>() {
-            Ok(fd) => {
-                let mut buf = [0u8; 1];
-                // SAFETY: read of one byte from the launcher's pipe.
-                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
-                // SAFETY: fd is a valid pipe end.
-                unsafe { libc::close(fd) };
-                if n != 1 {
-                    write_stderr("arapuca: supervisor: cgroup sync failed\n");
-                    unsafe { libc::_exit(1) };
-                }
-            }
-            // The launcher writes this value, so a malformed one means
-            // a launcher/supervisor mismatch. Skipping the handshake
-            // silently would let the wrapper fork before the cgroup
-            // membership is established, which is what the byte
-            // exists to prevent.
-            Err(_) => {
-                write_stderr("arapuca: supervisor: invalid ARAPUCA_CGROUP_SYNC_FD\n");
+    // The launcher writes this value, so a malformed one or one that
+    // does not name a pipe means a launcher/supervisor mismatch.
+    // Skipping the handshake silently would let the wrapper fork
+    // before the cgroup membership is established, which is what the
+    // byte exists to prevent.
+    if let Some(fd) =
+        crate::wrapper::env_fd("ARAPUCA_CGROUP_SYNC_FD", crate::wrapper::EnvFdRole::Pipe)
+            .unwrap_or_else(|e| {
+                write_stderr(&format!("arapuca: supervisor: {e}\n"));
                 unsafe { libc::_exit(1) };
-            }
+            })
+    {
+        let mut buf = [0u8; 1];
+        // SAFETY: read of one byte from the launcher's pipe.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
+        // SAFETY: fd is a valid pipe end.
+        unsafe { libc::close(fd) };
+        if n != 1 {
+            write_stderr("arapuca: supervisor: cgroup sync failed\n");
+            unsafe { libc::_exit(1) };
         }
     }
 
@@ -2876,10 +2874,14 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
 
     // The pinned wrapper fd: exec /proc/self/fd/N, clearing CLOEXEC
     // first (the launcher set it to survive only one hop).
-    let wrapper_fd: i32 = match std::env::var("ARAPUCA_WRAPPER_EXEC_FD")
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    let wrapper_fd: i32 = match crate::wrapper::env_fd(
+        "ARAPUCA_WRAPPER_EXEC_FD",
+        crate::wrapper::EnvFdRole::RegularFile,
+    )
+    .unwrap_or_else(|e| {
+        write_stderr(&format!("arapuca: supervisor: {e}\n"));
+        unsafe { libc::_exit(125) };
+    }) {
         Some(fd) => fd,
         None => {
             write_stderr("arapuca: supervisor: ARAPUCA_WRAPPER_EXEC_FD not set\n");
@@ -2907,9 +2909,12 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // supervisor is the writer: report the wrapper pid (its own
     // process-group leader), close, and strip from the child env.
     let pidns_mode = std::env::var("ARAPUCA_PID_NS").as_deref() == Ok("1");
-    let pid_report_fd: Option<i32> = std::env::var("ARAPUCA_PID_REPORT_FD")
-        .ok()
-        .and_then(|s| s.parse().ok());
+    let pid_report_fd: Option<i32> =
+        crate::wrapper::env_fd("ARAPUCA_PID_REPORT_FD", crate::wrapper::EnvFdRole::Pipe)
+            .unwrap_or_else(|e| {
+                write_stderr(&format!("arapuca: supervisor: {e}\n"));
+                unsafe { libc::_exit(1) };
+            });
     // The WRITE is parent-branch only: a write from the fork child
     // would race four zero bytes (child_pid == 0) into the
     // launcher's 4-byte read and corrupt target_pid (pidfd,
@@ -3049,10 +3054,14 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // supervisor keeps lives in the window — its pipes and the
     // pinned fd all sit above it.
     {
-        let target_fds = std::env::var("ARAPUCA_TARGET_FDS")
-            .ok()
-            .and_then(|v| v.parse::<i32>().ok())
-            .unwrap_or(0);
+        // The launcher always sets this on the supervisor path; a
+        // missing value is a launcher/supervisor mismatch, and
+        // treating it as zero would silently skip closing the
+        // caller's extra-fd window.
+        let target_fds = crate::wrapper::target_fds_from_env().unwrap_or_else(|e| {
+            write_stderr(&format!("arapuca: supervisor: {e}\n"));
+            unsafe { libc::_exit(1) };
+        });
         for fd in
             crate::wrapper::TARGET_FD_BASE..crate::wrapper::TARGET_FD_BASE + target_fds.clamp(0, 16)
         {
