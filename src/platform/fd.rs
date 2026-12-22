@@ -191,6 +191,51 @@ pub(super) fn close_reserved(held: &[RawFd]) {
     }
 }
 
+/// Set close-on-exec on every descriptor >= 3.
+///
+/// The portable counterpart of the Linux close_range(CLOEXEC) sweep:
+/// a blind fcntl loop bounded by the caller-captured nofile limit.
+/// Marking (not closing) is the launcher-side discipline everywhere:
+/// the exec boundary is what disposes of marked descriptors, the
+/// extra-fd sources are re-cleared by [`remap_fds`], the PTY slave is
+/// dup2'd onto stdio, and the runtime's own spawn-time allocations
+/// (the child error pipe) must survive until exec. On chains with
+/// several execs (the wrapper path) the first exec is where the marks
+/// fire, which covers the whole chain.
+///
+/// Per-descriptor errors are ignored: a descriptor that vanishes or
+/// refuses F_SETFD mid-loop degrades to its pre-sweep state, and exec
+/// remains the enforcement point. The bound must be captured before
+/// any limit is lowered.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) fn mark_inherited_cloexec(nofile_bound: i32) {
+    for fd in 3..nofile_bound {
+        // SAFETY: F_GETFD is a query with no pointer arguments.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags == -1 || (flags & libc::FD_CLOEXEC) != 0 {
+            continue;
+        }
+        // SAFETY: F_SETFD with the existing flags plus CLOEXEC.
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    }
+}
+
+/// RLIMIT_NOFILE soft limit, clamped, for the blind sweep loops.
+///
+/// Captured *before* any limit is lowered: descriptors above a
+/// lowered bound would otherwise escape the loop. Clamped because
+/// rlim_cur may be fs.nr_open, far past i32.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) fn current_nofile_bound() -> i32 {
+    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: getrlimit with a valid rlimit pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+        rl.rlim_cur.min(65_536) as i32
+    } else {
+        4_096
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
