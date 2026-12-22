@@ -938,10 +938,25 @@ fn make_executable(path: &Path) {
 /// binary, with zero decoy executions of the supervisor/wrapper argv
 /// shapes. Retries iterations where the decoy was pinned for the
 /// capability check (a launch failure, not a policy failure).
-fn swap_race_launch(args: &[&str], required_clean: usize, max_attempts: usize) {
+fn swap_race_launch(args: &[&str], required_clean: usize, deadline: Duration) {
+    // Both swap tests hammer their own decoy in a hot swapper loop;
+    // running them concurrently doubles the machine noise the
+    // deadline budget below has to absorb, for no extra oracle value.
+    static SWAP_RACES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SWAP_RACES.lock().unwrap();
+
     let race = SwapRace::new();
+    let start = std::time::Instant::now();
     let mut clean = 0;
-    for attempt in 1..=max_attempts {
+    let mut attempt = 0;
+    // A fixed attempt budget flakes under suite load: the swapper's
+    // check-phase collisions are harmless by design (the test's own
+    // log parsing retries them), but a loaded machine turns most of
+    // the budget into retries. Bound the test by time instead — the
+    // oracle (a decoy exec'd as supervisor/wrapper) panics
+    // immediately either way.
+    while clean < required_clean && start.elapsed() < deadline {
+        attempt += 1;
         race.clear_log();
         let mut cmd = Command::new(&race.bin);
         cmd.args(["run", "--seccomp", "baseline"])
@@ -996,8 +1011,8 @@ fn swap_race_launch(args: &[&str], required_clean: usize, max_attempts: usize) {
         }
     }
     panic!(
-        "only {clean}/{required_clean} clean runs after {max_attempts} attempts \
-         (check-phase collisions dominate — investigate)"
+        "only {clean}/{required_clean} clean runs in {attempt} attempts over \
+         {deadline:?} (check-phase collisions dominate — investigate)"
     );
 }
 
@@ -1007,7 +1022,7 @@ fn binary_swap_pinned_wrapper_exec_wins() {
     // /proc/self/fd/N: a binary swapped on disk between the
     // capability check and the exec must never run. Works without a
     // supervisor (--no-unix-sockets pins the wrapper too).
-    swap_race_launch(&["--no-unix-sockets"], 10, 60);
+    swap_race_launch(&["--no-unix-sockets"], 10, Duration::from_secs(120));
 }
 
 #[test]
@@ -1022,7 +1037,11 @@ fn binary_swap_pinned_supervisor_exec_wins() {
         );
         return;
     }
-    swap_race_launch(&["--deny-privileged-unix-sockets"], 5, 40);
+    swap_race_launch(
+        &["--deny-privileged-unix-sockets"],
+        5,
+        Duration::from_secs(90),
+    );
 }
 
 // ─── Cgroup sync through the supervisor hop ────────────────────
