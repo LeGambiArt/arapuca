@@ -579,7 +579,9 @@ fn main() {
         #[cfg(not(seccomp_supported))]
         {
             log::warn!("seccomp not available on this architecture — skipping");
-            audit_layer(audit_fd, "Seccomp", true, None);
+            // "skipped", not "applied": nothing was installed, and an
+            // audit consumer must not read this record as enforcement.
+            arapuca::wrapper::audit_layer_status(audit_fd, "Seccomp", "skipped", None);
         }
 
         // ── Install USER_NOTIF filter LAST + send listener FD ─────

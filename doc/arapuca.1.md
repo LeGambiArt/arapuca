@@ -384,6 +384,13 @@ On Linux (kernel 5.13+), **arapuca** enforces:
     **socket**(AF_UNIX) is allowed -- it is needed for IPC with the
     host (JSON-RPC control socket, LLM proxy).
 
+    On architectures without seccomp support (Linux outside
+    x86_64/aarch64) the wrapper installs no filter and records the
+    Seccomp layer as `skipped` on the internal audit pipe, so audit
+    consumers can distinguish a consciously absent filter from an
+    enforced one. The launcher-side audit stream carries the
+    equivalent as a `LayerSkipped` event.
+
 **PR_SET_NO_NEW_PRIVS**
 :   Set before Landlock and seccomp. Prevents privilege escalation via
     setuid binaries.
