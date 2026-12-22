@@ -323,6 +323,16 @@ impl Sandbox for Darwin {
                     return cp.join(name).to_string_lossy().into_owned();
                 }
             }
+            // Neither the path nor its parent canonicalizes (most
+            // likely it does not exist yet). A raw path with symlinks
+            // in it will silently mismatch Seatbelt's kernel-resolved
+            // view and deny access to a path the operator granted, so
+            // say so instead of failing with a bare EPERM at runtime.
+            log::warn!(
+                "darwin: could not canonicalize path for Seatbelt profile: {}; \
+                 sandbox denials may occur if it contains symlinks",
+                p.display()
+            );
             p.to_string_lossy().into_owned()
         };
 

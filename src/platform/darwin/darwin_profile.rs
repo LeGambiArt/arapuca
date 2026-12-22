@@ -60,7 +60,8 @@ pub struct ProfileData {
 /// This prevents injection attacks where a crafted path could break out
 /// of the `(subpath ...)` or `(literal ...)` expressions in the profile.
 ///
-/// Allowed characters: `[a-zA-Z0-9/_. @-]`
+/// Allowed characters: `[a-zA-Z0-9/_. @+-]` (including `+` for C++
+/// library paths).
 pub fn validate_profile_path(path: &str) -> crate::Result<()> {
     if path.is_empty() {
         return Err(Error::Validation("empty path".into()));
@@ -178,6 +179,10 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
         "/Users",
         "/private",
         "/private/var",
+        // realpath(/tmp/...) resolves through /private/tmp; without a
+        // matching ancestor rule the intermediate lstat has no grant,
+        // the same asymmetry /private/var exists to close.
+        "/private/tmp",
     ] {
         writeln!(
             profile,
