@@ -98,7 +98,15 @@ preserved.
     (ptrace, mount, namespace ops, kernel modules, bpf) and adds
     `/proc` + `/sys` read access — designed for trusted-but-isolated
     applications like Claude Code that need full runtime capabilities
-    while being confined by Landlock + netns.
+    while being confined by Landlock + netns. **baseline** keeps
+    `memfd_create` (libffi >= 3.5 needs it whenever
+    `/proc/self/maps` is unreadable — PID-namespace shapes, or any
+    strict launch); fileless exec of the memfd itself stays closed
+    by the `execveat(AT_EMPTY_PATH)` EPERM rule — Landlock cannot
+    see memfds — and the accepted residual is exec of memfd content
+    via `execve("/proc/self/fd/N")`, an image that inherits every
+    sandbox layer, no different in capability from anonymous
+    executable mmap, which both tiers allow.
 
     Both tiers deny cross-process resource control against host
     processes (prlimit64, setpriority, sched_*, ioprio_set) with

@@ -688,6 +688,27 @@ and fall back to regular I/O.
 escape-critical syscalls (Tier 1) and uses EPERM for
 argument-filtered rules, allowing network sockets, memfd, etc.
 
+**memfd_create tiering.** Strict kills it (untrusted-code
+tripwire). Baseline keeps it: libffi >= 3.5's closure allocator
+falls back to a memfd whenever `/proc/self/maps` is unreadable
+(PID-namespace shapes resolve the namespace pid to ENOENT in the
+parent `/proc` mount; strict's Landlock denies the read), and
+without it every modern-python `import ctypes` dies with SIGSYS.
+The fileless-exec vector that motivated the baseline kill (io_uring
+bypassing Landlock on kernels < 6.0, plus `execveat` with
+`AT_EMPTY_PATH`) stays closed by the two structural rules baseline
+keeps: io_uring is ENOSYS'd and `execveat(AT_EMPTY_PATH)` is
+EPERM'd — load-bearing, because Landlock cannot see memfds at all
+(`/proc/self/fd/N` resolves to the memfd's internal-mount path,
+which Landlock's walk allows). Accepted residual under baseline:
+exec of memfd content as a program via `execve("/proc/self/fd/N")` —
+the exec'd image inherits no_new_privs, every seccomp filter, the
+Landlock domain, the namespaces, and the cgroup, so it crosses no
+boundary, exactly like anonymous `mmap(PROT_EXEC)`, which both
+tiers allow. A host sysctl `vm.memfd_noexec` >= 1 can independently
+make libffi's memfd non-executable and break ctypes again — that is
+host policy, not arapuca's.
+
 ### Network Model
 
 The sandboxed process has **zero direct IP access**. All network
