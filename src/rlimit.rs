@@ -149,6 +149,14 @@ fn parse_env_u64(name: &str) -> crate::Result<Option<u64>> {
 
 #[cfg(test)]
 mod tests {
+    /// apply() and apply_from_env() set PROCESS-WIDE limits, and the
+    /// three apply() tests assert on them from parallel test threads.
+    /// A sibling thread's apply() can reset a limit between this
+    /// test's apply() and its getrlimit assertions, producing an
+    /// intermittent failure that isolation never reproduces (observed
+    /// 2026-11-15). Serialize every test that touches the limits.
+    #[cfg(target_os = "linux")]
+    static RLIMIT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use super::*;
 
     #[test]
@@ -175,6 +183,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn apply_does_not_set_rlimit_as_or_nproc() {
+        let _guard = RLIMIT_TESTS.lock().unwrap();
         let read_rlimit = |resource: libc::c_uint| {
             let mut rlim: libc::rlimit64 = unsafe { std::mem::zeroed() };
             // SAFETY: prlimit64 with pid=0 reads the current process limit.
@@ -205,6 +214,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn apply_sets_rlimit_core_to_zero() {
+        let _guard = RLIMIT_TESTS.lock().unwrap();
         let profile = Profile::default();
         apply(&profile).unwrap();
 
@@ -218,6 +228,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn apply_from_env_honors_explicit_rlimit_as() {
+        let _guard = RLIMIT_TESTS.lock().unwrap();
         // SAFETY: test-only env manipulation, no concurrent threads
         // reading this variable.
         unsafe { std::env::set_var("ARAPUCA_RLIMIT_AS", "17179869184") };
