@@ -244,14 +244,41 @@ pub fn parse_bridge_env() -> crate::Result<Option<(u16, std::path::PathBuf)>> {
 ///
 /// Close all FDs >= 3 except those in `keep`.
 ///
-/// Uses `close_range(2)` when available (Linux 5.9+). On older kernels,
-/// falls back to enumerating `/proc/self/fd`.
+/// Returns `Ok(())` only when the sweep is provably complete:
 ///
+/// - every `close_range(2)` segment returned 0, or
+/// - `/proc/self/fd` enumeration completed with no entry errors and no
+///   unparseable names (enumeration is authoritative: any open fd appears),
+///   or
+/// - the blind loop reached the RLIMIT_NOFILE hard limit (the kernel
+///   refuses opens above it, so the loop is total by construction).
+///
+/// Otherwise returns the gap so the caller can fail closed. Never-exec
+/// children (bridge, proxies, pid-1 init, relay, supervisor) have no
+/// downstream re-check of their descriptor tables, so an incomplete sweep
+/// must abort them; pre-exec sweeps may tolerate close_range failure
+/// because execve clears CLOEXEC marks as the re-check.
+///
+/// Uses `close_range(2)` when available (Linux 5.9+). On older kernels,
+/// falls back to enumerating `/proc/self/fd`, then to a blind close loop
+/// bounded by the RLIMIT_NOFILE hard limit and capped at 65536 (an
+/// unbounded loop stalls under `LimitNOFILE=infinity`, which is ~1e9
+/// close() calls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepGap {
+    /// The blind tier stopped below the RLIMIT_NOFILE hard limit; fds in
+    /// `[swept_to, fd_limit)` may still be open.
+    Capped { swept_to: u32, fd_limit: u32 },
+    /// `/proc/self/fd` enumeration lost entries mid-iteration; the fds that
+    /// were enumerated before the loss have been closed.
+    ProcTruncated,
+}
+
 /// # Safety
 ///
 /// Caller must ensure no other threads hold or depend on the FDs
 /// being closed. Intended for use in a post-fork, pre-exec context.
-pub unsafe fn close_fds_except(keep: &[i32]) {
+pub unsafe fn close_fds_except(keep: &[i32]) -> Result<(), SweepGap> {
     let mut sorted: Vec<u32> = keep
         .iter()
         .filter(|&&fd| fd >= 3)
@@ -277,38 +304,99 @@ pub unsafe fn close_fds_except(keep: &[i32]) {
         // SAFETY: same as above — close remaining range above the last kept FD.
         let ret = unsafe { libc::syscall(libc::SYS_close_range, start, u32::MAX, 0u32) };
         if ret == 0 {
-            return;
+            return Ok(());
         }
     }
 
     // Fallback: enumerate /proc/self/fd (works on all Linux versions).
     // Collect FD numbers first — closing the ReadDir's directory FD
-    // mid-iteration would silently stop enumeration.
+    // mid-iteration would silently stop enumeration. Enumeration is
+    // authoritative only when it completes without errors: a lost entry
+    // means an open fd may have been missed, which the caller must treat
+    // as a gap rather than a completed sweep.
     if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
-        let fds_to_close: Vec<i32> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
-            .filter(|&fd| fd >= 3 && !keep.contains(&fd))
-            .collect();
+        let mut fds_to_close: Vec<i32> = Vec::new();
+        let mut truncated = false;
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => {
+                    truncated = true;
+                    continue;
+                }
+            };
+            match entry.file_name().to_string_lossy().parse::<i32>() {
+                Ok(fd) => {
+                    if fd >= 3 && !keep.contains(&fd) {
+                        fds_to_close.push(fd);
+                    }
+                }
+                Err(_) => {
+                    truncated = true;
+                }
+            }
+        }
         for fd in fds_to_close {
             // SAFETY: FD was valid at enumeration time; double-close is harmless.
             unsafe { libc::close(fd) };
         }
-        return;
+        if truncated {
+            return Err(SweepGap::ProcTruncated);
+        }
+        return Ok(());
     }
 
-    // Last resort: brute-force close from 3 to sysconf(_SC_OPEN_MAX),
-    // capped at 65536 to avoid hanging on systemd systems where
-    // _SC_OPEN_MAX returns ~1 billion (fs.nr_open).
-    // SAFETY: sysconf(_SC_OPEN_MAX) returns the system FD limit.
-    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as i32;
-    let limit = if max_fd > 0 { max_fd.min(65536) } else { 4096 };
-    for fd in 3..limit {
+    // Last resort: brute-force close from 3 up to the RLIMIT_NOFILE hard
+    // limit, capped at 65536. The hard limit (not the soft one) bounds the
+    // descriptor table the kernel will serve: inherited fds may sit above
+    // the soft limit, but nothing can sit above the hard limit. `sysconf`
+    // is avoided here because it reports the soft limit as i32 and wraps
+    // negative when that value exceeds i32::MAX, silently degrading the
+    // sweep to 3..4096.
+    // SAFETY: getrlimit writes into a valid rlimit struct.
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let (hard_limit, probe_ok) = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0
+    {
+        (
+            if rlim.rlim_max == libc::RLIM_INFINITY {
+                u64::MAX
+            } else {
+                rlim.rlim_max
+            },
+            true,
+        )
+    } else {
+        (0, false)
+    };
+    let swept_to = if probe_ok {
+        hard_limit.min(65536) as u32
+    } else {
+        4096
+    };
+    for fd in 3..swept_to as i32 {
         if !keep.contains(&fd) {
             // SAFETY: closing an already-closed FD is harmless.
             unsafe { libc::close(fd) };
         }
     }
+    if !probe_ok {
+        // getrlimit failed: the bound is a guess, so completeness is
+        // unprovable in both directions.
+        return Err(SweepGap::Capped {
+            swept_to,
+            fd_limit: 0,
+        });
+    }
+    if (swept_to as u64) < hard_limit {
+        return Err(SweepGap::Capped {
+            swept_to,
+            fd_limit: hard_limit.min(u32::MAX as u64) as u32,
+        });
+    }
+    Ok(())
 }
 
 ///
@@ -397,7 +485,16 @@ pub fn fork_bridge(
             if let Some(fd) = dns_audit_fd {
                 keep_vec.push(fd);
             }
-            close_fds_except(&keep_vec);
+            // An incomplete sweep cannot be allowed to continue: the
+            // bridge never execs, so CLOEXEC marks never clear and this is
+            // the only sweep the child gets. Death here surfaces as a
+            // readiness failure in the parent.
+            // SAFETY: fds in keep_vec are valid; inside an unsafe block.
+            if close_fds_except(&keep_vec).is_err() {
+                // Exiting a forked child with no allocated state (inside
+                // the enclosing unsafe block).
+                libc::_exit(1);
+            }
         }
 
         // Set dns_audit_fd to non-blocking to avoid stalling on pipe full.
@@ -1827,9 +1924,14 @@ pub fn fork_connect_proxy(
         // SAFETY: pipe_read is a valid fd from pipe2.
         unsafe { libc::close(pipe_read) };
 
-        // Close all FDs >= 3 except pipe_write and listener_fd.
+        // Close all FDs >= 3 except pipe_write and listener_fd. The proxy
+        // never execs, so an incomplete sweep aborts: the parent observes
+        // it through the readiness timeout and cleanup guard.
         // SAFETY: fds are valid.
-        unsafe { close_fds_except(&[pipe_write, listener_fd]) };
+        if unsafe { close_fds_except(&[pipe_write, listener_fd]) }.is_err() {
+            // SAFETY: exiting a forked child with no allocated state.
+            unsafe { libc::_exit(1) };
+        }
 
         // Ignore SIGPIPE so that writing to a broken UDS connection
         // returns EPIPE instead of killing the proxy process.

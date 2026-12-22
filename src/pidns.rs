@@ -247,9 +247,16 @@ fn run_pid1_init(liveness_fd: i32, write_fd: i32) -> ! {
     // Close everything except stdio and the liveness read end: the
     // init holds no other pipes (they are created after its fork)
     // but inherits the wrapper's other descriptors, including the
-    // audit pipes whose EOF the orchestrator waits for.
+    // audit pipes whose EOF the orchestrator waits for. An unswept
+    // audit fd is worse than aborting: it silently hangs that EOF
+    // protocol. PID-1 death collapses the namespace, which the relay
+    // observes as a liveness EOF.
     // SAFETY: the init owns its descriptor table post-fork.
-    unsafe { crate::bridge::close_fds_except(&[0, 1, 2, liveness_fd]) };
+    if unsafe { crate::bridge::close_fds_except(&[0, 1, 2, liveness_fd]) }.is_err() {
+        write_stderr("arapuca: pidns: init fd sweep incomplete; refusing to continue\n");
+        // SAFETY: exiting the init collapses the namespace observably.
+        unsafe { libc::_exit(1) };
+    }
 
     // Wake on SIGCHLD so the loop below can drain new orphans: with
     // the default disposition, ppoll would never return.
@@ -381,7 +388,13 @@ fn parent_relay(
     // closes nothing at all.
     // SAFETY: the relay owns its descriptor table at this point (post
     // fork, pre exec); the keep set names the only fds that survive.
-    unsafe { crate::bridge::close_fds_except(&keep) };
+    // An unswept fd here hangs the audit-EOF protocol the orchestrator
+    // waits on, which is strictly worse than a clean, observable exit.
+    if unsafe { crate::bridge::close_fds_except(&keep) }.is_err() {
+        write_stderr("arapuca: pidns: relay fd sweep incomplete; refusing to continue\n");
+        // SAFETY: exiting the relay is observable via PDEATHSIG/liveness.
+        unsafe { libc::_exit(1) };
+    }
 
     // 1. Hold a pidfd to prevent the kernel from recycling the
     // child's PID while the orchestrator reads the report pipe and
