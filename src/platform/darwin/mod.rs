@@ -294,7 +294,12 @@ impl Sandbox for Darwin {
                 "keychain=denied"
             };
             let mach_detail = if cfg.profile.mach_lookup_services.is_empty() {
-                "mach-lookup-services=none".to_string()
+                // Empty tail, not the word "none": the service charset
+                // permits a service literally named "none", and the
+                // empty allowlist must stay distinguishable from a
+                // one-service allowlist containing it. Consumers keying
+                // on the old spelling need a schema note.
+                "mach-lookup-services=".to_string()
             } else {
                 // Names already passed validate_mach_lookup_services,
                 // whose charset excludes separators and quotes.
