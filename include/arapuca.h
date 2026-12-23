@@ -924,8 +924,10 @@ char *arapuca_make_tmp_dir(const char *task_id);
  * rejected, never returned. Treat NULL as "no enforceable wrapper"
  * and either install the wrapper relative to the executable, place
  * it in PATH with acceptable ownership, or enable selfexec mode via
- * `arapuca_enable_selfexec_mode()`. A wrapperless launch on macOS
- * proceeds without rlimits, and the launcher reports that loudly.
+ * `arapuca_enable_selfexec_mode()` (a Linux-only mode; on the other
+ * platforms that call is a no-op and resolution is unchanged). A
+ * wrapperless launch on macOS proceeds without rlimits, and the
+ * launcher reports that loudly.
  *
  * The result is informational: callers that exec it themselves take
  * over the enforcement responsibility the launcher would carry.
@@ -936,9 +938,15 @@ char *arapuca_wrapper_path(void);
 /**
  * Enable selfexec mode: `wrapper_path()` returns `current_exe()`.
  *
- * Call before the first launch. Once enabled, the consumer binary
- * acts as its own Landlock/seccomp trampoline — no separate
- * `arapuca` binary is needed.
+ * Linux-only: the selfexec trampoline exists only on Linux, so on
+ * the other platforms this call is a no-op that leaves selfexec
+ * mode disabled and records the refusal through
+ * `arapuca_last_error()` — an embedder that ignores the channel
+ * keeps the normal wrapper resolution and its loud wrapperless
+ * fallback instead of a silent unsandboxed exec of the consumer's
+ * own main. Call before the first launch. Once enabled, the
+ * consumer binary acts as its own Landlock/seccomp trampoline — no
+ * separate `arapuca` binary is needed.
  */
 void arapuca_enable_selfexec_mode(void);
 
