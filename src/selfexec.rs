@@ -572,24 +572,30 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                             // Wait for the supervisor to duplicate the
                             // listener fd BEFORE exec (see bin/arapuca.rs).
                             if !crate::unotify::wait_fd_ack(fds.socketpair_parent, 5000) {
-                                if policy_active {
-                                    write_stderr(
-                                        "arapuca: selfexec: unotify supervisor did not \
-                                         take over the listener fd\n",
-                                    );
-                                    write_stderr(
-                                        "arapuca: selfexec: refusing to run without the \
-                                         unix socket connect policy enforced\n",
-                                    );
-                                    unsafe {
-                                        libc::close(fds.socketpair_parent);
-                                        libc::_exit(125);
-                                    }
-                                }
+                                // Same fail-closed contract as the
+                                // wrapper binary: a supervisor that
+                                // never took over leaves the
+                                // just-installed USER_NOTIF filter
+                                // orphaned, and the trampoline's own
+                                // execve would block forever in
+                                // seccomp_do_user_notification with
+                                // no listener to answer — the caller
+                                // sees a healthy launch whose child
+                                // never runs. Fail closed in every
+                                // mode; the audit features are lost
+                                // either way.
                                 write_stderr(
-                                    "arapuca: selfexec: unotify supervisor did not take \
-                                     over the listener fd\n",
+                                    "arapuca: selfexec: unotify supervisor did not \
+                                     take over the listener fd\n",
                                 );
+                                write_stderr(
+                                    "arapuca: selfexec: refusing to continue with an \
+                                     orphaned syscall filter\n",
+                                );
+                                unsafe {
+                                    libc::close(fds.socketpair_parent);
+                                    libc::_exit(125);
+                                }
                             }
                             unsafe {
                                 libc::close(fds.socketpair_parent);
