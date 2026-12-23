@@ -722,3 +722,141 @@ fn seatbelt_extra_fd_arrives() {
 
     assert!(status.success(), "extra fd should arrive at fd 3");
 }
+
+// ── Wrapper resolution oracles ─────────────────────────────────
+
+struct VecSink(std::sync::Mutex<Vec<arapuca::audit::AuditEvent>>);
+
+impl arapuca::audit::AuditSink for VecSink {
+    fn emit(&self, event: arapuca::audit::AuditEvent) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+    }
+}
+
+/// Exercises both wrapper-resolution outcomes end-to-end by
+/// relocating this test binary (as the consumer) and the arapuca
+/// binary (as the wrapper) into a scratch tree:
+///
+/// - PATH mode: the wrapper sits only in PATH, ownership-acceptable
+///   — resolution must find it there and the launch must enforce the
+///   configured rlimits (RLIMIT_CPU observable via ulimit).
+/// - none mode: no wrapper anywhere — resolution must come up empty
+///   and the launch must say so: the audit stream carries a
+///   LayerSkipped(Rlimit) record and the target runs unlimited.
+///
+/// Stage 2 (inside the relocated copy) performs the launch and
+/// asserts; stage 1 relocates, spawns, and propagates the exit code.
+#[test]
+fn wrapper_resolution_via_path_and_wrapperless_loudness() {
+    if let Ok(mode) = std::env::var("ARAPUCA_TEST_MODE") {
+        let sink = std::sync::Arc::new(VecSink(std::sync::Mutex::new(Vec::new())));
+        let sink_shared =
+            std::sync::Arc::clone(&sink) as std::sync::Arc<dyn arapuca::audit::AuditSink>;
+
+        let mut cfg = base_config("darwin-wrapper-resolution");
+        cfg.audit_sink = Some(sink_shared);
+        cfg.profile.cpu_timeout_secs = 60;
+        // The shell's startup does getcwd on the inherited working
+        // directory, which the deny-default profile does not grant —
+        // grant it explicitly so the probe measures the sandbox, not
+        // the cwd denial.
+        cfg.profile.read_paths = vec![std::env::current_dir().unwrap()];
+
+        let (stdout_r, stdout_w) = pipe_pair();
+        cfg.stdout = Some(stdout_w.as_raw_fd());
+        cfg.stderr = Some(stdout_w.as_raw_fd());
+
+        let sb = new().unwrap();
+        let mut proc = sb.launch(&cfg, "/bin/sh", &["-c", "ulimit -t"]).unwrap();
+        drop(stdout_w);
+        let mut stdout = String::new();
+        stdout_r.take(4096).read_to_string(&mut stdout).unwrap();
+        let status = proc.wait().unwrap();
+        proc.cleanup();
+        assert!(status.success(), "launch failed: {stdout}");
+
+        let events = sink.0.lock().unwrap_or_else(|e| e.into_inner());
+        let rlimit_applied = events.iter().any(|e| {
+            matches!(
+                e,
+                arapuca::audit::AuditEvent::LayerApplied {
+                    layer: arapuca::audit::SandboxLayer::Rlimit,
+                    ..
+                }
+            )
+        });
+        let rlimit_skipped = events.iter().any(|e| {
+            matches!(
+                e,
+                arapuca::audit::AuditEvent::LayerSkipped {
+                    layer: arapuca::audit::SandboxLayer::Rlimit,
+                    ..
+                }
+            )
+        });
+
+        if mode == "path" {
+            assert_eq!(stdout.trim(), "60", "cpu limit must be enforced: {stdout}");
+            assert!(rlimit_applied, "PATH-resolved wrapper must apply rlimits");
+            assert!(!rlimit_skipped, "rlimits are not skipped when applied");
+        } else {
+            assert_eq!(
+                stdout.trim(),
+                "unlimited",
+                "wrapperless launch has no cpu limit: {stdout}"
+            );
+            assert!(
+                rlimit_skipped,
+                "wrapperless launch must record the skipped rlimits"
+            );
+            assert!(!rlimit_applied, "nothing applied the rlimits");
+        }
+        return;
+    }
+
+    // Stage 1: relocate and spawn both modes.
+    let exe = std::env::current_exe().unwrap();
+    let work = std::env::temp_dir().join("arapuca-wrapper-resolution-test");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join("bin")).unwrap();
+    std::fs::create_dir_all(work.join("empty")).unwrap();
+    let relocated = work.join("consumer");
+    std::fs::copy(&exe, &relocated).unwrap();
+    let wrapper = work.join("bin").join("arapuca");
+    std::fs::copy(
+        std::env::var_os("CARGO_BIN_EXE_arapuca").expect("cargo provides the arapuca binary path"),
+        &wrapper,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&relocated, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    for mode in ["path", "none"] {
+        let path_dir = if mode == "path" {
+            work.join("bin")
+        } else {
+            work.join("empty")
+        };
+        let out = std::process::Command::new(&relocated)
+            .env_clear()
+            .env("ARAPUCA_TEST_MODE", mode)
+            .env("PATH", &path_dir)
+            .env("HOME", &work)
+            .env("TMPDIR", &work)
+            .args([
+                "--exact",
+                "--test-threads=1",
+                "wrapper_resolution_via_path_and_wrapperless_loudness",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{mode} mode failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}

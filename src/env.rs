@@ -304,20 +304,22 @@ const WRAPPER_BIN: &str = if cfg!(windows) {
 /// covered by the pinned-wrapper mechanism on Linux and by this
 /// ownership check on the launches that resolve through here).
 /// Otherwise looks next to the current executable via a short bounded
-/// walk up the directory tree.
+/// walk up the directory tree, then in PATH.
 ///
-/// Candidates must pass an ownership check before use: the resolved
-/// wrapper is exec'd with the consumer's sandbox policy, so a planted
-/// binary is a full sandbox bypass — on macOS it is the only
-/// wrapper-trust control in the chain (there is no audit-pipe
-/// validation and no pinned-wrapper inode there). A candidate is
-/// accepted when it is a regular file owned by the same uid as the
-/// consumer executable (or by root) and not group- or world-writable.
-/// PATH is deliberately not consulted: it is caller-controlled
-/// environment, and an accepted-but-hostile PATH entry is exactly the
-/// substitution this check exists to stop. Installs that used to
-/// resolve the wrapper through PATH must place it within the
-/// executable's directory tree or switch to selfexec mode.
+/// Candidates from every tier must pass an ownership check before
+/// use: the resolved wrapper is exec'd with the consumer's sandbox
+/// policy, so a planted binary is a full sandbox bypass — on macOS it
+/// is the only wrapper-trust control in the chain (there is no
+/// audit-pipe validation and no pinned-wrapper inode there). A
+/// candidate is accepted when it is a regular file owned by the same
+/// uid as the consumer executable (or by root) and not group- or
+/// world-writable. The PATH tier consults caller-controlled
+/// environment, but only ever returns candidates that pass the same
+/// check, so an accepted-but-hostile entry cannot ride it. PATH is
+/// consulted even when the current executable cannot be determined.
+/// Installs that resolve through neither tier launch without the
+/// wrapper — on macOS that drops rlimits, which the launcher reports
+/// loudly.
 pub fn wrapper_path() -> Option<PathBuf> {
     if crate::selfexec::selfexec_enabled() {
         match std::env::current_exe() {
@@ -328,41 +330,63 @@ pub fn wrapper_path() -> Option<PathBuf> {
             }
         }
     }
+    // Consumer identity for the ownership check: the executable's
+    // owner when it can be determined, the effective uid otherwise
+    // (the PATH tier runs even when current_exe fails, and the
+    // process that execs the wrapper is the same principal either
+    // way).
+    #[cfg(unix)]
+    let consumer_uid: Option<u32> = {
+        use std::os::unix::fs::MetadataExt;
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| std::fs::metadata(exe).ok())
+            .map(|md| md.uid())
+            .or_else(|| Some(unsafe { libc::geteuid() }))
+    };
+    #[cfg(not(unix))]
+    let consumer_uid: Option<u32> = None;
+
     // Walk up from the current executable: the wrapper sits in
     // target/debug/, but cargo's test-binary placement differs across
     // versions (deps/ vs build/<pkg>/<hash>/out/), so the distance
     // varies. A short bounded walk covers every layout without
     // escaping the target directory tree.
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => {
-            log::warn!("wrapper: current_exe() failed: {e}");
-            return None;
-        }
-    };
-    let mut dir = exe.parent().map(|p| p.to_path_buf());
-    let mut depth = 0;
-    while let Some(d) = dir {
-        let candidate = d.join(WRAPPER_BIN);
-        if candidate.exists() {
-            if wrapper_acceptable(&candidate, &exe) {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(|p| p.to_path_buf());
+        let mut depth = 0;
+        while let Some(d) = dir {
+            if let Some(candidate) = accept_candidate(&d.join(WRAPPER_BIN), consumer_uid) {
                 return Some(candidate);
             }
-            log::warn!(
-                "wrapper: rejecting {}: ownership or permissions",
-                candidate.display()
-            );
+            depth += 1;
+            if depth > 5 {
+                break;
+            }
+            dir = d.parent().map(|p| p.to_path_buf());
         }
-        depth += 1;
-        if depth > 5 {
-            break;
+    }
+    // PATH tier: same ownership checks as the walk. A candidate that
+    // exists but fails them is rejected loudly rather than skipped
+    // silently — an operator whose PATH entry holds a hostile or
+    // wrongly-permitted file should learn why resolution failed.
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in path_var.split(PATH_LIST_SEP) {
+            if dir.is_empty() {
+                continue;
+            }
+            if let Some(candidate) =
+                accept_candidate(&PathBuf::from(dir).join(WRAPPER_BIN), consumer_uid)
+            {
+                return Some(candidate);
+            }
         }
-        dir = d.parent().map(|p| p.to_path_buf());
     }
     None
 }
 
-/// Whether a resolved wrapper candidate is safe to exec.
+/// Whether a resolved wrapper candidate is safe to exec; returns it
+/// if so, logging the rejection otherwise.
 ///
 /// Regular file, owned by the consumer executable's uid (or root,
 /// which no other principal can replace in a non-group/world-writable
@@ -371,31 +395,44 @@ pub fn wrapper_path() -> Option<PathBuf> {
 /// different non-root owner means someone else controls the binary
 /// the sandbox policy flows through. On non-Unix platforms only the
 /// regular-file check applies.
-fn wrapper_acceptable(candidate: &Path, consumer_exe: &Path) -> bool {
-    let Ok(md) = std::fs::metadata(candidate) else {
-        return false;
-    };
-    if !md.is_file() {
-        return false;
+fn accept_candidate(candidate: &Path, consumer_uid: Option<u32>) -> Option<PathBuf> {
+    if !candidate.exists() {
+        return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(exe_md) = std::fs::metadata(consumer_exe) else {
+    let acceptable = (|| {
+        let Ok(md) = std::fs::metadata(candidate) else {
             return false;
         };
-        if md.uid() != exe_md.uid() && md.uid() != 0 {
+        if !md.is_file() {
             return false;
         }
-        if md.mode() & 0o022 != 0 {
-            return false;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Some(uid) = consumer_uid {
+                if md.uid() != uid && md.uid() != 0 {
+                    return false;
+                }
+            }
+            if md.mode() & 0o022 != 0 {
+                return false;
+            }
         }
+        #[cfg(not(unix))]
+        {
+            let _ = consumer_uid;
+        }
+        true
+    })();
+    if acceptable {
+        Some(candidate.to_path_buf())
+    } else {
+        log::warn!(
+            "wrapper: rejecting {}: ownership or permissions",
+            candidate.display()
+        );
+        None
     }
-    #[cfg(not(unix))]
-    {
-        let _ = consumer_exe;
-    }
-    true
 }
 
 /// Build environment variables for the arapuca wrapper binary.
@@ -1011,28 +1048,70 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn wrapper_acceptable_rejects_permissive_modes() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join("arapuca-wrapper-accept-test");
         std::fs::create_dir_all(&dir).unwrap();
         let candidate = dir.join("arapuca-wrapper");
         std::fs::write(&candidate, b"#!/bin/sh\n").unwrap();
         let exe = std::env::current_exe().unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(&exe).unwrap().uid();
+        let accept = |mode: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(mode)).unwrap();
+            accept_candidate(&candidate, Some(uid)).is_some()
+        };
         // Group- or world-writable candidates are rejected even though
         // the ownership matches.
-        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(!wrapper_acceptable(&candidate, &exe));
-        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o622)).unwrap();
-        assert!(!wrapper_acceptable(&candidate, &exe));
+        assert!(!accept(0o666));
+        assert!(!accept(0o622));
         // Owner-writable, locked down elsewhere: accepted.
-        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(wrapper_acceptable(&candidate, &exe));
+        assert!(accept(0o644));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn wrapper_acceptable_rejects_missing() {
-        let exe = std::env::current_exe().unwrap();
-        assert!(!wrapper_acceptable(Path::new("/nonexistent/arapuca"), &exe));
+        assert!(accept_candidate(Path::new("/nonexistent/arapuca"), Some(1)).is_none());
+    }
+
+    /// A PATH-directory candidate must pass the same ownership checks
+    /// as the walk: this pins the PATH tier's gating without depending
+    /// on where the test binary happens to sit (the walk would find
+    /// the real wrapper first).
+    #[test]
+    #[cfg(unix)]
+    fn path_tier_is_ownership_gated() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join("arapuca-wrapper-path-tier");
+        std::fs::create_dir_all(&dir).unwrap();
+        let candidate = dir.join("arapuca");
+        std::fs::write(&candidate, b"#!/bin/sh\n").unwrap();
+        let uid = std::fs::metadata(std::env::current_exe().unwrap())
+            .unwrap()
+            .uid();
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Same-uid, locked down: accepted.
+        assert_eq!(
+            accept_candidate(&candidate, Some(uid)).map(|p| p.display().to_string()),
+            Some(candidate.display().to_string())
+        );
+        // Wrong uid (and not root): rejected. Under a root test
+        // runner the candidate is root-owned, and the root exception
+        // accepts any root-owned candidate regardless of the
+        // consumer uid — so give the file a different non-root owner
+        // instead.
+        if uid == 0 {
+            use std::os::unix::fs::chown;
+            chown(&candidate, Some(1), None).unwrap();
+            assert!(accept_candidate(&candidate, Some(0)).is_none());
+            chown(&candidate, Some(0), None).unwrap();
+        } else {
+            assert!(accept_candidate(&candidate, Some(uid + 1)).is_none());
+        }
+        // World-writable: rejected even for a matching uid.
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(accept_candidate(&candidate, Some(uid)).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

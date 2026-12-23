@@ -1828,13 +1828,15 @@ pub unsafe extern "C" fn arapuca_make_tmp_dir(task_id: *const c_char) -> *mut c_
 /// acceptable candidate exists.
 ///
 /// The candidate must pass the ownership check described on
-/// `arapuca::env::wrapper_path`: same uid as the consumer executable
-/// (or root), not group- or world-writable, within a bounded walk of
-/// the executable's directory tree. PATH is not consulted. A call
-/// that returned a path under older versions may return NULL now —
-/// treat NULL as "no enforceable wrapper" and either install the
-/// wrapper relative to the executable or enable selfexec mode via
-/// `arapuca_enable_selfexec_mode()`.
+/// `arapuca::env::wrapper_path` wherever it is found — a bounded walk
+/// of the executable's directory tree, then PATH: same uid as the
+/// consumer executable (or root), not group- or world-writable. A
+/// PATH entry holding a hostile or wrongly-permitted file is
+/// rejected, never returned. Treat NULL as "no enforceable wrapper"
+/// and either install the wrapper relative to the executable, place
+/// it in PATH with acceptable ownership, or enable selfexec mode via
+/// `arapuca_enable_selfexec_mode()`. A wrapperless launch on macOS
+/// proceeds without rlimits, and the launcher reports that loudly.
 ///
 /// The result is informational: callers that exec it themselves take
 /// over the enforcement responsibility the launcher would carry.
@@ -2479,7 +2481,8 @@ mod tests {
     #[test]
     fn wrapper_path_returns_something() {
         let p = arapuca_wrapper_path();
-        // May be NULL if arapuca binary not in PATH — that's fine.
+        // NULL is a legitimate outcome (no ownership-acceptable
+        // candidate anywhere); free what came back either way.
         if !p.is_null() {
             unsafe { arapuca_free_string(p) };
         }

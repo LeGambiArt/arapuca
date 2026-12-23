@@ -222,6 +222,22 @@ impl Sandbox for Darwin {
 
         let wrapper = Self::wrapper_path();
         let use_wrapper = wrapper.is_some();
+        if !use_wrapper {
+            // On macOS the wrapper contributes rlimits only (the
+            // kernel policy is Seatbelt's), but that is still every
+            // resource cap this launch has: CPU time, file size,
+            // RLIMIT_CORE suppression, and the descriptor ceiling
+            // all vanish without it. Say so instead of silently
+            // degrading — a launch whose limits quietly disappeared
+            // is indistinguishable from an enforced one from the
+            // caller's side.
+            log::warn!(
+                "darwin: no arapuca wrapper found — launching WITHOUT \
+                 rlimits; place the wrapper next to the consumer \
+                 executable (or in PATH, ownership-checked) to enforce \
+                 them"
+            );
+        }
         let proxy_mode = cfg.network_proxy_socket.is_some();
         let allow_network =
             cfg.profile.seccomp_profile == crate::SeccompProfile::Baseline && !proxy_mode;
@@ -267,6 +283,16 @@ impl Sandbox for Darwin {
                     timestamp: ctx.timestamp(),
                     layer,
                     reason: SkipReason::PlatformUnsupported,
+                })?;
+            }
+            // A wrapperless launch skips the one layer macOS's wrapper
+            // would have contributed; a positive record that rlimits
+            // are absent, rather than silence in both lists.
+            if !use_wrapper {
+                ctx.emit(AuditEvent::LayerSkipped {
+                    timestamp: ctx.timestamp(),
+                    layer: SandboxLayer::Rlimit,
+                    reason: SkipReason::NotAvailable,
                 })?;
             }
 
@@ -716,18 +742,22 @@ impl Sandbox for Darwin {
                 })?;
                 applied.push(SandboxLayer::Pty);
             }
+            let mut skipped = vec![
+                SandboxLayer::Landlock,
+                SandboxLayer::Seccomp,
+                SandboxLayer::Cgroup,
+                SandboxLayer::NetworkNamespace,
+                SandboxLayer::NoNewPrivs,
+                SandboxLayer::Pdeathsig,
+                SandboxLayer::ProxyBridge,
+            ];
+            if !use_wrapper {
+                skipped.push(SandboxLayer::Rlimit);
+            }
             ctx.emit(AuditEvent::SandboxReady {
                 timestamp: ctx.timestamp(),
                 applied_layers: applied,
-                skipped_layers: vec![
-                    SandboxLayer::Landlock,
-                    SandboxLayer::Seccomp,
-                    SandboxLayer::Cgroup,
-                    SandboxLayer::NetworkNamespace,
-                    SandboxLayer::NoNewPrivs,
-                    SandboxLayer::Pdeathsig,
-                    SandboxLayer::ProxyBridge,
-                ],
+                skipped_layers: skipped,
             })?;
         }
 
