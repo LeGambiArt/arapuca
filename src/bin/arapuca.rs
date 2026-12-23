@@ -2152,18 +2152,8 @@ fn parse_allow_host(spec: &str) -> (String, u16) {
     // Strip trailing dot (FQDN normalization).
     let host = host.strip_suffix('.').unwrap_or(host);
 
-    if host.is_empty()
-        || host.len() > 253
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-    {
-        eprintln!("arapuca run: invalid hostname in --allow-host: {host}");
-        std::process::exit(125);
-    }
-
-    if host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-        eprintln!("arapuca run: invalid hostname in --allow-host: {host}");
+    if let Err(e) = arapuca::bridge::validate_hostname(host) {
+        eprintln!("arapuca run: {e} (in --allow-host)");
         std::process::exit(125);
     }
 
