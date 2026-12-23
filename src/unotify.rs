@@ -3380,10 +3380,23 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
             unsafe { libc::_exit(125) };
         }
     };
-    let audit_fd: RawFd = std::env::var("ARAPUCA_UNOTIFY_AUDIT_FD")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(-1);
+    // The audit pipe is optional: policy-only runs pass -1, which
+    // means "no pipe" rather than a descriptor number. Any other
+    // set-but-invalid value is a launcher/supervisor mismatch and
+    // fails closed like every other descriptor consumed here — a
+    // parse-only read would aim the O_NONBLOCK fixup and every
+    // audit write at a descriptor chosen by whoever controlled the
+    // environment.
+    let audit_fd: RawFd = match std::env::var("ARAPUCA_UNOTIFY_AUDIT_FD") {
+        Err(std::env::VarError::NotPresent) => -1,
+        Ok(v) if v.trim() == "-1" => -1,
+        _ => crate::wrapper::env_fd("ARAPUCA_UNOTIFY_AUDIT_FD", crate::wrapper::EnvFdRole::Pipe)
+            .unwrap_or_else(|e| {
+                write_stderr(&format!("arapuca: supervisor: {e}\n"));
+                unsafe { libc::_exit(1) };
+            })
+            .unwrap_or(-1),
+    };
 
     // O_NONBLOCK on the audit pipe — the legacy topology's defense,
     // dropped in the port: a target spamming intercepted syscalls
