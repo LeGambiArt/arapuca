@@ -576,7 +576,10 @@ pub fn scrub_capabilities_for_exec() -> Result<(), String> {
     let current = unsafe { libc::prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) };
     let wanted = SECBIT_NOROOT | SECBIT_NOROOT_LOCKED;
     if current >= 0 && (current as libc::c_ulong & wanted) == wanted {
-        return Ok(());
+        // Securebits already set (a re-scrub): the capability sets
+        // still need the drop below — an early caller may have kept
+        // its sets.
+        return drop_capability_sets();
     }
     // SAFETY: prctl with scalar arguments; no pointers involved.
     let ret = unsafe {
@@ -589,13 +592,59 @@ pub fn scrub_capabilities_for_exec() -> Result<(), String> {
         )
     };
     if ret == 0 {
-        return Ok(());
+        return drop_capability_sets();
     }
     let err = std::io::Error::last_os_error();
     if err.raw_os_error() == Some(libc::EPERM) && root_grant_absent() {
-        return Ok(());
+        // No root grant can apply — drop the sets anyway so the
+        // exec boundary is uniformly capless.
+        return drop_capability_sets();
     }
     Err(format!("PR_SET_SECUREBITS: {err}"))
+}
+
+/// Empty this process's permitted, effective, and inheritable
+/// capability sets, so the payload's execve starts from a truly
+/// empty permitted set.
+///
+/// The securebits and ambient clear above stop the ROOT grant and
+/// ambient inheritance, but a capability-launching caller (root, or
+/// a service with capabilities) still holds its own sets at the
+/// exec boundary — and under no-new-privs the kernel intersects
+/// the file-capability grant with that old permitted set
+/// (`cap_bprm_creds_from_file`). Live-measured: a root caller whose
+/// permitted set survives to the exec re-gains CAP_NET_RAW from a
+/// setcap'd binary despite NNP + securebits; with the set emptied
+/// first, the same binary execs capless. Dropping is unprivileged
+/// (only raising needs CAP_SETPCAP), so it cannot fail closed on
+/// permission.
+#[cfg(target_os = "linux")]
+fn drop_capability_sets() -> Result<(), String> {
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let hdr = CapHeader {
+        version: 0x2008_0522, // _LINUX_CAPABILITY_VERSION_3
+        pid: 0,
+    };
+    let data = [CapData::default(); 2];
+    // SAFETY: syscall with valid pointers to const stack structs;
+    // pid 0 means "this process", and the drop is always permitted.
+    let ret = unsafe { libc::syscall(libc::SYS_capset, &hdr as *const CapHeader, data.as_ptr()) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(format!("capset: {}", std::io::Error::last_os_error()))
+    }
 }
 
 /// True when the exec-time root capability grant cannot apply to
