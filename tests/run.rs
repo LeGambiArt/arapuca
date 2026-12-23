@@ -1551,13 +1551,16 @@ fn value_flag_rejects_swallowed_flag() {
 
 #[test]
 fn allow_proxy_env_follows_the_egress_gate() {
-    // Host-network launch: proxy vars are re-injected from the
-    // launcher's own environment.
+    // Host-network launch under the baseline tier (INET sockets
+    // permitted): proxy vars are re-injected from the launcher's own
+    // environment.
     let out = Command::new(arapuca_bin())
         .env("HTTP_PROXY", "http://127.0.0.1:9")
         .args([
             "run",
             "--allow-proxy-env",
+            "--seccomp",
+            "baseline",
             "--",
             "/bin/sh",
             "-c",
@@ -1567,9 +1570,39 @@ fn allow_proxy_env_follows_the_egress_gate() {
         .unwrap();
     assert!(
         out.status.success(),
-        "host-network launch should carry HTTP_PROXY: {}",
+        "host-network baseline launch should carry HTTP_PROXY: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+
+    // Same topology under the DEFAULT strict tier: every AF_INET
+    // socket() is EPERM'd, so the target has no egress even on the
+    // host network. Injecting credentials would hand the untrusted
+    // process a secret it can read but never legitimately use.
+    let out = Command::new(arapuca_bin())
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .args([
+            "run",
+            "--allow-proxy-env",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -z \"$HTTP_PROXY\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "strict host-network launch must not carry HTTP_PROXY: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The remaining shapes need a network namespace; environments
+    // without unprivileged userns (default CI containers) cannot
+    // create one, so guard like the other netns-dependent oracles.
+    if !netns_root_available() {
+        eprintln!("skipping netns-dependent proxy-env shapes: unshare unavailable");
+        return;
+    }
 
     // Network namespace without the bridge proxy is loopback-only:
     // injecting proxy credentials there would leak a secret the
@@ -1579,6 +1612,8 @@ fn allow_proxy_env_follows_the_egress_gate() {
         .args([
             "run",
             "--allow-proxy-env",
+            "--seccomp",
+            "baseline",
             "--deny-network",
             "--",
             "/bin/sh",
@@ -1590,6 +1625,54 @@ fn allow_proxy_env_follows_the_egress_gate() {
     assert!(
         out.status.success(),
         "netns launch must not carry HTTP_PROXY: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The CONNECT-proxy shape (namespace + allowed hosts) is the one
+    // bridge launch with real egress; under the baseline tier its
+    // target may carry the proxy env.
+    let out = Command::new(arapuca_bin())
+        .env("ALL_PROXY", "http://corp-proxy.example:8080")
+        .args([
+            "run",
+            "--allow-proxy-env",
+            "--seccomp",
+            "baseline",
+            "--allow-host",
+            "corp-proxy.example:8080",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -n \"$ALL_PROXY\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "connect-proxy baseline launch should carry ALL_PROXY: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // ...and the same shape under the default strict tier has no
+    // egress at all (the bridge at 127.0.0.1 is unreachable through
+    // the INET socket block), so nothing is injected.
+    let out = Command::new(arapuca_bin())
+        .env("ALL_PROXY", "http://corp-proxy.example:8080")
+        .args([
+            "run",
+            "--allow-proxy-env",
+            "--allow-host",
+            "corp-proxy.example:8080",
+            "--",
+            "/bin/sh",
+            "-c",
+            "test -z \"$ALL_PROXY\"",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "strict connect-proxy launch must not carry ALL_PROXY: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
