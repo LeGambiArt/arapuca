@@ -22,7 +22,8 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -848,6 +849,118 @@ fn inherited_target_fds_are_bounded_supervisor() {
         return;
     }
     assert_target_fds_bounded(&["--deny-privileged-unix-sockets"]);
+}
+
+// ─── Supervisor audit-fd contract ─────────────────────────────
+
+/// Drive `run_supervisor_mode` directly with the given audit-fd
+/// value: the pinned wrapper fd and a minimal unotify config are
+/// supplied so the run reaches the audit-pipe read before the
+/// handover. Returns (exit status, stderr).
+fn supervisor_with_audit_fd(audit_fd_value: &std::ffi::OsStr) -> (Option<i32>, String) {
+    let wrapper = std::fs::File::open(arapuca_bin()).unwrap();
+    let fd = wrapper.as_raw_fd();
+    let mut command = Command::new(arapuca_bin());
+    command
+        .env("ARAPUCA_SUPERVISOR", "1")
+        .env("ARAPUCA_WRAPPER_EXEC_FD", fd.to_string())
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_UNOTIFY_CONFIG", "file")
+        .env("ARAPUCA_UNOTIFY_AUDIT_FD", audit_fd_value)
+        .args(["--supervisor", "--", "/bin/true"]);
+    // The launcher pins the wrapper with CLOEXEC cleared only for
+    // the hop into the supervisor; do the same for the exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = command.output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn supervisor_rejects_garbage_audit_fd() {
+    // The audit pipe validates like every other descriptor the
+    // supervisor consumes: a set-but-invalid value is a
+    // launcher/supervisor mismatch and fails closed, instead of
+    // the parse-only read silently treating it as "no pipe".
+    let (code, stderr) = supervisor_with_audit_fd(std::ffi::OsStr::new("not-a-descriptor"));
+    assert_eq!(code, Some(1), "garbage audit fd must exit 1: {stderr}");
+    assert!(
+        stderr.contains("ARAPUCA_UNOTIFY_AUDIT_FD"),
+        "error must name the audit fd: {stderr}"
+    );
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn supervisor_rejects_non_utf8_audit_fd() {
+    // A value the supervisor cannot even read is a mismatch like
+    // every other set-but-invalid one, not the unset "policy-only"
+    // shape: it must fail closed instead of silently meaning "no
+    // audit pipe".
+    use std::os::unix::ffi::OsStringExt;
+    let (code, stderr) =
+        supervisor_with_audit_fd(std::ffi::OsString::from_vec(vec![0xff, 0xfe]).as_os_str());
+    assert_eq!(code, Some(1), "non-UTF-8 audit fd must exit 1: {stderr}");
+    assert!(
+        stderr.contains("ARAPUCA_UNOTIFY_AUDIT_FD") && stderr.contains("not valid UTF-8"),
+        "error must name the variable and the encoding failure: {stderr}"
+    );
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn supervisor_rejects_wrong_type_audit_fd() {
+    // A descriptor that is open but not a pipe fails closed too —
+    // the supervisor would otherwise fcntl and write audit records
+    // into an arbitrary file the environment pointed at.
+    let dir = tempfile::tempdir().unwrap();
+    let file = std::fs::File::create(dir.path().join("not-a-pipe")).unwrap();
+    let fd = file.as_raw_fd();
+    let mut command = Command::new(arapuca_bin());
+    command
+        .env("ARAPUCA_SUPERVISOR", "1")
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_UNOTIFY_CONFIG", "file")
+        .env("ARAPUCA_UNOTIFY_AUDIT_FD", fd.to_string())
+        .args(["--supervisor", "--", "/bin/true"]);
+    // The supervisor fails at the audit fd before consuming the
+    // wrapper fd, so an unset ARAPUCA_WRAPPER_EXEC_FD would exit
+    // 125 first — supply a real one to get past that check.
+    let wrapper = std::fs::File::open(arapuca_bin()).unwrap();
+    let wrapper_fd = wrapper.as_raw_fd();
+    command.env("ARAPUCA_WRAPPER_EXEC_FD", wrapper_fd.to_string());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(wrapper_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "non-pipe audit fd must exit 1: {stderr}"
+    );
+    assert!(
+        stderr.contains("ARAPUCA_UNOTIFY_AUDIT_FD"),
+        "error must name the audit fd: {stderr}"
+    );
 }
 
 // ─── Executable pinning (TOCTOU on the wrapper binary) ─────────
