@@ -746,18 +746,29 @@ impl Sandbox for Linux {
 
         // --allow-proxy-env for tools that must reach the network
         // through a local proxy. Mirrors the darwin side's credential
-        // gate: proxy URLs can embed credentials, so the vars are
-        // never injected into a target with no outbound egress --
-        // that would hand the untrusted process a secret it can read
-        // but never legitimately use. On Linux egress exists when
-        // there is no network namespace (host network), or when the
-        // namespace runs the CONNECT/bridge proxy (egress confined to
-        // the allowed hosts). A namespace without the bridge is
-        // loopback-only. Injected keys are recorded separately in the
-        // EnvPolicy audit event so an auditor can tell launcher
-        // injections apart from caller vars that passed the filter.
+        // gate on every axis: proxy URLs can embed credentials, so the
+        // vars are never injected into a target with no outbound
+        // egress -- that would hand the untrusted process a secret it
+        // can read but never legitimately use. Egress therefore
+        // requires BOTH a seccomp tier that permits INET sockets
+        // (Baseline; under the default Strict every socket(AF_INET) is
+        // EPERM'd, so no proxy is reachable, host or bridge) AND a
+        // topology with somewhere to reach: no network namespace (host
+        // network), or a namespace with a bridge proxy to reach (the
+        // CONNECT proxy with its allowed-hosts confinement, or the
+        // caller-supplied relay socket -- the CLI's --allow-host
+        // shape arrives as the latter, the CLI forking the proxy
+        // itself). A namespace without a bridge is loopback-only. In the
+        // bridge shapes the wrapper overwrites HTTP(S)_PROXY/NO_PROXY
+        // with the bridge URL, so the injected credentials that reach
+        // the target are ALL_PROXY/all_proxy. Injected keys are
+        // recorded separately in the EnvPolicy audit event so an
+        // auditor can tell launcher injections apart from caller vars
+        // that passed the filter.
         let mut injected_keys = Vec::new();
-        if cfg.profile.allow_proxy_env && (!effective_use_netns || effective_proxy_socket.is_some())
+        if cfg.profile.allow_proxy_env
+            && cfg.profile.effective_seccomp_profile() == crate::SeccompProfile::Baseline
+            && (!effective_use_netns || effective_proxy_socket.is_some())
         {
             for key in &[
                 "HTTP_PROXY",
