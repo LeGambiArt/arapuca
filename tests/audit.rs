@@ -664,3 +664,146 @@ fn audit_sanitization_end_to_end() {
         _ => panic!("first event should be SandboxInit"),
     }
 }
+
+// ─── Pre-flight executability ────────────────────────────────
+
+/// An existing-but-not-executable target must fail the launch when
+/// an audit sink is attached: without the pre-flight check the
+/// wrapper applies every layer, writes the applied records, and only
+/// then dies at execve EACCES — the launcher returns Ok(Process)
+/// holding a dead child, and audit consumers see a fully-applied
+/// sandbox with no target running. The wrapper now rejects the
+/// target before the first applied record, so the empty audit
+/// stream reads as a wrapper failure and the launch returns Err.
+#[test]
+fn non_executable_target_fails_the_launch_with_an_audit_sink() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("not-an-executable");
+    std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+    // Deliberately left without any execute bit: existing, regular,
+    // not executable.
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(target.metadata().unwrap().permissions().mode() & 0o111, 0);
+
+    let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+    let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+    let cfg = basic_config(sink);
+
+    let sb = new().unwrap();
+    let result = sb.launch(&cfg, target.to_str().unwrap(), &[]);
+    assert!(
+        result.is_err(),
+        "non-executable target must fail the launch"
+    );
+
+    // No ProcessStarted: the sink never sees a running target.
+    let events = vec_sink.0.lock().unwrap();
+    let names = event_names(&events);
+    assert!(!names.contains(&"ProcessStarted"), "{names:?}");
+}
+
+/// The same target without an audit sink still launches: the
+/// launcher has no wrapper-failure channel, so the failure surfaces
+/// only as the reaped child's exit status. This contrast is why the
+/// oracle above requires the sink — without one it would pass
+/// vacuously on Ok(Process).
+#[test]
+fn non_executable_target_without_a_sink_fails_only_at_reap() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("not-an-executable");
+    std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(target.metadata().unwrap().permissions().mode() & 0o111, 0);
+
+    let (read_paths, write_paths) = arapuca::env::default_sandbox_paths();
+    let cfg = Config {
+        profile: Profile {
+            read_paths,
+            write_paths,
+            ..Default::default()
+        },
+        socket_dir: std::path::PathBuf::new(),
+        task_id: "audit-no-sink".into(),
+        phase: "test".into(),
+        work_dir: None,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+        extra_fds: Vec::new(),
+        tty: false,
+        network_proxy_socket: None,
+        #[cfg(target_os = "linux")]
+        allowed_hosts: Vec::new(),
+        env: Vec::new(),
+        audit_sink: None,
+        audit_verbosity: AuditVerbosity::Standard,
+        audit_principal: None,
+        audit_correlation_id: None,
+    };
+
+    let sb = new().unwrap();
+    let mut proc = sb
+        .launch(&cfg, target.to_str().unwrap(), &[])
+        .expect("without an audit sink the launch itself succeeds");
+    let status = proc.wait().unwrap();
+    assert!(
+        !status.success(),
+        "the target cannot run; the wrapper must exit non-zero"
+    );
+    proc.cleanup();
+}
+
+/// A target with +x on a noexec-mounted tmpfs is rejected by the
+/// pre-flight: access(X_OK) denies regular files on noexec mounts
+/// (mainline behavior since 2.6.27), so the launch fails before any
+/// layer is applied instead of returning a live handle to a child
+/// that dies at execve. Pins that the noexec blind spot the design
+/// once assumed does not exist: the remaining pre-flight residuals
+/// are the access→execve TOCTOU and denials the target's own execs
+/// hit after launch (Landlock traversal).
+#[test]
+fn noexec_mount_target_is_rejected_by_the_pre_flight() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_c = std::ffi::CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+    // SAFETY: standard mount(2); a failure is the skip condition
+    // (the probe needs CAP_SYS_ADMIN over the mount namespace).
+    let mounted = unsafe {
+        libc::mount(
+            c"tmpfs".as_ptr(),
+            dir_c.as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NOEXEC,
+            std::ptr::null(),
+        ) == 0
+    };
+    if !mounted {
+        eprintln!("skipping: noexec tmpfs mount unavailable (needs root)");
+        return;
+    }
+
+    // Executable bits on a noexec mount: the pre-flight's X_OK check
+    // still denies it.
+    let target = dir.path().join("true");
+    std::fs::write(&target, std::fs::read("/bin/true").unwrap()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+    let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+    let mut cfg = basic_config(sink);
+    cfg.profile.allow_exec = true;
+    cfg.profile.read_paths.push(dir.path().to_path_buf());
+
+    let sb = new().unwrap();
+    let result = sb.launch(&cfg, target.to_str().unwrap(), &[]);
+
+    // SAFETY: unmount the filesystem this test mounted above.
+    unsafe { libc::umount(dir_c.as_ptr()) };
+
+    assert!(result.is_err(), "noexec target must fail the launch");
+    let events = vec_sink.0.lock().unwrap();
+    let names = event_names(&events);
+    assert!(!names.contains(&"ProcessStarted"), "{names:?}");
+}

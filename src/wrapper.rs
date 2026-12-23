@@ -4,6 +4,7 @@
 //! selfexec trampoline (`selfexec.rs`). Extracted to avoid
 //! duplication between the two paths.
 
+use std::ffi::CString;
 use std::path::PathBuf;
 
 /// Exact standalone-wrapper enforcement contract, independent of serde.
@@ -289,10 +290,35 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
-/// Write a message to stderr using raw libc (async-signal-safe).
-#[cfg(unix)]
+/// Write a message to stderr without buffered io (async-signal-safe:
+/// no locks, no runtime buffering, safe in constructor context on
+/// Unix, which is the only platform with a constructor-context
+/// caller). Off Unix the only caller is the standalone binary.
 pub fn write_stderr(msg: &str) {
-    let _ = unsafe { libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len()) };
+    #[cfg(unix)]
+    {
+        // SAFETY: raw write(2) to the standard error descriptor.
+        let _ = unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
+    }
+    #[cfg(not(unix))]
+    eprint!("{msg}");
+}
+
+/// Terminal exit for the wrapper path: no atexit handlers, no
+/// destructors, no stdio flushing. On Unix this is `_exit(2)`
+/// (constructor-safe for the selfexec trampoline, which runs before
+/// the consumer's runtime starts); off Unix there is no trampoline
+/// caller, and the same semantics keep the wrapper path uniform.
+fn exit_now(code: i32) -> ! {
+    #[cfg(unix)]
+    {
+        // SAFETY: terminal exit.
+        unsafe { libc::_exit(code) }
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::exit(code)
+    }
 }
 
 /// Outcome of the resolv.conf override, distinguishing the two
@@ -442,6 +468,940 @@ pub fn override_resolv_conf() -> ResolvOutcome {
     ResolvOutcome::Applied
 }
 
+// ─── Unified wrapper path ────────────────────────────────────────────
+
+/// The single sandbox setup sequence.
+///
+/// Both entry points converge here: the `arapuca` binary's internal
+/// wrapper path (`arapuca -- cmd ...`) and the selfexec trampoline
+/// (`arapuca_handle_selfexec_if_wrapper`) delegate to this function
+/// after their own entry checks, so the two shapes cannot diverge in
+/// what they enforce.
+///
+/// Entry contract, identical for both entry points: `args` is the
+/// full argv with `args[1] == "--"` and the command at `args[2..]`,
+/// `ARAPUCA_WRAPPER=1` is set, and the launcher's fd/env contract
+/// (`ARAPUCA_TARGET_FDS`, and on Linux `ARAPUCA_WRAPPER_EXEC_FD`) is
+/// present. The function never returns: it execs the target or exits
+/// non-zero, fail-closed at every step.
+///
+/// Constructor context constraints (selfexec shape): this runs before
+/// Go's runtime starts, so every error exit bypasses `std::process::exit`
+/// ([`exit_now`]: raw `_exit`, no atexit handlers against an
+/// uninitialized runtime) and stderr goes through [`write_stderr`]
+/// (no Rust-buffered io). Allocating Rust stdlib calls
+/// (canonicalize, PathBuf) are acceptable because glibc initializes
+/// the allocator before `.init_array` processing. A panic here does
+/// not unwind out of the consumer binary: under the edition-2024
+/// nounwind ABI the unwind aborts at the `extern "C"` boundary of
+/// `arapuca_handle_selfexec_if_wrapper`.
+pub fn run_wrapper_path(args: &[String]) -> ! {
+    // Audit FD: if set, write JSON status lines as each layer is applied.
+    // The library creates a pipe and passes the write end via this env var.
+    // Closed before execve so the target command cannot write to it.
+    #[cfg(unix)]
+    let audit_fd: Option<i32> = env_fd("ARAPUCA_AUDIT_FD", EnvFdRole::Pipe).unwrap_or_else(|e| {
+        write_stderr(&format!("arapuca: {e}\n"));
+        exit_now(1);
+    });
+
+    // Find -- separator (scan from index 1 to prevent argv[0]
+    // manipulation). Both entry points guarantee args[1] == "--";
+    // the scan is defense-in-depth.
+    let sep_idx = args[1..].iter().position(|a| a == "--").map(|i| i + 1);
+    debug_assert!(
+        sep_idx == Some(1),
+        "entry contract ensures args[1] == \"--\""
+    );
+    let cmd_idx = match sep_idx {
+        Some(i) if i + 1 < args.len() => i + 1,
+        _ => {
+            write_stderr("arapuca: missing command after --\n");
+            exit_now(1);
+        }
+    };
+
+    let cmd = &args[cmd_idx];
+    let cmd_args = &args[cmd_idx..];
+
+    // Apply sandbox restrictions. Fail-closed: exit non-zero if any
+    // step fails. The subprocess never runs unsandboxed.
+
+    // 0. Sentinel check: the wrapper path must only be invoked by the
+    // library, which sets ARAPUCA_WRAPPER=1. Without it, refuse to
+    // run — prevents direct CLI invocations from bypassing the `run`
+    // subcommand's sandbox configuration. Checked before command
+    // resolution so invalid invocations fail early on all platforms.
+    //
+    // This is a dispatch gate, not an authenticator. ARAPUCA_WRAPPER
+    // is a forgeable environment variable, and under the same-uid
+    // threat model (no setuid/cap install) nothing the wrapper can
+    // inspect at exec time can prove "launched by the library": every
+    // proof artifact was placed there by a process with the
+    // attacker's powers. The actual wrapper-trust boundary is the
+    // launcher-side pinned-inode exec: the launcher verifies and pins
+    // the executable it execs. The sentinel earns its keep as
+    // defense-in-depth against accidental invocation, and the layers
+    // themselves tighten monotonically across exec (inherited
+    // Landlock domains, stacked seccomp filters, NNP stickiness,
+    // rlimits), so this path can only intersect, never widen, the
+    // caller's rights.
+    if std::env::var("ARAPUCA_WRAPPER").as_deref() != Ok("1") {
+        write_stderr(
+            "arapuca: wrapper path requires library invocation (ARAPUCA_WRAPPER not set)\n",
+        );
+        write_stderr("hint: use `arapuca run -- command` instead\n");
+        exit_now(1);
+    }
+
+    // Descriptor hygiene. `target_fds` delimits the window the launcher
+    // remapped the caller's extra_fds into; `nofile_bound` must be read
+    // before rlimit::apply_from_env lowers RLIMIT_NOFILE, or the sweep's
+    // blind fallback cannot reach descriptors above the new bound.
+    #[cfg(target_os = "linux")]
+    let (target_fds, fd_nofile_bound) = {
+        let n = target_fds_from_env().unwrap_or_else(|e| {
+            write_stderr(&format!("arapuca: {e}\n"));
+            exit_now(1);
+        });
+        (n, nofile_bound())
+    };
+
+    // Release the pinned executable descriptor. The launcher pins
+    // every wrapper exec and hands the descriptor here; nothing past
+    // this point uses it. Releasing it at the top keeps the pinned
+    // descriptor out of the target — the pre-execve hard-close sweep
+    // would catch it too, but only after the whole setup sequence ran
+    // with it exposed through /proc/<pid>/fd. A missing or invalid
+    // value is a launcher/wrapper mismatch and fails closed like
+    // every other contract variable.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = close_wrapper_exec_fd() {
+        write_stderr(&format!("arapuca: {e}\n"));
+        exit_now(1);
+    }
+    // Mark everything the launcher did not hand over close-on-exec.
+    // FD_CLOEXEC is consumed only at execve (the kernel closes marked
+    // descriptors there); it does not gate /proc/<pid>/fd access, so it
+    // hides nothing from a same-uid process during the setup sequence
+    // below. Its value is exec-boundary hygiene: every descriptor
+    // marked here is closed at the final execve, keeping the
+    // launcher-internal pipes and caller-stray descriptors out of the
+    // target image, and bounding any exec reached without the
+    // pre-execve hard-close sweep.
+    // Marking (rather than closing) leaves the internal pipes usable for
+    // the rest of the run. The caller's own window stays unmarked:
+    // nothing after this point re-enables it, so marking it would close
+    // it at the final execve.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = sweep_inherited_fds(TARGET_FD_BASE + target_fds, false, fd_nofile_bound) {
+        write_stderr(&format!("arapuca: fd sweep: {e}\n"));
+        exit_now(1);
+    }
+
+    let deny_unix_sockets = deny_unix_sockets_from_env().unwrap_or_else(|e| {
+        write_stderr(&format!("arapuca: {e}\n"));
+        exit_now(1);
+    });
+    if let Err(e) = validate_unix_socket_policy(
+        &crate::Profile {
+            deny_unix_sockets,
+            ..Default::default()
+        },
+        false,
+    ) {
+        #[cfg(unix)]
+        audit_layer(audit_fd, "UnixSocketPolicy", false, Some(&e.to_string()));
+        write_stderr(&format!("arapuca: {e}\n"));
+        exit_now(1);
+    }
+
+    // Resolve the command to an absolute path before applying sandbox
+    // restrictions (Landlock would block the stat after apply). This
+    // also fixes execve() which, unlike execvp(), does NOT search PATH.
+    let cmd = if std::fs::metadata(cmd).is_ok() {
+        // Already an absolute or relative path that exists — use it.
+        // Canonicalize to handle relative paths.
+        std::fs::canonicalize(cmd)
+            .unwrap_or_else(|_| PathBuf::from(cmd))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        // Bare command name — resolve via PATH lookup.
+        match which(cmd) {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => {
+                write_stderr(&format!("arapuca: command not found: {cmd}\n"));
+                exit_now(1);
+            }
+        }
+    };
+
+    // 0a. Pre-flight executability: the resolved target must be an
+    // executable regular file. execve would surface an unusable target
+    // only after every layer was applied and audited, with the
+    // launcher holding a live handle to a child that dies at exec.
+    // Failing here keeps "launch succeeded" and "the target runs"
+    // from diverging. access(X_OK) also denies regular files on
+    // noexec mounts, so those targets are caught here too. Residuals:
+    // access(X_OK) → execve is inherently TOCTOU, and denials the
+    // target's own execs hit after launch (Landlock traversal, for
+    // example) still surface only as the reaped child's exit status.
+    #[cfg(unix)]
+    {
+        let executable = match CString::new(cmd.as_str()) {
+            // SAFETY: access(2) on a NUL-terminated path, no side effects.
+            Ok(c) => (unsafe { libc::access(c.as_ptr(), libc::X_OK) }) == 0,
+            // A path with an interior NUL cannot name a real file.
+            Err(_) => false,
+        };
+        let regular = std::fs::metadata(&cmd)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !executable || !regular {
+            write_stderr(&format!(
+                "arapuca: command is not an executable file: {cmd}\n"
+            ));
+            exit_now(1);
+        }
+    }
+
+    // 0b. Wait for cgroup readiness signal from parent.
+    // The parent adds this process to the cgroup and then writes a
+    // byte to the sync pipe. If the pipe closes without data (parent
+    // failed to add PID), exit immediately.
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = env_fd("ARAPUCA_CGROUP_SYNC_FD", EnvFdRole::Pipe).unwrap_or_else(|e| {
+        write_stderr(&format!("arapuca: {e}\n"));
+        exit_now(1);
+    }) {
+        let mut buf = [0u8; 1];
+        // SAFETY: fd came from env_fd validation; buf is valid memory.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
+        // SAFETY: fd is a validated descriptor.
+        unsafe { libc::close(fd) };
+        if n != 1 {
+            exit_now(1);
+        }
+    }
+
+    // 0c. setsid — detach from parent's session. Tolerate EPERM
+    // (already a session leader: the library's pre_exec or the
+    // supervisor's fork child setsid'd before exec'ing us).
+    // Supervisor-mode launches SKIP it: "succeeding" would drop the
+    // controlling terminal the target's foreground-group signal
+    // routing depends on.
+    //
+    // PR_SET_PDEATHSIG is NOT cleared by setsid (it is cleared only
+    // by fork and by privilege-dropping exec), so arming pdeathsig
+    // after the setsid attempt below is sequencing, not repair: the
+    // two stay adjacent because both are session/lifecycle setup,
+    // not because one undoes the other.
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getppid() };
+    #[cfg(unix)]
+    if std::env::var("ARAPUCA_UNOTIFY_SP_FD").is_err() {
+        // SAFETY: setsid is async-signal-safe, no arguments.
+        let ret = unsafe { libc::setsid() };
+        if ret == -1 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EPERM) {
+                write_stderr(&format!("arapuca: setsid: {err}\n"));
+                exit_now(1);
+            }
+        }
+    }
+
+    // 0d. Pdeathsig — immediately after the setsid attempt, before any
+    // other setup. The getppid() race check catches a parent that died
+    // between fork and here.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: prctl with PR_SET_PDEATHSIG is a simple setter.
+        let ret = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        if ret != 0 {
+            write_stderr(&format!(
+                "arapuca: pdeathsig: {}\n",
+                std::io::Error::last_os_error()
+            ));
+            exit_now(1);
+        }
+        if unsafe { libc::getppid() } != parent_pid {
+            exit_now(1);
+        }
+        audit_layer(audit_fd, "Pdeathsig", true, None);
+    }
+
+    // 0e. Unconditional PR_SET_NO_NEW_PRIVS — prevent privilege
+    // escalation via setuid binaries. Idempotent (no-op if already set
+    // by landlock::restrict_self). Called unconditionally so this
+    // invariant holds even when Landlock paths are empty.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: prctl with PR_SET_NO_NEW_PRIVS is a simple setter.
+        let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) };
+        if ret != 0 {
+            write_stderr(&format!(
+                "arapuca: PR_SET_NO_NEW_PRIVS: {}\n",
+                std::io::Error::last_os_error()
+            ));
+            exit_now(1);
+        }
+    }
+
+    // 1. Landlock filesystem restrictions (Linux only).
+    // 2. Seccomp BPF syscall filter (Linux only).
+    #[cfg(target_os = "linux")]
+    {
+        let read_paths = env_paths_strict("ARAPUCA_READ_PATHS");
+        let write_paths = env_paths_strict("ARAPUCA_WRITE_PATHS");
+        let allow_exec = std::env::var("ARAPUCA_ALLOW_EXEC").as_deref() != Ok("0");
+
+        let profile = crate::Profile {
+            read_paths,
+            write_paths,
+            allow_exec,
+            deny_unix_sockets,
+            ..Default::default()
+        };
+
+        let seccomp_debug = std::env::var("ARAPUCA_SECCOMP_DEBUG").as_deref() == Ok("1");
+
+        // Bind-mount resolv.conf when DNS capture is active (before
+        // Landlock, since we need to write a temp file).
+        if std::env::var("ARAPUCA_DNS_AUDIT_FD").is_ok() {
+            match override_resolv_conf() {
+                ResolvOutcome::Applied => {
+                    audit_layer(audit_fd, "ResolvConfOverride", true, None);
+                }
+                ResolvOutcome::Degraded(errno) => {
+                    audit_layer_status(
+                        audit_fd,
+                        "ResolvConfOverride",
+                        "degraded",
+                        Some(&format!(
+                            "read-only remount failed (errno {errno}): DNS capture is active \
+                             but the target can rewrite resolv.conf"
+                        )),
+                    );
+                }
+                ResolvOutcome::Failed(errno) => {
+                    audit_layer(
+                        audit_fd,
+                        "ResolvConfOverride",
+                        false,
+                        Some(&format!("bind mount failed (errno {errno})")),
+                    );
+                }
+            }
+        }
+
+        // ── Unotify supervisor ─────────────────────────────────
+        // Config first (strict parse — a malformed value never
+        // degrades the policy), then the parent-topology handover.
+        #[cfg(seccomp_supported)]
+        let unotify_config = match crate::env::parse_unotify_config() {
+            Ok(config) => config,
+            Err(e) => {
+                write_stderr(&format!("arapuca: {e}\n"));
+                // 125 marks a policy-shape failure the launcher
+                // reports distinctly.
+                exit_now(125);
+            }
+        };
+        // Parent topology: the launcher spawned this wrapper's
+        // supervisor (arapuca --supervisor), which forked us and
+        // passed its socketpair end via ARAPUCA_UNOTIFY_SP_FD. The
+        // supervisor is up by construction — it forked us — so there
+        // is no readiness protocol; the ack after the listener
+        // handover is the synchronization point.
+        #[cfg(seccomp_supported)]
+        let unotify_sp_fd: Option<i32> = {
+            let sp: Option<i32> = env_fd("ARAPUCA_UNOTIFY_SP_FD", EnvFdRole::SocketPair)
+                .unwrap_or_else(|e| {
+                    write_stderr(&format!("arapuca: {e}\n"));
+                    exit_now(1);
+                });
+            match (sp, unotify_config.as_ref()) {
+                (Some(fd), _) => Some(fd),
+                (None, Some(config)) if config.enforce_unix_connect || config.deny_loopback => {
+                    // Fail-closed: an enforced connect policy is
+                    // active but the launcher did not provide a
+                    // supervisor.
+                    write_stderr(
+                        "arapuca: connect broker policies (unix socket \
+                         connect policy, loopback egress denial) require the \
+                         unotify supervisor (ARAPUCA_UNOTIFY_SP_FD not set)\n",
+                    );
+                    write_stderr(
+                        "arapuca: opt out with --allow-unix-socket-connect \
+                         (CLI) or unix_socket_connect_policy = AllowAll \
+                         (library/FFI) for the socket policy; the loopback \
+                         egress denial has no opt-out — a namespace-isolated \
+                         shape (--proxy-socket, --deny-network) sidesteps it \
+                         entirely\n",
+                    );
+                    // 125 marks a policy-shape failure the launcher
+                    // reports distinctly.
+                    exit_now(125);
+                }
+                // Audit-only features tolerate the missing supervisor
+                // (the launcher skips it when unavailable).
+                (None, _) => None,
+            }
+        };
+
+        let target = std::path::Path::new(&cmd);
+        // Derived and ABI-gated launcher-side; the env var carries
+        // the effective bool.
+        let scope_signals = std::env::var("ARAPUCA_SCOPE_SIGNALS").as_deref() == Ok("1");
+        match crate::landlock::apply(&profile, Some(target), scope_signals) {
+            Err(e) => {
+                audit_layer(audit_fd, "Landlock", false, Some(&e.to_string()));
+                write_stderr(&format!("arapuca: landlock: {e}\n"));
+                exit_now(1);
+            }
+            Ok(crate::landlock::RulesetStatus::FullyEnforced) => {
+                audit_layer(audit_fd, "Landlock", true, None);
+            }
+            Ok(_) => {
+                // Partial enforcement is weaker than the profile asked
+                // for (old kernel ABI): record it as degraded so audit
+                // consumers cannot read a partially applied ruleset as
+                // fully enforced.
+                audit_layer_status(
+                    audit_fd,
+                    "Landlock",
+                    "degraded",
+                    Some("partially enforced (kernel ABI below requested rights)"),
+                );
+            }
+        }
+
+        // A fresh network namespace starts with loopback down. Bring it up
+        // before seccomp so the explicitly enabled listener capability is
+        // usable without exposing the host network interfaces.
+        if std::env::var("ARAPUCA_ALLOW_NETWORK_LISTENERS").as_deref() == Ok("1") {
+            if let Err(e) = crate::bridge::loopback_up() {
+                audit_layer(audit_fd, "Loopback", false, Some(&e.to_string()));
+                write_stderr(&format!("arapuca: loopback: {e}\n"));
+                exit_now(1);
+            }
+            audit_layer(audit_fd, "Loopback", true, None);
+        }
+
+        // Bridge: fork a TCP-to-UDS relay before seccomp is applied.
+        // Activated when ARAPUCA_PROXY_BRIDGE=<port>:<uds_path> is set.
+        match crate::bridge::parse_bridge_env() {
+            Ok(Some((port, uds_path))) => {
+                let dns_audit_fd =
+                    env_fd("ARAPUCA_DNS_AUDIT_FD", EnvFdRole::Pipe).unwrap_or_else(|e| {
+                        write_stderr(&format!("arapuca: {e}\n"));
+                        exit_now(1);
+                    });
+                let bridge_port = match crate::bridge::fork_bridge(
+                    port,
+                    Some(&uds_path),
+                    dns_audit_fd,
+                    seccomp_debug,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        audit_layer(audit_fd, "ProxyBridge", false, Some(&e.to_string()));
+                        write_stderr(&format!("arapuca: bridge: {e}\n"));
+                        exit_now(1);
+                    }
+                };
+                let proxy = format!("http://127.0.0.1:{bridge_port}");
+                // Loopback must stay direct: the bridge is the only
+                // listener on the namespace's loopback, so proxying a
+                // loopback destination through it loops back into the
+                // bridge. Env-honoring clients that CONNECT-tunnel
+                // http origins (undici's EnvHttpProxyAgent with
+                // proxyTunnel) would otherwise wrap their
+                // bridge-directed traffic in a CONNECT the far end
+                // of the relay cannot answer.
+                // Loopback hosts always excluded from the proxy vars:
+                // the bridge is the namespace's only loopback listener,
+                // so a loopback destination routed through it is a loop.
+                const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1";
+                // SAFETY: pre-exec single-threaded child; no other
+                // thread can observe the environment.
+                unsafe {
+                    std::env::set_var("HTTP_PROXY", &proxy);
+                    std::env::set_var("HTTPS_PROXY", &proxy);
+                    std::env::set_var("http_proxy", &proxy);
+                    std::env::set_var("https_proxy", &proxy);
+                    std::env::set_var("NO_PROXY", LOOPBACK_NO_PROXY);
+                    std::env::set_var("no_proxy", LOOPBACK_NO_PROXY);
+                }
+                audit_layer(audit_fd, "ProxyBridge", true, None);
+            }
+            Ok(None) => {
+                // DNS-only bridge: fork bridge for DNS capture without
+                // TCP relay when ARAPUCA_DNS_AUDIT_FD is set.
+                let dns_audit_fd =
+                    env_fd("ARAPUCA_DNS_AUDIT_FD", EnvFdRole::Pipe).unwrap_or_else(|e| {
+                        write_stderr(&format!("arapuca: {e}\n"));
+                        exit_now(1);
+                    });
+                if let Some(dns_fd) = dns_audit_fd {
+                    match crate::bridge::fork_bridge(0, None, Some(dns_fd), seccomp_debug) {
+                        Ok(_) => {
+                            audit_layer(audit_fd, "DnsCapture", true, None);
+                        }
+                        Err(e) => {
+                            audit_layer(audit_fd, "DnsCapture", false, Some(&e.to_string()));
+                            write_stderr(&format!("arapuca: dns bridge: {e}\n"));
+                            exit_now(1);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                write_stderr(&format!("arapuca: bridge: {e}\n"));
+                exit_now(1);
+            }
+        }
+
+        // PID namespace: unshare + fork between bridge and seccomp.
+        // The parent (in host PID ns) stays as a signal relay; the
+        // child (PID 1 in new ns) continues to seccomp + exec.
+        #[cfg(seccomp_supported)]
+        let mut pidns_host_pid: Option<i32> = None;
+        if std::env::var("ARAPUCA_PID_NS").as_deref() == Ok("1") {
+            let pid_report_fd: Option<i32> = env_fd("ARAPUCA_PID_REPORT_FD", EnvFdRole::Pipe)
+                .unwrap_or_else(|e| {
+                    write_stderr(&format!("arapuca: {e}\n"));
+                    exit_now(1);
+                });
+            let dns_audit_fd: Option<i32> = env_fd("ARAPUCA_DNS_AUDIT_FD", EnvFdRole::Pipe)
+                .unwrap_or_else(|e| {
+                    write_stderr(&format!("arapuca: {e}\n"));
+                    exit_now(1);
+                });
+            let unotify_audit_fd: Option<i32> = env_fd("ARAPUCA_UNOTIFY_AUDIT_FD", EnvFdRole::Pipe)
+                .unwrap_or_else(|e| {
+                    write_stderr(&format!("arapuca: {e}\n"));
+                    exit_now(1);
+                });
+
+            if let Err(e) = crate::pidns::unshare_pidns() {
+                audit_layer(audit_fd, "PidNamespace", false, Some(&e.to_string()));
+                write_stderr(&format!("arapuca: pidns: {e}\n"));
+                exit_now(1);
+            }
+            audit_layer(audit_fd, "PidNamespace", true, None);
+
+            // Parent never returns; child continues to seccomp.
+            let (liveness_fd, _host_pid) = crate::pidns::fork_into_pidns(
+                audit_fd,
+                dns_audit_fd,
+                unotify_audit_fd,
+                pid_report_fd,
+            );
+            #[cfg(seccomp_supported)]
+            {
+                pidns_host_pid = Some(_host_pid);
+            }
+
+            // Child: re-set pdeathsig (fork clears it). The
+            // getppid() race check is skipped inside the PID
+            // namespace (getppid() returns 0 for cross-ns parent).
+            // SAFETY: prctl with PR_SET_PDEATHSIG is a simple setter.
+            let ret = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+            if ret != 0 {
+                write_stderr(&format!(
+                    "arapuca: pidns child pdeathsig: {}\n",
+                    std::io::Error::last_os_error()
+                ));
+                exit_now(1);
+            }
+            if let Some(fd) = liveness_fd {
+                crate::pidns::check_parent_liveness(fd);
+            }
+        }
+
+        #[cfg(seccomp_supported)]
+        {
+            let seccomp_profile = match std::env::var_os("ARAPUCA_SECCOMP_PROFILE").as_deref() {
+                Some(v) if v == std::ffi::OsStr::new("baseline") => crate::SeccompProfile::Baseline,
+                _ => crate::SeccompProfile::Strict,
+            };
+            // Block PR_SET_DUMPABLE(0) whenever ANY unotify feature is
+            // active, not only the connect policy: a non-dumpable
+            // target is invisible to the audit supervisor (silent
+            // skip, no record), and the policy case additionally
+            // turns it into an EACCES.
+            let block_dumpable_zero = unotify_config.is_some();
+            let deny_fs_metadata = std::env::var("ARAPUCA_DENY_FS_METADATA").as_deref() == Ok("1");
+            let restrict_socket_domains =
+                std::env::var("ARAPUCA_RESTRICT_SOCKET_DOMAINS").as_deref() == Ok("1");
+            // Cross-process resource control is blocked in BOTH
+            // tiers whenever the target shares the host PID
+            // namespace: the kernel-sent-signal vectors
+            // (prlimit64/setpriority/sched/ioprio) are seccomp-only
+            // and need neither Landlock nor its ABI. Inside a PID
+            // namespace host pids are unnameable, and the block would
+            // only stop in-sandbox child management.
+            let block_cross_process_rc = std::env::var("ARAPUCA_PID_NS").as_deref() != Ok("1");
+            // SysV IPC is blocked under Strict whenever the target
+            // shares the host IPC namespace; a namespace launch
+            // shape sets ARAPUCA_IPC_NS and the block is skipped so
+            // in-sandbox SysV keeps working there.
+            let block_sysvipc = std::env::var("ARAPUCA_IPC_NS").as_deref() != Ok("1");
+            if let Err(e) = crate::seccomp::apply(
+                &seccomp_profile,
+                deny_unix_sockets,
+                block_dumpable_zero,
+                deny_fs_metadata,
+                restrict_socket_domains,
+                block_cross_process_rc,
+                block_sysvipc,
+                // Launch shapes isolate the target's session/pgrp
+                // (setsid), so the PGRP selectors are safe there.
+                false,
+                // Raw/packet sockets are denied in the loopback-egress
+                // shape: they bypass connect()-mediation entirely.
+                unotify_config.as_ref().is_some_and(|c| c.deny_loopback),
+            ) {
+                audit_layer(audit_fd, "Seccomp", false, Some(&e.to_string()));
+                write_stderr(&format!("arapuca: seccomp: {e}\n"));
+                exit_now(1);
+            }
+            audit_layer(audit_fd, "Seccomp", true, None);
+        }
+        #[cfg(not(seccomp_supported))]
+        {
+            log::warn!("seccomp not available on this architecture — skipping");
+            // "skipped", not "applied": nothing was installed, and an
+            // audit consumer must not read this record as enforcement.
+            audit_layer_status(audit_fd, "Seccomp", "skipped", None);
+        }
+
+        // ── Install USER_NOTIF filter LAST + send listener FD ─────
+        // Must be after normal seccomp filters so USER_NOTIF is the
+        // most recently installed filter (required for CONTINUE flag).
+        // The supervisor (our parent) is up by construction — it
+        // forked us — so the handover starts here with no readiness
+        // poll: write [host_pid, listener_fd], wait for the ack,
+        // exec only after the supervisor holds the listener.
+        #[cfg(seccomp_supported)]
+        if let Some(sp_fd) = unotify_sp_fd {
+            if unotify_config.is_none() {
+                // The reverse of the fail-closed gate above: the
+                // launcher spawned a supervisor and handed us its
+                // socketpair end, but no unotify feature is
+                // configured — a launcher/wrapper mismatch. The
+                // supervisor is waiting on a handover this path
+                // would never send, and would kill the run at its
+                // deadline; fail now instead, like every other
+                // contract mismatch.
+                write_stderr(
+                    "arapuca: ARAPUCA_UNOTIFY_SP_FD is set but no unotify \
+                     feature is configured — launcher/wrapper mismatch\n",
+                );
+                // SAFETY: sp_fd is a validated descriptor.
+                unsafe {
+                    libc::close(sp_fd);
+                }
+                // 125 marks a policy-shape failure the launcher
+                // reports distinctly.
+                exit_now(125);
+            }
+            // Both enforced connect policies (UDS policy, loopback
+            // egress denial) carry the same weight below:
+            // arch-mismatched entries must die instead of bypassing
+            // the broker, and a filter that failed to install must
+            // refuse the launch rather than leave the deny silently
+            // off.
+            let policy_active = unotify_config
+                .as_ref()
+                .is_some_and(|c| c.enforce_unix_connect || c.deny_loopback);
+            if let Some(ref config) = unotify_config {
+                let syscalls = crate::unotify::target_syscalls(
+                    config.audit_file_access,
+                    config.audit_network,
+                    config.enforce_unix_connect,
+                    config.deny_loopback,
+                );
+                // The host PID is needed by the supervisor for
+                // pidfd_open(). In a PID namespace, getpid() returns
+                // the namespace-local PID (1), so we use the host PID
+                // piped from fork_into_pidns(). Outside a PID namespace,
+                // read_host_pid() reads /proc/self/stat — must happen
+                // BEFORE install_unotify_filter() because the filter
+                // intercepts openat and would deadlock.
+                let host_pid = pidns_host_pid.unwrap_or_else(crate::unotify::read_host_pid);
+                // Under an enforced connect policy, arch-mismatched
+                // entries (int 0x80 compat) must die instead of
+                // bypassing the broker.
+                let build = if config.enforce_unix_connect || config.deny_loopback {
+                    crate::unotify::build_unotify_bpf_kill_arch
+                } else {
+                    crate::unotify::build_unotify_bpf
+                };
+                match build(&syscalls).and_then(|bpf| crate::unotify::install_unotify_filter(&bpf))
+                {
+                    Ok(listener_fd) => {
+                        let mut msg = [0u8; 8];
+                        msg[..4].copy_from_slice(&host_pid.to_ne_bytes());
+                        msg[4..].copy_from_slice(&listener_fd.to_ne_bytes());
+                        if !crate::unotify::write_all_raw(sp_fd, &msg) {
+                            write_stderr(&format!(
+                                "arapuca: send unotify fd: {}\n",
+                                std::io::Error::last_os_error()
+                            ));
+                            exit_now(1);
+                        }
+                        // Wait for the supervisor to duplicate the
+                        // listener fd BEFORE exec: the fd is CLOEXEC,
+                        // so an exec that wins the race against the
+                        // dup orphans the filter (every intercepted
+                        // syscall would return ENOSYS).
+                        // A supervisor that exited and one that is merely
+                        // slow both mean "no ack", but only the first is
+                        // hopeless; report them apart.
+                        match crate::unotify::wait_fd_ack_outcome(sp_fd, 5000) {
+                            crate::unotify::AckOutcome::Acked => {}
+                            outcome => {
+                                let why = match outcome {
+                                    crate::unotify::AckOutcome::SupervisorGone => {
+                                        "exited before taking over the listener fd"
+                                    }
+                                    _ => "did not take over the listener fd within 5s",
+                                };
+                                // A supervisor that never took over
+                                // leaves the just-installed USER_NOTIF
+                                // filter orphaned: the wrapper's own
+                                // execve would then block forever in
+                                // seccomp_do_user_notification with no
+                                // listener to answer — a silent hang of
+                                // the whole launch. Fail closed in every
+                                // mode: the audit features are lost
+                                // either way, and a hang is strictly
+                                // worse than a diagnosable exit.
+                                write_stderr(&format!("arapuca: unotify supervisor {why}\n"));
+                                write_stderr(
+                                    "arapuca: refusing to continue with an \
+                                     orphaned syscall filter\n",
+                                );
+                                // 125 marks a policy-shape failure the
+                                // launcher reports distinctly.
+                                // SAFETY: sp_fd is a validated descriptor.
+                                unsafe {
+                                    libc::close(sp_fd);
+                                }
+                                exit_now(125);
+                            }
+                        }
+                        // Keep listener_fd open — supervisor duplicated
+                        // it above. CLOEXEC ensures it closes on exec.
+                        // SAFETY: sp_fd is a validated descriptor.
+                        unsafe { libc::close(sp_fd) };
+                    }
+                    Err(e) => {
+                        if policy_active {
+                            write_stderr(&format!("arapuca: unotify filter: {e}\n"));
+                            write_stderr(
+                                "arapuca: refusing to run without the enforced \
+                                 connect policies (unix socket connect policy, \
+                                 loopback egress denial)\n",
+                            );
+                            // 125 marks a policy-shape failure the
+                            // launcher reports distinctly.
+                            // SAFETY: sp_fd is a validated descriptor.
+                            unsafe {
+                                libc::close(sp_fd);
+                            }
+                            exit_now(125);
+                        }
+                        write_stderr(&format!("arapuca: unotify filter: {e}\n"));
+                        // SAFETY: sp_fd is a validated descriptor.
+                        unsafe { libc::close(sp_fd) };
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Resource limits from env vars (Unix only).
+    #[cfg(unix)]
+    if let Err(e) = crate::rlimit::apply_from_env() {
+        audit_layer(audit_fd, "Rlimit", false, Some(&e.to_string()));
+        write_stderr(&format!("arapuca: rlimit: {e}\n"));
+        exit_now(1);
+    }
+    #[cfg(unix)]
+    audit_layer(audit_fd, "Rlimit", true, None);
+
+    // Close audit FDs before exec — the target command must not inherit
+    // them, and the parent's pipe readers block on read() until all
+    // write-end holders close the FD. The DNS and unotify audit
+    // descriptors are re-read through env_fd rather than raw-parsed: a
+    // set-but-invalid value is a launcher/wrapper contract break and
+    // must fail the launch instead of aiming close() at an arbitrary
+    // descriptor (including stdio).
+    #[cfg(unix)]
+    {
+        if let Some(fd) = audit_fd {
+            // SAFETY: fd came from env_fd validation.
+            unsafe { libc::close(fd) };
+        }
+        for name in ["ARAPUCA_DNS_AUDIT_FD", "ARAPUCA_UNOTIFY_AUDIT_FD"] {
+            let fd = env_fd(name, EnvFdRole::Pipe).unwrap_or_else(|e| {
+                write_stderr(&format!("arapuca: {e}\n"));
+                exit_now(1);
+            });
+            if let Some(fd) = fd {
+                // SAFETY: fd came from env_fd validation.
+                unsafe { libc::close(fd) };
+            }
+        }
+    }
+
+    // Strip ARAPUCA_* env vars so the agent can't inspect its own
+    // sandbox configuration. Non-ARAPUCA env vars (e.g., agent-facing
+    // proxy socket config) are preserved. Environment strings cannot
+    // contain interior NUL bytes, so the CString conversions below
+    // only fail for a hand-rolled launcher; fail closed there too.
+    let env: Vec<(CString, CString)> = std::env::vars()
+        .filter(|(k, _)| !k.starts_with("ARAPUCA_"))
+        .map(|(k, v)| {
+            let k = CString::new(k).unwrap_or_else(|_| {
+                write_stderr("arapuca: null byte in env key\n");
+                exit_now(1);
+            });
+            let v = CString::new(v).unwrap_or_else(|_| {
+                write_stderr("arapuca: null byte in env value\n");
+                exit_now(1);
+            });
+            (k, v)
+        })
+        .collect();
+
+    // Build the exec arguments.
+    let c_cmd = CString::new(cmd.as_str()).unwrap_or_else(|_| {
+        write_stderr(&format!("arapuca: invalid command: {cmd}\n"));
+        exit_now(1);
+    });
+
+    let c_args: Vec<CString> = cmd_args
+        .iter()
+        .map(|a| {
+            CString::new(a.as_str()).unwrap_or_else(|_| {
+                write_stderr(&format!(
+                    "arapuca: invalid argument (contains null byte): {a}\n"
+                ));
+                exit_now(1);
+            })
+        })
+        .collect();
+
+    // Exec the target command (Unix: replaces process, Windows: spawn-and-wait).
+    #[cfg(unix)]
+    {
+        // SAFETY: All CStrings are valid, null-terminated, and live until
+        // execve replaces the process image.
+        unsafe {
+            let argv: Vec<*const libc::c_char> = c_args
+                .iter()
+                .map(|a| a.as_ptr())
+                .chain(std::iter::once(std::ptr::null()))
+                .collect();
+
+            let envp: Vec<*const libc::c_char> = env
+                .iter()
+                .map(|(k, v)| {
+                    // Leak a "key=value" CString for the envp array.
+                    // This is fine because execve replaces the process.
+                    let kv = format!("{}={}", k.to_string_lossy(), v.to_string_lossy());
+                    CString::new(kv)
+                        .unwrap_or_else(|_| {
+                            write_stderr(&format!(
+                                "arapuca: invalid env var (contains null byte): key={}\n",
+                                k.to_string_lossy()
+                            ));
+                            exit_now(1);
+                        })
+                        .into_raw() as *const libc::c_char
+                })
+                .chain(std::iter::once(std::ptr::null()))
+                .collect();
+
+            // Scrub root-derived capabilities (SECBIT_NOROOT): the
+            // target must be capless in the user namespace, or a
+            // cap-bearing target can bypass PR_SET_DUMPABLE and Yama
+            // on every same-namespace process — including the
+            // unotify supervisor.
+            #[cfg(target_os = "linux")]
+            if let Err(e) = scrub_capabilities_for_exec() {
+                write_stderr(&format!("arapuca: {e}\n"));
+                exit_now(1);
+            }
+
+            // Nothing but the caller's extra_fds may cross into the
+            // target. Hard-close everything else; the internal pipes were
+            // closed above and the audit/pid-report/pinned descriptors are
+            // deliberate exceptions handled before this point.
+            #[cfg(target_os = "linux")]
+            {
+                let keep_end = TARGET_FD_BASE + target_fds;
+                if let Err(e) = sweep_inherited_fds(keep_end, true, fd_nofile_bound) {
+                    write_stderr(&format!("arapuca: fd sweep before exec: {e}\n"));
+                    exit_now(1);
+                }
+            }
+
+            // Restore the default SIGPIPE disposition before the
+            // target exec: every Rust image in the launch chain sets
+            // it to SIG_IGN at startup (std init), ignored
+            // dispositions survive execve, and nothing else restores
+            // it — so without this the binary-shape target runs with
+            // SIGPIPE ignored, `yes | head` shapes see EPIPE errors
+            // instead of the conventional signal death, and the two
+            // entry shapes differ (a Go selfexec wrapper delivers
+            // the default here). The wrapper's own writes are done
+            // by now: the audit pipes and the socketpair end are
+            // closed above.
+            //
+            // SAFETY (enclosing block): signal disposition change on
+            // self; execve with valid argv/envp arrays.
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+
+            libc::execve(c_cmd.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            write_stderr(&format!(
+                "arapuca: exec {}: {}\n",
+                cmd,
+                std::io::Error::last_os_error()
+            ));
+            exit_now(1);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (c_cmd, c_args, env);
+        write_stderr("arapuca: binary not yet supported on this platform\n");
+        exit_now(1);
+    }
+}
+
+/// Read colon-separated paths from an env var, failing closed on a
+/// value that is not valid UTF-8: a policy transport the path layer
+/// cannot parse must not silently degrade to an empty grant list.
+#[cfg(target_os = "linux")]
+fn env_paths_strict(name: &str) -> Vec<PathBuf> {
+    match std::env::var_os(name) {
+        Some(v) => match v.to_str() {
+            Some(s) => crate::env::parse_paths(s),
+            None => {
+                write_stderr(&format!("arapuca: {name} is not valid UTF-8\n"));
+                exit_now(1);
+            }
+        },
+        None => Vec::new(),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

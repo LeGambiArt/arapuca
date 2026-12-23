@@ -1131,3 +1131,125 @@ fn direct_apply_listener_flag_keeps_requested_tier() {
         "direct apply with allow_network_listeners must keep Strict's AF_INET block"
     );
 }
+
+// ─── Loopback convergence (unified setup sequence) ────────────
+
+/// A selfexec-shape launch with the listener capability granted must
+/// bring the namespace's loopback up. The unified setup sequence runs
+/// the same ARAPUCA_ALLOW_NETWORK_LISTENERS → loopback_up() step the
+/// binary path runs; the trampoline used to leave loopback down
+/// unless a bridge shape happened to raise it, so a listener grant
+/// was unusable in exactly the launches that asked for it.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", seccomp_supported))]
+fn selfexec_listener_grant_brings_loopback_up() {
+    if !Command::new("unshare")
+        .args(["--user", "--map-root-user", "--net", "--", "/bin/true"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: user/network namespaces unavailable");
+        return;
+    }
+    if !Command::new("python3")
+        .arg("-c")
+        .arg("pass")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: requires python3");
+        return;
+    }
+    // Note: /sys/class/net reflects the sysfs mount's (outer)
+    // namespace, not the new one, so the probe measures usability
+    // directly — a connect to 127.0.0.1 fails with ENETUNREACH while
+    // loopback is down, bind alone would not.
+    let probe = "import socket\n\
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+s.bind(('127.0.0.1', 0))\n\
+s.listen(1)\n\
+port = s.getsockname()[1]\n\
+socket.create_connection(('127.0.0.1', port), timeout=5)\n\
+print('LOOPBACK_UP_OK')\n";
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new("unshare");
+    command
+        .args(["--user", "--map-root-user", "--net", "--"])
+        .arg(&exe)
+        .args(["--", "/usr/bin/python3", "-c", probe])
+        .env("ARAPUCA_WRAPPER", "1")
+        // Direct wrapper invocation: declare that no caller extra_fds cross.
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_ALLOW_EXEC", "1")
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc")
+        .env("ARAPUCA_SECCOMP_PROFILE", "baseline")
+        .env("ARAPUCA_ALLOW_NETWORK_LISTENERS", "1");
+    let _pin = pin_wrapper(&mut command, &exe);
+    let (status, stdout, stderr) = run_bounded(command, std::time::Duration::from_secs(30));
+    assert!(
+        status.map(|c| c == 0).unwrap_or(false),
+        "listener-grant selfexec launch must raise loopback: \
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("LOOPBACK_UP_OK"), "{stdout}");
+}
+
+/// Negative control: without the listener grant, loopback stays down.
+/// The bring-up is tied to the capability, not to the namespace.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", seccomp_supported))]
+fn selfexec_launch_without_listener_grant_keeps_loopback_down() {
+    if !Command::new("unshare")
+        .args(["--user", "--map-root-user", "--net", "--", "/bin/true"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: user/network namespaces unavailable");
+        return;
+    }
+    if !Command::new("python3")
+        .arg("-c")
+        .arg("pass")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: requires python3");
+        return;
+    }
+    // Single-statement try/except arms: the Rust string line
+    // continuation strips the next line's indentation, so the probe
+    // cannot carry indented blocks.
+    let probe = "import socket, errno\n\
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+s.bind(('127.0.0.1', 0)); s.listen(1)\n\
+port = s.getsockname()[1]\n\
+try: socket.create_connection(('127.0.0.1', port), timeout=5)\n\
+except OSError as e: assert e.errno in (errno.ENETUNREACH, errno.ENETDOWN), e\n\
+else: raise SystemExit('loopback unexpectedly usable')\n\
+print('LOOPBACK_DOWN_OK')\n";
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new("unshare");
+    command
+        .args(["--user", "--map-root-user", "--net", "--"])
+        .arg(&exe)
+        .args(["--", "/usr/bin/python3", "-c", probe])
+        .env("ARAPUCA_WRAPPER", "1")
+        // Direct wrapper invocation: declare that no caller extra_fds cross.
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_ALLOW_EXEC", "1")
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc")
+        .env("ARAPUCA_SECCOMP_PROFILE", "baseline");
+    let _pin = pin_wrapper(&mut command, &exe);
+    let (status, stdout, stderr) = run_bounded(command, std::time::Duration::from_secs(30));
+    assert!(
+        status.map(|c| c == 0).unwrap_or(false),
+        "no-grant selfexec launch must succeed: \
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("LOOPBACK_DOWN_OK"), "{stdout}");
+}
