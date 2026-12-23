@@ -34,6 +34,56 @@ be bypassed from userspace.
   auditing via seccomp user notification (`SECCOMP_RET_USER_NOTIF`),
   emitting structured NDJSON events for file access, process spawn,
   and network connections
+- **Loopback egress denial** — a `--seccomp baseline` launch that
+  shares the host network (no namespace) has no isolation for
+  loopback: loopback inside the sandbox IS the host's loopback, and
+  an allowed connect reaches every local service, the host's sshd
+  included. The unotify connect broker (the same one behind the
+  Unix-socket connect policy) denies connect() to 127.0.0.0/8, ::1,
+  and their IPv4-mapped spellings, mirroring the macOS Seatbelt
+  deny. When the broker cannot run (kernel < 5.9, ptrace
+  restrictions) the launch degrades loudly — a stderr warning plus
+  an audit skip record — instead of failing. `--allow-proxy-env`
+  carves the caller's proxy endpoint back out of the deny: a
+  deliberate trust grant, since the payload can reach whatever
+  listens on that host:port (on macOS the carve is matcher-wide:
+  a non-loopback proxy literal re-opens that port for loopback and
+  the host's own addresses, because the Seatbelt filters accept
+  only "localhost" or "*" as the host part). The deny covers
+  connect() (TCP and any connected UDP socket) and denies
+  MSG_FASTOPEN sends with EOPNOTSUPP — a fastopen send is a full
+  TCP connect with no connect(2), and clients fall back to a
+  regular connect() (RFC 7413). A datagram sendto() to a loopback
+  UDP service is not intercepted in this shape — only
+  `--audit-network` observes those
+
+  Known residuals, documented rather than silent:
+  - macOS: exactly one sockaddr shape slips past the Seatbelt
+    "localhost" matcher — an AF_INET6 connect to the v4-mapped
+    UNSPECIFIED address, `::ffff:0.0.0.0`, which the kernel routes
+    to loopback. Mapped loopback addresses (`::ffff:127.0.0.1`)
+    ARE denied: the matcher normalizes them (pinned by a test).
+    No SBPL form can deny the one residual spelling — the filters
+    accept only "localhost" or "*" as the host part, and both
+    matchers miss it. Secondary 127/8 addresses are likewise
+    unpinned.
+  - Linux: raw sockets bypass connect()-mediation entirely, so the
+    deny closes them twice. The wrapper empties its capability
+    sets at the exec boundary: under no-new-privs the kernel
+    intersects the file-capability grant with the old permitted
+    set, and an empty set yields a capless payload — a
+    `setcap cap_net_raw=ep` binary execs without the capability.
+    And in the deny shape itself, argument-filtered seccomp EPERMs
+    socket(AF_INET/AF_INET6, SOCK_RAW) and AF_PACKET outright —
+    datagram sockets (ping) keep working.
+  - Linux shapes that opt out of the Unix-socket connect policy
+    (`--allow-unix-socket-connect`, `--no-unix-sockets`) still run
+    the broker for the deny, and never CONTINUE an intercepted
+    connect (a CONTINUE re-executes against the live fd table,
+    which a racing target can weaponize): AF_UNIX connects are
+    broker-dialed — SO_PEERCRED reports the supervisor's pid — and
+    connects in unsupported families (AF_NETLINK, ...) fail with
+    EACCES.
 - **PID namespace** isolation — `CLONE_NEWPID` prevents the sandboxed
   process from seeing or signaling host processes. Automatic when
   network namespace is active; opt out with `--no-pid-ns`
@@ -65,7 +115,17 @@ be bypassed from userspace.
   allows for filesystem, exec, and Unix domain sockets. Three network
   modes: allowed (baseline), proxy-only (when a CONNECT proxy is
   configured — blocks all TCP, allows only UDS to proxy), and denied
-  (strict). Additional exact Mach service lookups are explicit opt-ins.
+  (strict). In the baseline mode, loopback egress is denied (a
+  Seatbelt deny after the TCP allow): there is no network namespace
+  on macOS, so loopback inside the sandbox IS the host's loopback,
+  and an allowed connect would reach every local service. On current
+  macOS the deny also covers the host's own interface addresses —
+  older systems may resolve the matcher more narrowly, so the
+  loopback behavior is what the test suite pins. `--allow-network-
+  listeners` deliberately re-opens loopback for trusted programs;
+  `--allow-proxy-env` carves the caller's proxy endpoint back out of
+  the deny (a trust grant: the payload can reach whatever listens
+  there). Additional exact Mach service lookups are explicit opt-ins.
 - **Path validation** — strict character allowlist prevents Seatbelt
   profile injection attacks
 - **Memory monitor** — best-effort RSS polling (500ms) with SIGKILL
@@ -211,6 +271,7 @@ arapuca run \
 | `--unix-socket-deny-root PATH` | Add a deny root for the unix socket policy (Linux) |
 | `--allow-unix-socket-connect` | Disable the unix socket connect policy entirely |
 | `--allow-network-listeners` | Allow TCP bind/inbound; on Linux confines listeners to an isolated network namespace. On macOS, Seatbelt cannot reliably confine listeners to loopback, so use only with trusted programs. |
+| `--allow-proxy-env` | Forward HTTP(S)_PROXY/ALL_PROXY/NO_PROXY from the caller's env. A loopback or host-address proxy endpoint is a trust grant: the payload can reach whatever listens there (both platforms carve it out of the baseline loopback deny). |
 | `--seccomp MODE` | Seccomp profile: `strict` (default) or `baseline` |
 | `--audit-files` | Emit file access and process spawn audit events (Linux) |
 | `--audit-network` | Emit network connection audit events (Linux) |
