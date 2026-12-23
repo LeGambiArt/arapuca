@@ -24,8 +24,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static USE_SELFEXEC: AtomicBool = AtomicBool::new(false);
 
+/// Enable selfexec mode: the consumer binary acts as its own
+/// trampoline.
+///
+/// Linux-only by construction: the trampoline does not exist on the
+/// other platforms, so a "selfexec launch" there execs the
+/// consumer's own main unsandboxed. Off Linux this call is a no-op
+/// (the FFI entry reports the refusal through the error channel) and
+/// launches keep resolving the wrapper binary, falling back to the
+/// loud wrapperless shape when none is acceptable.
 pub fn enable_selfexec_mode() {
+    #[cfg(target_os = "linux")]
     USE_SELFEXEC.store(true, Ordering::Release);
+    #[cfg(not(target_os = "linux"))]
+    log::warn!("selfexec mode requires Linux; the request is ignored here");
 }
 
 pub fn selfexec_enabled() -> bool {
@@ -802,9 +814,20 @@ fn env_paths_os(name: &str) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn enable_then_enabled() {
         enable_selfexec_mode();
         assert!(selfexec_enabled());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn enable_is_a_noop_off_linux() {
+        // There is no trampoline off Linux: enabling must not
+        // engage the mode (a selfexec-shaped launch would exec the
+        // consumer's own main unsandboxed).
+        enable_selfexec_mode();
+        assert!(!selfexec_enabled());
     }
 }

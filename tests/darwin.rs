@@ -1051,3 +1051,35 @@ fn baseline_network_blocks_mapped_loopback() {
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+/// Selfexec mode is Linux-only: enabling it here must be a no-op
+/// that leaves the mode off, says so through the error channel, and
+/// leaves wrapper resolution unchanged — the alternative is a
+/// "selfexec launch" that execs the consumer's own main unsandboxed
+/// (there is no trampoline on this platform).
+#[test]
+fn selfexec_enable_is_a_linux_only_noop() {
+    arapuca::ffi::arapuca_enable_selfexec_mode();
+    assert!(
+        !arapuca::selfexec::selfexec_enabled(),
+        "selfexec mode must not engage off Linux"
+    );
+    let err = arapuca::ffi::arapuca_last_error();
+    assert!(
+        !err.is_null(),
+        "the refusal must be visible through the error channel"
+    );
+    let msg = unsafe { std::ffi::CStr::from_ptr(err) }.to_str().unwrap();
+    assert!(
+        msg.contains("Linux"),
+        "the error must name the platform requirement: {msg}"
+    );
+    // Resolution keeps its normal shape: the wrapper is still the
+    // arapuca binary, never this test binary.
+    let wrapper = arapuca::env::wrapper_path().expect("wrapper must resolve");
+    assert_ne!(
+        wrapper,
+        std::env::current_exe().unwrap(),
+        "wrapper resolution must not switch to current_exe off Linux"
+    );
+}
