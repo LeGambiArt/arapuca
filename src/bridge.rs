@@ -1124,8 +1124,12 @@ fn dns_serve(udp: std::net::UdpSocket, audit_fd: RawFd) {
 /// The leading `.` is stored internally — CLI `*.googleapis.com:443`
 /// is converted to `.googleapis.com` + port 443.
 ///
-/// Construct via [`AllowedHost::new`] to enforce invariants
-/// (lowercase, valid hostname chars, port > 0).
+/// [`AllowedHost::new`] normalizes the host to ASCII-lowercase;
+/// nothing else. Entry points that accept caller text (the CLI's
+/// --allow-host parser and the FFI config setter) validate through
+/// [`validate_hostname`] first, so a rule that reaches the bridge
+/// either matches or does not by its shape alone — a malformed host
+/// can never silently no-op.
 #[derive(Debug, Clone)]
 pub struct AllowedHost {
     pub(crate) host: String,
@@ -1139,7 +1143,9 @@ impl AllowedHost {
     /// callers cannot construct a rule that silently fails to match
     /// (`parse_connect_request` lowercases the request host before
     /// matching). Use a leading `.` for suffix matching (e.g.,
-    /// `.googleapis.com`). `port` must be 1-65535.
+    /// `.googleapis.com`). `port` must be 1-65535; validation of
+    /// caller-supplied text is the entry point's job — see
+    /// [`validate_hostname`].
     pub fn new(host: String, port: u16) -> Self {
         Self {
             host: host.to_ascii_lowercase(),
@@ -1161,6 +1167,32 @@ impl AllowedHost {
             self.host == host
         }
     }
+}
+
+/// Validate a caller-supplied allowed-host name.
+///
+/// Shared by the CLI parser and the FFI config setter so both accept
+/// exactly the same shapes: 1-253 bytes of ASCII letters, digits,
+/// hyphens, and dots, with no leading/trailing dot and no empty
+/// label. A leading `.` (suffix-match form) or a wildcard already
+/// stripped to it is accepted as a whole.
+pub fn validate_hostname(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err(format!("invalid allowed-host name: {host:?}"));
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    {
+        return Err(format!("invalid characters in allowed-host name: {host:?}"));
+    }
+    // A leading dot is the suffix-match form; an interior empty label
+    // ("..") or a trailing dot is malformed.
+    let body = host.strip_prefix('.').unwrap_or(host);
+    if body.starts_with('.') || body.ends_with('.') || body.contains("..") {
+        return Err(format!("invalid allowed-host name: {host:?}"));
+    }
+    Ok(())
 }
 
 const MAX_CONNECT_REQUEST: usize = 2048;
@@ -2249,6 +2281,27 @@ pub fn cleanup_connect_proxy(
 
 #[cfg(test)]
 mod tests {
+    use super::validate_hostname;
+
+    #[test]
+    fn validate_hostname_accepts_plain_and_suffix_forms() {
+        assert!(validate_hostname("example.com").is_ok());
+        assert!(validate_hostname("sub.example.com").is_ok());
+        assert!(validate_hostname("localhost").is_ok());
+        assert!(validate_hostname(".example.com").is_ok());
+        assert!(validate_hostname("a-b.io").is_ok());
+    }
+
+    #[test]
+    fn validate_hostname_rejects_malformed() {
+        assert!(validate_hostname("").is_err());
+        assert!(validate_hostname("ex ample.com").is_err());
+        assert!(validate_hostname("example.com.").is_err());
+        assert!(validate_hostname("..example.com").is_err());
+        assert!(validate_hostname("example..com").is_err());
+        assert!(validate_hostname(&"x".repeat(254)).is_err());
+    }
+
     use super::*;
 
     #[cfg(seccomp_supported)]

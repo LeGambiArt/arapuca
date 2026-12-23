@@ -870,10 +870,14 @@ pub unsafe extern "C" fn arapuca_config_add_allowed_host(
         set_error("allowed host port must be 1-65535");
         return -1;
     }
-    inner.allowed_hosts.push(crate::bridge::AllowedHost::new(
-        host_str.to_ascii_lowercase(),
-        port,
-    ));
+    let host = host_str.to_ascii_lowercase();
+    if let Err(e) = crate::bridge::validate_hostname(&host) {
+        set_error(&e);
+        return -1;
+    }
+    inner
+        .allowed_hosts
+        .push(crate::bridge::AllowedHost::new(host, port));
     0
 }
 
@@ -1274,10 +1278,16 @@ pub unsafe extern "C" fn arapuca_process_resource_stats(
 /// `proc` must be a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arapuca_process_oom_count(proc_: *const ArapucaProcess) -> u32 {
+    clear_error();
     let Some(proc_) = (unsafe { proc_.as_ref() }) else {
+        set_error("process pointer is null");
         return 0;
     };
-    proc_.inner.as_ref().map_or(0, |p| p.oom_count())
+    let Some(process) = proc_.inner.as_ref() else {
+        set_error("process has already been freed");
+        return 0;
+    };
+    process.oom_count()
 }
 
 /// Clean up the sandbox temp directory, cgroup, and free the process handle.
@@ -1858,9 +1868,13 @@ pub extern "C" fn arapuca_enable_selfexec_mode() {
 /// `path` must be a valid null-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arapuca_disk_usage_mb(path: *const c_char) -> u64 {
+    clear_error();
     let path = match unsafe { validate_cstr(path) } {
         Ok(s) => s,
-        Err(_) => return 0,
+        Err(msg) => {
+            set_error(&msg);
+            return 0;
+        }
     };
     crate::diskquota::usage_mb(std::path::Path::new(&path))
 }
