@@ -457,7 +457,11 @@ pub fn fork_bridge(
     // SAFETY: getpid is always safe.
     let parent_pid = unsafe { libc::getpid() };
 
-    // SAFETY: single-threaded at this point, fork is safe.
+    // SAFETY: fork — under selfexec this image re-runs the consumer's
+    // constructors, which may have spawned threads, and the child
+    // below allocates (the keep-set vec, the fd sweep): not
+    // async-signal-safe in a multithreaded parent. Pre-forking the
+    // child's setup is tracked follow-up work.
     let child_pid = unsafe { libc::fork() };
     if child_pid < 0 {
         return Err(crate::Error::Syscall {
@@ -1936,7 +1940,11 @@ pub fn fork_connect_proxy(
     let hosts = allowed_hosts.to_vec();
     let listener_fd = listener.as_raw_fd();
 
-    // SAFETY: single-threaded at this point (must be called before sandbox.launch).
+    // SAFETY: fork — the launcher may already be multithreaded (an FFI
+    // consumer can call launch from a runtime thread), and the child
+    // below mutates the environment, resolves host names and
+    // allocates: not async-signal-safe. Pre-forking the child's setup
+    // is tracked follow-up work.
     let child_pid = unsafe { libc::fork() };
 
     if child_pid < 0 {
@@ -2073,7 +2081,10 @@ pub fn fork_connect_proxy(
         // no effect. Without a bound, attacker-controlled slow DNS can
         // hold every one of MAX_CONNECTIONS relay slots for the
         // system default timeout (~25-30s with retries).
-        // SAFETY: single-threaded fork child before any thread start.
+        // SAFETY: set_var in a fork child — the child has no other
+        // threads, but a multithreaded parent may have been mutating
+        // the environment or holding libc locks at the fork instant;
+        // setting this before the fork is tracked follow-up work.
         unsafe { std::env::set_var("RES_OPTIONS", "timeout:5 attempts:1") };
 
         // Pre-initialize NSS before seccomp — forces dlopen of all
