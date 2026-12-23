@@ -860,3 +860,146 @@ fn wrapper_resolution_via_path_and_wrapperless_loudness() {
     }
     let _ = std::fs::remove_dir_all(&work);
 }
+
+// ─── Loopback escape regression ────────────────────────────────
+
+fn arapuca_bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_arapuca"))
+}
+
+/// The baseline network shape must not let a sandboxed payload reach
+/// loopback services. On macOS there is no network namespace: loopback
+/// inside the sandbox IS the host's loopback, so an allowed connection
+/// to 127.0.0.1 exposes every local service — the host's sshd included
+/// — to the payload, and an authenticated connection there is a full
+/// unsandboxed shell. Strict mode already blocks all network via
+/// deny-default; the baseline allow must not cover loopback.
+#[test]
+fn baseline_network_blocks_loopback() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().unwrap().port();
+
+    for (label, extra_args) in [
+        ("strict", Vec::<&str>::new()),
+        ("baseline", vec!["--seccomp", "baseline"]),
+    ] {
+        let output = std::process::Command::new(arapuca_bin_path())
+            .arg("run")
+            .args(&extra_args)
+            .arg("--")
+            .arg("/usr/bin/nc")
+            .args(["-vz", "127.0.0.1", &port.to_string()])
+            .output()
+            .expect("spawn arapuca run");
+        assert!(
+            !output.status.success(),
+            "{label}: a sandboxed payload must not connect to a loopback \
+             listener (host services are behind it); stdout: {} stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+/// The same hole over IPv6 loopback (::1).
+#[test]
+fn baseline_network_blocks_loopback_v6() {
+    let listener = std::net::TcpListener::bind("[::1]:0").expect("bind v6 loopback listener");
+    let port = listener.local_addr().unwrap().port();
+    let output = std::process::Command::new(arapuca_bin_path())
+        .args(["run", "--seccomp", "baseline", "--"])
+        .arg("/usr/bin/nc")
+        .args(["-vz", "::1", &port.to_string()])
+        .output()
+        .expect("spawn arapuca run");
+    assert!(
+        !output.status.success(),
+        "baseline: a sandboxed payload must not connect to the IPv6 \
+         loopback listener; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// The unspecified-address spelling of loopback on macOS: the kernel
+/// maps a connect aimed at 0.0.0.0 to loopback, and Seatbelt's
+/// "localhost" deny covers it — pinned here so a future matcher
+/// change cannot silently reopen every loopback service.
+#[test]
+fn baseline_network_blocks_unspecified_address() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().unwrap().port();
+
+    let output = std::process::Command::new(arapuca_bin_path())
+        .args(["run", "--seccomp", "baseline", "--"])
+        .arg("/usr/bin/nc")
+        .args(["-vz", "0.0.0.0", &port.to_string()])
+        .output()
+        .expect("spawn arapuca run");
+    assert!(
+        !output.status.success(),
+        "baseline: a connect aimed at the unspecified address must not \
+         reach a loopback listener; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// KNOWN RESIDUAL, pinned: the v4-mapped-unspecified spelling of
+/// loopback bypasses the Seatbelt "localhost" matcher. A connect
+/// aimed at `::ffff:0.0.0.0` reaches 127.0.0.1-bound and dual-stack
+/// listeners from a baseline sandbox (verified live on macOS 27.3),
+/// while `::ffff:127.0.0.1` and `0.0.0.0` stay denied. No SBPL form
+/// closes it: the ip/tcp filters accept only "localhost" or "*" as
+/// the host part, and neither matcher covers the mapped-unspecified
+/// spelling. This test PINS the residual so it stays documented
+/// rather than silent — when a future macOS/Seatbelt change closes
+/// it, this test fails and the deny can be tightened.
+#[test]
+fn baseline_network_mapped_unspecified_residual_is_pinned() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().unwrap().port();
+
+    let output = std::process::Command::new(arapuca_bin_path())
+        .args(["run", "--seccomp", "baseline", "--"])
+        .arg("/usr/bin/nc")
+        .args(["-vz", "-G", "3", "::ffff:0.0.0.0", &port.to_string()])
+        .output()
+        .expect("spawn arapuca run");
+    assert!(
+        output.status.success(),
+        "the mapped-unspecified bypass is a PINNED residual: this \\
+         failing means a macOS/Seatbelt change closed it — tighten \\
+         the deny (and the README residual note) instead of \\
+         updating this assertion; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// The Seatbelt "localhost" matcher NORMALIZES v4-mapped loopback
+/// addresses: ::ffff:127.0.0.1 is denied like 127.0.0.1. That
+/// normalization is undocumented Apple behavior and the fragile half
+/// of the matcher contract — pinned here so a macOS change that
+/// drops it fails loudly instead of silently reopening loopback.
+/// (The mapped-UNSPECIFIED spelling ::ffff:0.0.0.0 is a different,
+/// documented residual — see the pinned-residual test.)
+#[test]
+fn baseline_network_blocks_mapped_loopback() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().unwrap().port();
+
+    let output = std::process::Command::new(arapuca_bin_path())
+        .args(["run", "--seccomp", "baseline", "--"])
+        .arg("/usr/bin/nc")
+        .args(["-vz", "-G", "3", "::ffff:127.0.0.1", &port.to_string()])
+        .output()
+        .expect("spawn arapuca run");
+    assert!(
+        !output.status.success(),
+        "baseline: the mapped loopback spelling must stay denied by the \
+         localhost matcher; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

@@ -337,6 +337,27 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
             .unwrap();
         }
         writeln!(profile, "(allow network-outbound (remote tcp))").unwrap();
+        // Loopback is the HOST's loopback on darwin (no network
+        // namespace), so the TCP allow above would expose every local
+        // service — the host's sshd included — to the payload, and an
+        // authenticated connection there is a full unsandboxed shell.
+        // "localhost" matches the loopback range (127.0.0.1 and
+        // ::1 are pinned by tests) and, on current macOS (observed on
+        // 27), the host's own interface addresses as well — a connect
+        // aimed at the host's LAN address is denied too. Older systems
+        // may resolve "localhost" more narrowly, so the loopback pins
+        // are the behavior the test suite guarantees. Seatbelt applies
+        // the LAST matching rule, so the deny must come after the
+        // allow. The listeners opt-in deliberately re-opens loopback
+        // for trusted programs (its own allow lands later in the
+        // profile).
+        if !data.allow_network_listeners {
+            writeln!(
+                profile,
+                "(deny network-outbound (remote ip \"localhost:*\"))"
+            )
+            .unwrap();
+        }
         // mDNSResponder — DNS resolution on macOS goes through this socket.
         writeln!(
             profile,
