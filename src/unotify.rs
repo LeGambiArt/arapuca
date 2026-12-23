@@ -765,6 +765,29 @@ fn handle_audit_syscall(
                         }
                     }
                     block = true;
+                } else {
+                    // Non-blocking destinations are still auditable
+                    // when they are AF_UNIX: batched datagram sends to
+                    // pathname sockets must not be invisible to
+                    // --audit-network just because they do not block.
+                    let msg_name = read_u64(mem, msghdr_addr);
+                    let msg_namelen = read_u32(mem, msghdr_addr + 8);
+                    if let (Some(addr), Some(len)) = (msg_name, msg_namelen) {
+                        if addr != 0 && len > 0 {
+                            if let SockaddrResult::Unix(UnixSockaddr::Path(p)) =
+                                read_sockaddr(mem, addr, len as u64)
+                            {
+                                write_audit_line(
+                                    audit_fd,
+                                    dropped,
+                                    &format!(
+                                        "{{\"type\":\"unix_socket_send\",\"pid\":{pid},\"path\":\"{}\",\"syscall\":\"sendmmsg\"}}",
+                                        escape_for_audit(&p),
+                                    ),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             if block && config.enforce_network {
@@ -821,10 +844,33 @@ fn handle_connect(
                 }
             }
         }
-        SockaddrResult::Unix(_) => {
+        SockaddrResult::Unix(addr) => {
             // AF_UNIX — audit-only mode does not enforce Unix socket
-            // connects; allow through (the connect broker handles
-            // these when the UDS policy is active).
+            // sends; allow through (the connect broker handles
+            // connect() when the UDS policy is active). Under
+            // --audit-network the destination is recorded: datagram
+            // sends to pathname sockets (journald, /dev/log, session
+            // busses) would otherwise be invisible to the audit
+            // trail even though the syscall was intercepted. Sends
+            // on an already-connected socket (sendto with a NULL
+            // destination, handled before this call) carry no
+            // address in the notification and stay unaudited — a
+            // documented scope limit of the intercept.
+            let path = match &addr {
+                UnixSockaddr::Path(p) => Some(p.clone()),
+                UnixSockaddr::Abstract(name) => Some(format!("@{}", String::from_utf8_lossy(name))),
+                UnixSockaddr::Unnamed | UnixSockaddr::Unterminated => None,
+            };
+            if let Some(path) = path {
+                write_audit_line(
+                    audit_fd,
+                    dropped,
+                    &format!(
+                        "{{\"type\":\"unix_socket_send\",\"pid\":{pid},\"path\":\"{}\",\"syscall\":\"{syscall}\"}}",
+                        escape_for_audit(&path),
+                    ),
+                );
+            }
             respond_continue(listener_fd, notif)
         }
         SockaddrResult::NonInet(_) => {
