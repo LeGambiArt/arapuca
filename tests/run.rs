@@ -1140,7 +1140,7 @@ fn cwd_tmp_with_explicit_grant() {
     let expected_str = expected.to_str().unwrap();
 
     let output = Command::new(arapuca_bin())
-        .args(["run", "--cwd", "/tmp", "-v", "/tmp", "--", "/bin/pwd"])
+        .args(["run", "--cwd", "/tmp", "-v", "/tmp:ro", "--", "/bin/pwd"])
         .output()
         .unwrap();
 
@@ -1152,6 +1152,32 @@ fn cwd_tmp_with_explicit_grant() {
         String::from_utf8_lossy(&output.stdout).trim(),
         expected_str,
         "working directory should be /tmp (canonicalized)"
+    );
+}
+
+#[test]
+fn tmp_read_blocked_by_default() {
+    // Landlock-level read denial: /tmp is in no default path list,
+    // so an ungranted read must fail inside the sandbox, not only a
+    // write. The unit tests pin path-list membership; this pins the
+    // enforcement end-to-end, against the real /tmp of the host.
+    let file = tempfile::NamedTempFile::new_in("/tmp").unwrap();
+    let path = file.path().display().to_string();
+
+    let output = Command::new(arapuca_bin())
+        .args([
+            "run",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("cat {path} >/dev/null 2>&1 && echo READ_OK || echo READ_BLOCKED"),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("READ_BLOCKED"),
+        "reading from /tmp should be denied by default: {stdout}"
     );
 }
 
