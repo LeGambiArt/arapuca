@@ -104,6 +104,20 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
         unsafe { libc::_exit(1) };
     }
 
+    // ── Release the pinned executable descriptor ──────────────
+    // The launcher pins every wrapper exec and hands the descriptor
+    // here; nothing past this point uses it (the trampoline execs
+    // the target directly). Releasing it at the top keeps the
+    // consumer's own descriptor out of the target — the pre-execve
+    // hard-close sweep would catch it too, but only after the whole
+    // setup sequence ran with it exposed through /proc/<pid>/fd.
+    // A missing or invalid value is a launcher/trampoline mismatch
+    // and fails closed like every other contract variable.
+    if let Err(e) = crate::wrapper::close_wrapper_exec_fd() {
+        write_stderr(&format!("arapuca: selfexec: {e}\n"));
+        unsafe { libc::_exit(1) };
+    }
+
     // ── Audit FD ─────────────────────────────────────────────────
     let audit_fd: Option<i32> =
         crate::wrapper::env_fd("ARAPUCA_AUDIT_FD", crate::wrapper::EnvFdRole::Pipe).unwrap_or_else(

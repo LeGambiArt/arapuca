@@ -18,7 +18,8 @@
 //! the same moment, which is why they pass with the sweep reverted on a
 //! serialized run.
 
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -247,6 +248,24 @@ fn run_wrapper(extra_env: &[(&str, &str)]) -> std::process::Output {
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    // The pinned-exec contract, exactly as the launcher sets it:
+    // dup'ed into the reserved range, CLOEXEC cleared only for the
+    // hop into the wrapper.
+    let file = std::fs::File::open(arapuca_bin()).unwrap();
+    // SAFETY: fcntl on a valid fd returns the new descriptor or -1.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    assert!(fd >= 64, "dup to the reserved range failed");
+    cmd.env("ARAPUCA_WRAPPER_EXEC_FD", fd.to_string());
+    // SAFETY: child-side setter only touches the descriptor.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let _pin = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
     cmd.output().expect("run wrapper")
 }
 
@@ -265,6 +284,28 @@ fn a_wrapper_without_the_descriptor_contract_fails_closed() {
     assert!(
         stderr.contains("ARAPUCA_TARGET_FDS"),
         "the failure must name the missing contract: {stderr}"
+    );
+}
+
+#[test]
+fn a_wrapper_without_the_pinned_exec_fd_fails_closed() {
+    let mut cmd = Command::new(arapuca_bin());
+    cmd.args(["--", "/bin/echo", "TARGET_EXECUTED"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("ARAPUCA_WRAPPER", "1")
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc")
+        .env("ARAPUCA_WRITE_PATHS", "/tmp");
+    let out = cmd.output().expect("run wrapper");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "the wrapper must refuse to run without the pinned-exec fd: {stderr}"
+    );
+    assert!(
+        stderr.contains("ARAPUCA_WRAPPER_EXEC_FD") && stderr.contains("launcher/wrapper mismatch"),
+        "the failure must name the missing pin and the mismatch: {stderr}"
     );
 }
 
