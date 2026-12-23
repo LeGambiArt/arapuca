@@ -165,6 +165,7 @@ install:
 	    -e "s|@NATIVE_LIBS@|$$(cat target/native-static-libs.txt)|g" \
 	    -e 's|@INSTALL_FEATURES@|$(INSTALL_FEATURES)|g' \
 	    arapuca.pc.in > $(DESTDIR)$(LIBDIR)/pkgconfig/arapuca.pc
+	chmod 644 $(DESTDIR)$(LIBDIR)/pkgconfig/arapuca.pc
 
 uninstall:
 	rm -f $(DESTDIR)$(LIBDIR)/libarapuca.a
