@@ -277,9 +277,15 @@ impl Sandbox for Linux {
                 SandboxLayer::NoNewPrivs,
             ] {
                 let detail = if layer == SandboxLayer::Landlock {
+                    // Predicted from the same right-vs-ABI table the
+                    // wrapper will observe, so this record cannot
+                    // claim full enforcement beside a wrapper
+                    // "degraded" record (e.g. ABI 5 with abstract
+                    // Unix socket scoping requested).
                     Some(LayerDetail::Landlock {
                         abi_version: abi,
-                        fully_enforced: abi >= 5,
+                        fully_enforced: crate::landlock::missing_rights(&cfg.profile, abi)
+                            .is_empty(),
                     })
                 } else {
                     None

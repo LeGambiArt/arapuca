@@ -2337,11 +2337,20 @@ fn fork_connect_proxy(
                     read_paths: proxy_read_paths,
                     ..Default::default()
                 };
-                if let Err(e) = arapuca::landlock::apply(&proxy_profile, None, false) {
+                match arapuca::landlock::apply(&proxy_profile, None, false) {
                     // No signal scoping for the proxy child: it is a
                     // trusted helper, and scoping it buys nothing.
-                    eprintln!("arapuca: connect proxy: landlock: {e}");
-                    unsafe { libc::_exit(1) };
+                    Err(e) => {
+                        eprintln!("arapuca: connect proxy: landlock: {e}");
+                        unsafe { libc::_exit(1) };
+                    }
+                    Ok(arapuca::landlock::RulesetStatus::PartiallyEnforced) => {
+                        // Weaker than intended (old kernel ABI) but
+                        // still confining; say so instead of reading
+                        // as fully enforced.
+                        eprintln!("arapuca: connect proxy: landlock partially enforced");
+                    }
+                    Ok(_) => {}
                 }
             } else {
                 eprintln!("arapuca: connect proxy: no system paths found for Landlock");

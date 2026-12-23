@@ -351,7 +351,12 @@ On Linux (kernel 5.13+), **arapuca** enforces:
     On kernels whose ABI cannot carry every requested access right
     the ruleset applies partially; the wrapper's Landlock layer
     record then reads `degraded` (surfaced as a warning by the
-    launcher's wrapper-audit validation) instead of `applied`.
+    launcher's wrapper-audit validation) instead of `applied`. That
+    record exists on library launches, which configure an audit
+    sink and the wrapper audit pipe; CLI `run` invocations create
+    no such pipe, and partial enforcement surfaces there only
+    through the launcher's `fully_enforced` prediction in its own
+    audit stream.
 
 **Seccomp BPF**
 :   Installs a syscall filter with two tiers:
@@ -410,7 +415,8 @@ On Linux (kernel 5.13+), **arapuca** enforces:
     confined), or `failed` (no override). The launcher consumes
     that pipe for failure validation (a `failed` record fails the
     launch, `degraded` logs a warning); the record is not forwarded
-    into the caller's audit event stream.
+    into the caller's audit event stream. Library launches only:
+    CLI `run` invocations create no wrapper audit pipe.
 
 **PR_SET_PDEATHSIG**
 :   Sends **SIGKILL** to the subprocess if the parent process dies.

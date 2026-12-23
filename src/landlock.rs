@@ -154,19 +154,7 @@ pub fn apply(
         }
         RulesetStatus::PartiallyEnforced => {
             let abi = abi_version();
-            let mut missing = Vec::new();
-            if abi <= 1 {
-                missing.push("Refer");
-            }
-            if abi <= 2 {
-                missing.push("Truncate");
-            }
-            if abi <= 3 {
-                missing.push("IOCTL_DEV");
-            }
-            if profile.deny_unix_sockets && abi <= 5 {
-                missing.push("SCOPE_ABSTRACT_UNIX");
-            }
+            let missing = missing_rights(profile, abi);
             log::info!("landlock: applied (PartiallyEnforced, ABI {abi})");
             if !missing.is_empty() {
                 log::warn!("landlock: ABI {abi} — not enforced: {}", missing.join(", "));
@@ -255,6 +243,34 @@ fn parse_pt_interp(data: &[u8]) -> Option<String> {
     None
 }
 
+/// Access rights this profile requests that the given Landlock ABI
+/// cannot carry; empty means the ruleset is expected to apply fully.
+///
+/// Shared by the wrapper (which explains the status it just observed)
+/// and the launcher (which must predict the outcome before the
+/// wrapper runs, so its LayerApplied record cannot claim full
+/// enforcement next to the wrapper's degraded record). Thresholds
+/// follow the access-right introduction dates in the kernel (and in
+/// the crate's `AccessFs::from_all` tables): Refer at ABI 2, Truncate
+/// at 3, IoctlDev at 5 — an ABI-4 kernel still drops IoctlDev — and
+/// the abstract-Unix-socket scope at 6.
+pub fn missing_rights(profile: &crate::Profile, abi: u32) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if abi <= 1 {
+        missing.push("Refer");
+    }
+    if abi <= 2 {
+        missing.push("Truncate");
+    }
+    if abi <= 4 {
+        missing.push("IoctlDev");
+    }
+    if profile.deny_unix_sockets && abi <= 5 {
+        missing.push("SCOPE_ABSTRACT_UNIX");
+    }
+    missing
+}
+
 /// Probe the Landlock ABI version supported by the running kernel.
 ///
 /// Returns 0 if Landlock is unavailable (pre-5.13 kernel, or disabled
@@ -290,6 +306,50 @@ pub fn signal_scope_supported() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The missing-rights table must match the access-right
+    /// introduction dates in the kernel (and the crate's from_all
+    /// tables): IoctlDev enters at ABI 5, so an ABI-4 kernel drops it
+    /// and the launcher prediction must say so — the wrapper's
+    /// observed status on such a kernel is PartiallyEnforced.
+    #[test]
+    fn missing_rights_matches_the_kernel_introduction_dates() {
+        let default = crate::Profile::default();
+        for abi in 0..=1 {
+            assert!(
+                missing_rights(&default, abi).contains(&"Refer"),
+                "abi {abi}"
+            );
+        }
+        for abi in 2..=2 {
+            assert!(
+                missing_rights(&default, abi).contains(&"Truncate"),
+                "abi {abi}"
+            );
+        }
+        for abi in 3..=4 {
+            assert!(
+                missing_rights(&default, abi).contains(&"IoctlDev"),
+                "abi {abi} must still miss IoctlDev (enters at ABI 5)"
+            );
+        }
+        for abi in 5..=9 {
+            assert!(
+                missing_rights(&default, abi).is_empty(),
+                "abi {abi} must be fully enforced for the default profile"
+            );
+        }
+        let uds = crate::Profile {
+            deny_unix_sockets: true,
+            ..Default::default()
+        };
+        for abi in 5..=5 {
+            assert!(missing_rights(&uds, abi).contains(&"SCOPE_ABSTRACT_UNIX"));
+        }
+        for abi in 6..=9 {
+            assert!(missing_rights(&uds, abi).is_empty(), "abi {abi}");
+        }
+    }
 
     #[test]
     fn empty_paths_is_noop() {
