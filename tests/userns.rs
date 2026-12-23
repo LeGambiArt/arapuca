@@ -14,9 +14,44 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+/// First non-loopback IPv4 address across the host interfaces, via
+/// getifaddrs(3). None in loopback-only environments.
+fn host_nonloopback_v4() -> Option<Ipv4Addr> {
+    // SAFETY: getifaddrs writes a list the loop below walks before
+    // freeifaddrs releases it.
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return None;
+        }
+        let mut cur = ifap;
+        let mut found = None;
+        while !cur.is_null() {
+            // SAFETY: cur is a list element handed out by getifaddrs.
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null()
+                // SAFETY: ifa_addr points at a sockaddr the kernel
+                // filled in; the family field decides the concrete
+                // struct, and AF_INET is checked before the cast.
+                && (*ifa.ifa_addr).sa_family as libc::c_int == libc::AF_INET
+            {
+                // SAFETY: validated AF_INET sockaddr.
+                let sa = ifa.ifa_addr as *const libc::sockaddr_in;
+                let ip = Ipv4Addr::from(u32::from_be((*sa).sin_addr.s_addr));
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    found = Some(ip);
+                }
+            }
+            cur = (*cur).ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+        found
+    }
+}
 
 fn arapuca_bin() -> PathBuf {
     // Compile-time location of the binary built by this package:
@@ -134,12 +169,21 @@ fn users_id(kind: &str) -> String {
 #[test]
 fn userns_shares_host_network() {
     // No network namespace: the target must reach a listener the
-    // test process holds on loopback (netns modes cannot).
+    // test process holds on a host address (netns modes cannot).
+    // Loopback is deliberately NOT the oracle here: baseline
+    // launches that share the host network deny loopback egress
+    // (loopback IS the host's loopback), so the host-network proof
+    // uses a non-loopback address and skips in loopback-only
+    // environments.
     if !userns_available() || !python3_available() {
         eprintln!("skipping: requires userns and python3");
         return;
     }
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let Some(ip) = host_nonloopback_v4() else {
+        eprintln!("skipping: no non-loopback host address");
+        return;
+    };
+    let listener = TcpListener::bind((ip, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let serve = std::thread::spawn(move || {
         if let Ok((mut conn, _)) = listener.accept() {
@@ -151,11 +195,12 @@ fn userns_shares_host_network() {
     let script = format!(
         r#"
 import socket
-c = socket.create_connection(("127.0.0.1", {port}), timeout=10)
+c = socket.create_connection(("{ip}", {port}), timeout=10)
 data = c.recv(16)
 assert data == b"host-net", data
 print("HOST_NET_OK")
 "#,
+        ip = ip,
         port = port
     );
     let out = run_userns(&[], &script);

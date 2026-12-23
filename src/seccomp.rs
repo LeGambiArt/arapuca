@@ -310,6 +310,7 @@ pub fn apply(
     block_cross_process_rc: bool,
     block_sysvipc: bool,
     block_process_groups: bool,
+    deny_loopback: bool,
 ) -> crate::Result<()> {
     match profile {
         crate::SeccompProfile::Strict => {
@@ -336,6 +337,7 @@ pub fn apply(
                 restrict_socket_domains,
                 block_cross_process_rc,
                 block_process_groups,
+                deny_loopback,
             )?;
             seccompiler::apply_filter(&filter).map_err(|e| Error::Seccomp(format!("{e}")))?;
             log::info!("seccomp: baseline filter applied");
@@ -935,6 +937,7 @@ fn build_baseline_filter(
     restrict_socket_domains: bool,
     block_cross_process_rc: bool,
     block_process_groups: bool,
+    deny_loopback: bool,
 ) -> crate::Result<BpfProgram> {
     let arch = target_arch()?;
 
@@ -1071,6 +1074,44 @@ fn build_baseline_filter(
     }
     if block_cross_process_rc {
         add_cross_process_resource_rules(&mut eperm_rules, block_process_groups)?;
+    }
+    if deny_loopback {
+        // Raw and packet sockets bypass connect()-mediation entirely:
+        // a raw TCP frame needs no connect(2), so the loopback-deny
+        // broker never sees it. socket()'s domain and type are scalar
+        // arguments, so plain argument filtering closes the vector
+        // without the broker. Datagram ping (SOCK_DGRAM + ICMP)
+        // keeps working; only SOCK_RAW and AF_PACKET go away.
+        const SOCK_TYPE_MASK: u64 = 0xf;
+        let raw_rules: Vec<SeccompRule> = [
+            (libc::AF_PACKET as u64, None),
+            (libc::AF_INET as u64, Some(libc::SOCK_RAW as u64)),
+            (libc::AF_INET6 as u64, Some(libc::SOCK_RAW as u64)),
+        ]
+        .into_iter()
+        .map(|(domain, sock_type)| {
+            let mut conds = vec![
+                SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, domain)
+                    .map_err(|e| Error::Seccomp(format!("raw-socket domain condition: {e}")))?,
+            ];
+            if let Some(ty) = sock_type {
+                conds.push(
+                    SeccompCondition::new(
+                        1,
+                        SeccompCmpArgLen::Dword,
+                        SeccompCmpOp::MaskedEq(SOCK_TYPE_MASK),
+                        ty,
+                    )
+                    .map_err(|e| Error::Seccomp(format!("raw-socket type condition: {e}")))?,
+                );
+            }
+            SeccompRule::new(conds).map_err(|e| Error::Seccomp(format!("raw-socket rule: {e}")))
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+        eperm_rules
+            .entry(libc::SYS_socket)
+            .or_default()
+            .extend(raw_rules);
     }
 
     // prctl(PR_SET_PDEATHSIG, *) and prctl(PR_SET_DUMPABLE, non-zero)
@@ -1651,6 +1692,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ) {
                 eprintln!("seccomp apply failed: {e}");
                 unsafe { libc::_exit(99) };
@@ -2118,6 +2160,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ) {
                 eprintln!("seccomp apply failed: {e}");
                 unsafe { libc::_exit(99) };
@@ -2163,6 +2206,7 @@ mod tests {
         if pid == 0 {
             if let Err(e) = apply(
                 &crate::SeccompProfile::Baseline,
+                false,
                 false,
                 false,
                 false,
@@ -2427,7 +2471,11 @@ mod tests {
         ] {
             for deny in [false, true] {
                 let (exited, code) = run_in_clean_child(|| {
-                    if apply(&profile, deny, false, false, false, false, false, false).is_err() {
+                    if apply(
+                        &profile, deny, false, false, false, false, false, false, false,
+                    )
+                    .is_err()
+                    {
                         unsafe { libc::_exit(99) };
                     }
                     for ty in [libc::SOCK_STREAM, libc::SOCK_DGRAM] {
@@ -3024,6 +3072,7 @@ mod cross_process_resource_tests {
                 false,
                 true,
                 false,
+                false,
             )
             .is_err()
             {
@@ -3053,6 +3102,7 @@ mod cross_process_resource_tests {
         if pid == 0 {
             if apply(
                 &crate::SeccompProfile::Strict,
+                false,
                 false,
                 false,
                 false,
@@ -3093,6 +3143,7 @@ mod cross_process_resource_tests {
                 false,
                 true,
                 false,
+                false,
             )
             .is_err()
             {
@@ -3128,7 +3179,11 @@ mod cross_process_resource_tests {
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0);
             if pid == 0 {
-                if apply(&profile, false, false, true, false, false, false, false).is_err() {
+                if apply(
+                    &profile, false, false, true, false, false, false, false, false,
+                )
+                .is_err()
+                {
                     unsafe { libc::_exit(99) };
                 }
                 let cpath = std::ffi::CString::new(cpath).unwrap();
@@ -3167,7 +3222,11 @@ mod cross_process_resource_tests {
         assert!(pid >= 0);
         if pid == 0 {
             let profile = crate::SeccompProfile::Strict;
-            if apply(&profile, false, false, false, false, true, false, false).is_err() {
+            if apply(
+                &profile, false, false, false, false, true, false, false, false,
+            )
+            .is_err()
+            {
                 unsafe { libc::_exit(99) };
             }
             // Self: must stay legal.
@@ -3239,7 +3298,11 @@ mod cross_process_resource_tests {
         assert!(pid >= 0);
         if pid == 0 {
             let profile = crate::SeccompProfile::Strict;
-            if apply(&profile, false, false, false, false, true, false, false).is_err() {
+            if apply(
+                &profile, false, false, false, false, true, false, false, false,
+            )
+            .is_err()
+            {
                 unsafe { libc::_exit(99) };
             }
             // Self (pid 0, no pages): must stay legal. The kernel's
@@ -3320,6 +3383,7 @@ mod memfd_tests {
                 false,
                 false,
                 false,
+                false,
             )
             .is_err()
             {
@@ -3361,6 +3425,7 @@ mod memfd_tests {
                 false,
                 false,
                 false,
+                false,
             )
             .is_err()
             {
@@ -3394,6 +3459,7 @@ mod memfd_tests {
         if pid == 0 {
             if apply(
                 &crate::SeccompProfile::Baseline,
+                false,
                 false,
                 false,
                 false,

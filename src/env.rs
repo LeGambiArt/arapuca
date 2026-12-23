@@ -596,16 +596,22 @@ pub fn bridge_env(
 /// Build the `ARAPUCA_UNOTIFY_CONFIG` env var for the wrapper binary.
 ///
 /// Encodes which unotify features are enabled (audit flags, bridge
-/// port for network enforcement, UDS connect policy + deny roots).
-/// Format: comma-separated flags; deny roots are colon-separated
-/// within their part. Roots are validated at profile level to
-/// contain neither separator.
-pub fn unotify_env(profile: &crate::Profile) -> Option<(String, String)> {
+/// port for network enforcement, UDS connect policy + deny roots,
+/// loopback egress denial + its proxy carve-out). Format:
+/// comma-separated flags; deny roots are colon-separated within
+/// their part, carve-out endpoints are semicolon-separated within
+/// theirs. Roots are validated at profile level to contain neither
+/// separator.
+pub fn unotify_env(
+    profile: &crate::Profile,
+    deny_loopback: bool,
+    loopback_allows: &[(std::net::IpAddr, u16)],
+) -> Option<(String, String)> {
     #[cfg(not(seccomp_supported))]
     let policy_active = false;
     #[cfg(seccomp_supported)]
     let policy_active = profile.unix_socket_connect_policy_active();
-    if !profile.audit_file_access && !profile.audit_network && !policy_active {
+    if !profile.audit_file_access && !profile.audit_network && !policy_active && !deny_loopback {
         return None;
     }
     let mut parts = Vec::new();
@@ -621,6 +627,17 @@ pub fn unotify_env(profile: &crate::Profile) -> Option<(String, String)> {
     }
     if profile.dns_capture && profile.use_netns {
         parts.push("dns_port=53".to_string());
+    }
+    if deny_loopback {
+        parts.push("lo".to_string());
+        if !loopback_allows.is_empty() {
+            let endpoints = loopback_allows
+                .iter()
+                .map(|(ip, port)| format!("{ip}:{port}"))
+                .collect::<Vec<_>>()
+                .join(";");
+            parts.push(format!("lo_allow={endpoints}"));
+        }
     }
     if policy_active {
         parts.push("uds".to_string());
@@ -700,6 +717,8 @@ pub fn parse_unotify_config() -> Result<Option<crate::unotify::UnotifyConfig>, S
     let mut dns_port = None;
     let mut enforce_network = false;
     let mut enforce_unix_connect = false;
+    let mut deny_loopback = false;
+    let mut loopback_allows = Vec::new();
     let mut unix_deny_roots = Vec::new();
 
     for part in val.split(',') {
@@ -708,6 +727,30 @@ pub fn parse_unotify_config() -> Result<Option<crate::unotify::UnotifyConfig>, S
             "network" => audit_network = true,
             "enforce" => enforce_network = true,
             "uds" => enforce_unix_connect = true,
+            "lo" => deny_loopback = true,
+            s if s.starts_with("lo_allow=") => {
+                let endpoints = s.strip_prefix("lo_allow=").unwrap_or_default();
+                if endpoints.is_empty() {
+                    return Err("malformed ARAPUCA_UNOTIFY_CONFIG: empty lo_allow".into());
+                }
+                for endpoint in endpoints.split(';') {
+                    let (ip, port) = endpoint.rsplit_once(':').ok_or_else(|| {
+                        format!("malformed ARAPUCA_UNOTIFY_CONFIG: bad endpoint: {endpoint}")
+                    })?;
+                    let ip = ip.parse::<std::net::IpAddr>().map_err(|_| {
+                        format!("malformed ARAPUCA_UNOTIFY_CONFIG: bad endpoint IP: {ip}")
+                    })?;
+                    let port = port.parse::<u16>().map_err(|_| {
+                        format!("malformed ARAPUCA_UNOTIFY_CONFIG: bad endpoint port: {port}")
+                    })?;
+                    loopback_allows.push((ip, port));
+                }
+            }
+            s if s.starts_with("lo") => {
+                return Err(format!(
+                    "malformed ARAPUCA_UNOTIFY_CONFIG: unknown lo part: {s}"
+                ));
+            }
             s if s.starts_with("bridge_port=") => {
                 bridge_port = s.strip_prefix("bridge_port=").and_then(|p| p.parse().ok());
             }
@@ -735,7 +778,15 @@ pub fn parse_unotify_config() -> Result<Option<crate::unotify::UnotifyConfig>, S
         }
     }
 
-    if !audit_file_access && !audit_network && !enforce_unix_connect {
+    // A carve-out without the deny it carves is malformed: it can
+    // only arise from a hand-crafted or corrupted config, and the
+    // endpoints would be silently inert. Checked BEFORE the
+    // nothing-enabled early return, which would otherwise swallow it.
+    if !loopback_allows.is_empty() && !deny_loopback {
+        return Err("malformed ARAPUCA_UNOTIFY_CONFIG: lo_allow without lo".into());
+    }
+
+    if !audit_file_access && !audit_network && !enforce_unix_connect && !deny_loopback {
         return Ok(None);
     }
 
@@ -746,6 +797,8 @@ pub fn parse_unotify_config() -> Result<Option<crate::unotify::UnotifyConfig>, S
         dns_port,
         enforce_network,
         enforce_unix_connect,
+        deny_loopback,
+        loopback_allows,
         unix_deny_roots,
     }))
 }
@@ -965,8 +1018,8 @@ mod tests {
         let profile = crate::Profile::default();
         #[cfg(seccomp_supported)]
         {
-            let (k, v) =
-                unotify_env(&profile).expect("default policy must produce a unotify config");
+            let (k, v) = unotify_env(&profile, false, &[])
+                .expect("default policy must produce a unotify config");
             assert_eq!(k, "ARAPUCA_UNOTIFY_CONFIG");
             // SAFETY: getuid takes no arguments.
             let uid = unsafe { libc::getuid() };
@@ -993,7 +1046,7 @@ mod tests {
             assert!(roots.contains(&"/run/systemd/io.systemd.Manager"));
         }
         #[cfg(not(seccomp_supported))]
-        assert!(unotify_env(&profile).is_none());
+        assert!(unotify_env(&profile, false, &[]).is_none());
     }
 
     #[cfg(seccomp_supported)]
@@ -1004,12 +1057,89 @@ mod tests {
             ..Default::default()
         };
         // No audit features: no unotify config at all.
-        assert!(unotify_env(&profile).is_none());
+        assert!(unotify_env(&profile, false, &[]).is_none());
         // Audit-only config must not carry the uds token/roots.
         profile.audit_file_access = true;
-        let (_, v) = unotify_env(&profile).expect("audit config");
+        let (_, v) = unotify_env(&profile, false, &[]).expect("audit config");
         assert!(!v.split(',').any(|p| p == "uds"), "{v}");
         assert!(!v.contains("uds_deny_roots="), "{v}");
+    }
+
+    #[test]
+    fn unotify_env_loopback_denial_and_carve_out() {
+        // The loopback denial rides the same config as the UDS policy
+        // and never appears on its own when inactive; the proxy
+        // carve-out endpoints ride with it, semicolon-separated.
+        // AllowAll keeps the assertions platform-independent: the
+        // Default policy resolves to DenySession on backends that
+        // can enforce it, which would emit uds parts too.
+        let profile = crate::Profile {
+            unix_socket_connect_policy: crate::UnixSocketConnectPolicy::AllowAll,
+            ..Default::default()
+        };
+        assert!(unotify_env(&profile, false, &[]).is_none());
+
+        let (_, v) = unotify_env(
+            &profile,
+            true,
+            &[
+                ("127.0.0.1".parse().unwrap(), 8118u16),
+                ("::1".parse().unwrap(), 8118u16),
+            ],
+        )
+        .expect("loopback config");
+        assert!(v.split(',').any(|p| p == "lo"), "{v}");
+        assert!(
+            v.split(',')
+                .any(|p| p == "lo_allow=127.0.0.1:8118;::1:8118"),
+            "{v}"
+        );
+
+        // No carve-out: no lo_allow part at all.
+        let (_, v) = unotify_env(&profile, true, &[]).expect("config");
+        assert!(!v.contains("lo_allow"), "{v}");
+    }
+
+    #[test]
+    #[cfg(seccomp_supported)]
+    fn parse_unotify_config_loopback_round_trip() {
+        // Round-trip through the wrapper-side parser.
+        // SAFETY: single-threaded test setup before any threads spawn.
+        unsafe {
+            std::env::set_var(
+                "ARAPUCA_UNOTIFY_CONFIG",
+                "lo,lo_allow=127.0.0.1:8118;::1:8118",
+            );
+        }
+        let config = parse_unotify_config()
+            .expect("parse")
+            .expect("config present");
+        assert!(config.deny_loopback);
+        assert_eq!(
+            config.loopback_allows,
+            vec![
+                ("127.0.0.1".parse().unwrap(), 8118u16),
+                ("::1".parse().unwrap(), 8118u16),
+            ]
+        );
+        assert!(!config.enforce_unix_connect);
+
+        // Malformed endpoints and unknown lo parts are errors, never
+        // silent downgrades; a carve-out without its deny is too.
+        for bad in [
+            "lo,lo_allow=",
+            "lo,lo_allow=127.0.0.1",
+            "lo,lo_allow=not-an-ip:80",
+            "lo,lo_allow=127.0.0.1:99999",
+            "lo,lo_whatever",
+            "lo_allow=127.0.0.1:8118",
+        ] {
+            // SAFETY: single-threaded test setup before any threads spawn.
+            unsafe { std::env::set_var("ARAPUCA_UNOTIFY_CONFIG", bad) };
+            assert!(parse_unotify_config().is_err(), "must reject {bad}");
+        }
+        // SAFETY: single-threaded test teardown.
+        unsafe { std::env::remove_var("ARAPUCA_UNOTIFY_CONFIG") };
     }
 
     #[test]
@@ -1024,7 +1154,7 @@ mod tests {
             };
             // SAFETY: getuid takes no arguments.
             let uid = unsafe { libc::getuid() };
-            let (_, v) = unotify_env(&profile).expect("config");
+            let (_, v) = unotify_env(&profile, false, &[]).expect("config");
             let roots = default_roots(&v);
             assert!(!roots.iter().any(|r| *r == format!("/run/user/{uid}/bus")));
             assert!(
@@ -1034,7 +1164,7 @@ mod tests {
             );
             // The legacy opt-in re-adds them under the middle ground.
             profile.deny_user_session_sockets = true;
-            let (_, v) = unotify_env(&profile).expect("config");
+            let (_, v) = unotify_env(&profile, false, &[]).expect("config");
             let roots = default_roots(&v);
             assert!(roots.iter().any(|r| *r == format!("/run/user/{uid}/bus")));
             assert!(
