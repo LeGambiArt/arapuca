@@ -94,6 +94,31 @@ impl Sandbox for Windows {
         cfg.profile.validate_unix_socket_policy()?;
         crate::sanitize_task_id(&cfg.task_id)?;
 
+        // Validate the working directory up front: CreateProcessW
+        // would otherwise fail late with a cryptic Win32 error (or
+        // start in a directory the AppContainer profile never
+        // granted). Same sanity contract as the Unix launchers:
+        // absolute and an existing directory. Mount containment is
+        // not checked — AppContainer SIDs enforce access
+        // independently.
+        if let Some(ref work_dir) = cfg.work_dir {
+            if !work_dir.is_absolute() {
+                return Err(crate::Error::Validation(format!(
+                    "work_dir must be absolute: {}",
+                    work_dir.display()
+                )));
+            }
+            let is_dir = std::fs::metadata(work_dir)
+                .map(|m| m.is_dir())
+                .unwrap_or(false);
+            if !is_dir {
+                return Err(crate::Error::Validation(format!(
+                    "work_dir is not a directory: {}",
+                    work_dir.display()
+                )));
+            }
+        }
+
         let tmp_dir = crate::env::make_tmp_dir(&cfg.task_id)?;
         let cleanup_tmp = |_: &Error| {
             let _ = std::fs::remove_dir_all(&tmp_dir);

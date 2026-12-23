@@ -65,6 +65,14 @@ impl Sandbox for MicroVm {
                 "Unix socket denial is unavailable for MicroVm".into(),
             ));
         }
+        // The VM has its own filesystem and kernel, so a host-side
+        // working directory is meaningless here; silently ignoring a
+        // configured value would let a caller believe it took effect.
+        if cfg.work_dir.is_some() {
+            return Err(crate::Error::Validation(
+                "work_dir is not supported with microvm isolation".into(),
+            ));
+        }
         // Same fail-closed contract as the process sandbox: an
         // explicit connect policy or deny roots on a MicroVm profile
         // refuse the launch instead of silently dropping (host
