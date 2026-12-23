@@ -537,10 +537,17 @@ mod tests {
 /// capabilities and is not uid 0 in its user namespace — exactly the
 /// processes for which the suppressed grant does not exist. That
 /// case is a no-op; every other failure is fatal (fail-closed).
+// Securebits prctl numbers per the kernel's prctl.h. 27 is
+// PR_GET_SECUREBITS — not 29, which is PR_SET_TIMERSLACK: reading
+// that instead made the scrub OR the process's timerslack value
+// into the securebits it set.
+#[cfg(target_os = "linux")]
+const PR_SET_SECUREBITS: libc::c_int = 28;
+#[cfg(target_os = "linux")]
+const PR_GET_SECUREBITS: libc::c_int = 27;
+
 #[cfg(target_os = "linux")]
 pub fn scrub_capabilities_for_exec() -> Result<(), String> {
-    const PR_SET_SECUREBITS: libc::c_int = 28;
-    const PR_GET_SECUREBITS: libc::c_int = 29;
     const SECBIT_NOROOT: libc::c_ulong = 1 << 0;
     const SECBIT_NOROOT_LOCKED: libc::c_ulong = 1 << 1;
     // PR_CAP_AMBIENT_CLEAR_ALL needs no privilege and must run FIRST:
@@ -687,6 +694,15 @@ fn permitted_set_empty() -> bool {
 #[cfg(all(test, target_os = "linux"))]
 mod securebits_tests {
     use super::*;
+
+    #[test]
+    fn pr_get_securebits_matches_the_kernel_value() {
+        // 27 per the kernel's prctl.h; 29 is PR_SET_TIMERSLACK —
+        // reading that instead made the scrub OR the process's
+        // timerslack into the securebits it set.
+        assert_eq!(PR_GET_SECUREBITS, 27);
+        assert_eq!(PR_SET_SECUREBITS, 28);
+    }
 
     #[test]
     fn scrub_succeeds_or_noops_for_unprivileged_caller() {
