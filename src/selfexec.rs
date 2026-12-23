@@ -236,16 +236,23 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     #[cfg(seccomp_supported)]
     let unotify_fds = {
         if let Some(ref config) = unotify_config {
-            // Fail-closed for the UDS connect policy. The probe is
+            // Fail-closed for enforced connect policies. The probe is
             // the CHILD-topology direction (this wrapper forks its
             // own supervisor, which inspects its parent) — NOT the
-            // plain parent→child probe the launcher uses.
-            if config.enforce_unix_connect
+            // plain parent→child probe the launcher uses. The
+            // launcher already gated both policies on this probe;
+            // reaching here with a failing one means the kernel
+            // state drifted mid-launch — the config is already
+            // baked, so the only options are a refused launch or a
+            // broker that fail-closes EVERY connect, and the refusal
+            // is the diagnosable one.
+            if (config.enforce_unix_connect || config.deny_loopback)
                 && (!crate::unotify::unotify_available_child_topology()
                     || !crate::unotify::addfd_available())
             {
                 write_stderr(
-                    "arapuca: selfexec: unix socket connect policy requires seccomp \
+                    "arapuca: selfexec: connect broker policies (unix socket \
+                     connect policy, loopback egress denial) require seccomp \
                      user notification with NOTIF_ADDFD support (kernel >= 5.9, \
                      ptrace access; Yama ptrace_scope >= 2 denies the capless \
                      child-topology direction)\n",
@@ -253,7 +260,9 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                 write_stderr(
                     "arapuca: selfexec: opt out with --allow-unix-socket-connect \
                      (CLI) or unix_socket_connect_policy = AllowAll (library/FFI) \
-                     — the policy is left unenforced\n",
+                     for the socket policy; the loopback egress denial has no \
+                     opt-out — a namespace-isolated shape (--proxy-socket, \
+                     --deny-network) sidesteps it entirely\n",
                 );
                 unsafe { libc::_exit(125) };
             }
@@ -279,11 +288,12 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                     Some(fds)
                 }
                 Err(e) => {
-                    if config.enforce_unix_connect {
+                    if config.enforce_unix_connect || config.deny_loopback {
                         write_stderr(&format!("arapuca: selfexec: unotify supervisor: {e}\n"));
                         write_stderr(
-                            "arapuca: selfexec: refusing to run without the unix \
-                             socket connect policy enforced\n",
+                            "arapuca: selfexec: refusing to run without the enforced \
+                             connect policies (unix socket connect policy, loopback \
+                             egress denial)\n",
                         );
                         unsafe { libc::_exit(125) };
                     }
@@ -509,6 +519,9 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
             // launcher pre-exec), so the PGRP selectors only reach
             // the target's own group.
             false,
+            // Raw/packet sockets are denied in the loopback-egress
+            // shape: they bypass connect()-mediation entirely.
+            unotify_config.as_ref().is_some_and(|c| c.deny_loopback),
         ) {
             audit_layer(audit_fd, "Seccomp", false, Some(&e.to_string()));
             write_stderr(&format!("arapuca: selfexec: seccomp: {e}\n"));
@@ -527,9 +540,14 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     // ── Install USER_NOTIF filter LAST + send listener FD ────────
     #[cfg(seccomp_supported)]
     if let Some(ref fds) = unotify_fds {
+        // Both enforced connect policies (UDS policy, loopback egress
+        // denial) carry the same weight below: arch-mismatched entries
+        // must die instead of bypassing the broker, and a filter that
+        // failed to install must refuse the launch rather than leave
+        // the deny silently off.
         let policy_active = unotify_config
             .as_ref()
-            .is_some_and(|c| c.enforce_unix_connect);
+            .is_some_and(|c| c.enforce_unix_connect || c.deny_loopback);
         match crate::unotify::poll_readiness(fds.readiness_read, 5000) {
             Ok(()) => {
                 unsafe { libc::close(fds.readiness_read) };
@@ -538,6 +556,7 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                         config.audit_file_access,
                         config.audit_network,
                         config.enforce_unix_connect,
+                        config.deny_loopback,
                     );
                     // The host PID is needed by the supervisor for
                     // pidfd_open(). In a PID namespace, getpid() returns
@@ -550,7 +569,7 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                     // Under the UDS connect policy, arch-mismatched
                     // entries (int 0x80 compat) must die instead of
                     // bypassing the broker.
-                    let build = if config.enforce_unix_connect {
+                    let build = if config.enforce_unix_connect || config.deny_loopback {
                         crate::unotify::build_unotify_bpf_kill_arch
                     } else {
                         crate::unotify::build_unotify_bpf
@@ -605,8 +624,9 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                             if policy_active {
                                 write_stderr(&format!("arapuca: selfexec: unotify filter: {e}\n"));
                                 write_stderr(
-                                    "arapuca: selfexec: refusing to run without the \
-                                     unix socket connect policy enforced\n",
+                                    "arapuca: selfexec: refusing to run without the enforced \
+                                     connect policies (unix socket connect policy, \
+                                     loopback egress denial)\n",
                                 );
                                 unsafe {
                                     libc::close(fds.socketpair_parent);
@@ -625,8 +645,9 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                 if policy_active {
                     write_stderr(&format!("arapuca: selfexec: unotify supervisor: {e}\n"));
                     write_stderr(
-                        "arapuca: selfexec: refusing to run without the unix socket \
-                         connect policy enforced\n",
+                        "arapuca: selfexec: refusing to run without the enforced connect \
+                         policies (unix socket connect policy, loopback egress \
+                         denial)\n",
                     );
                     unsafe {
                         libc::close(fds.readiness_read);

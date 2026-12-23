@@ -796,7 +796,7 @@ print("SELFEXEC_ALLOW_OK")
         unix_socket_connect_policy: arapuca::UnixSocketConnectPolicy::DenyPrivileged,
         ..Default::default()
     };
-    let (_, cfg) = arapuca::env::unotify_env(&allow_profile)
+    let (_, cfg) = arapuca::env::unotify_env(&allow_profile, false, &[])
         .expect("policy active must produce a unotify config");
     let (code, stdout) = run_selfexec(Some(&cfg), &allow_script);
     assert!(
@@ -825,7 +825,7 @@ assert rc == errno.EACCES, rc
         unix_socket_deny_roots: vec![denied_dir.path().to_path_buf()],
         ..Default::default()
     };
-    let (_, cfg) = arapuca::env::unotify_env(&deny_profile).unwrap();
+    let (_, cfg) = arapuca::env::unotify_env(&deny_profile, false, &[]).unwrap();
     let (code, stdout) = run_selfexec(Some(&cfg), &deny_script);
     assert!(
         code == Some(0) && stdout.contains("SELFEXEC_DENY 13"),
@@ -1978,7 +1978,7 @@ fn user_session_roots_present_under_the_default() {
     // middle ground (explicit DenyPrivileged) excludes them, and the
     // legacy opt-in flag adds them back under it.
     let base = arapuca::Profile::default();
-    let (k, v) = arapuca::env::unotify_env(&base)
+    let (k, v) = arapuca::env::unotify_env(&base, false, &[])
         .expect("the default policy produces a config on supported targets");
     assert_eq!(k, "ARAPUCA_UNOTIFY_CONFIG");
     let uid = unsafe { libc::getuid() };
@@ -2002,7 +2002,7 @@ fn user_session_roots_present_under_the_default() {
         unix_socket_deny_roots: vec![PathBuf::from("/run/my-daemon")],
         ..base.clone()
     };
-    let (_, v_root) = arapuca::env::unotify_env(&with_root).expect("config");
+    let (_, v_root) = arapuca::env::unotify_env(&with_root, false, &[]).expect("config");
     assert!(
         uds_roots(&v_root).contains(&"/run/my-daemon"),
         "operator roots must be present under the default policy: {v_root}"
@@ -2011,7 +2011,7 @@ fn user_session_roots_present_under_the_default() {
         unix_socket_connect_policy: arapuca::UnixSocketConnectPolicy::DenyPrivileged,
         ..base.clone()
     };
-    let (_, v2) = arapuca::env::unotify_env(&middle).expect("config");
+    let (_, v2) = arapuca::env::unotify_env(&middle, false, &[]).expect("config");
     let roots2 = uds_roots(&v2);
     assert!(
         !roots2.iter().any(|r| *r == bus) && !roots2.iter().any(|r| *r == systemd),
@@ -2021,7 +2021,7 @@ fn user_session_roots_present_under_the_default() {
         deny_user_session_sockets: true,
         ..middle.clone()
     };
-    let (_, v3) = arapuca::env::unotify_env(&legacy).expect("config");
+    let (_, v3) = arapuca::env::unotify_env(&legacy, false, &[]).expect("config");
     let roots3 = uds_roots(&v3);
     assert!(
         roots3.iter().any(|r| *r == bus) && roots3.iter().any(|r| *r == systemd),
@@ -2050,7 +2050,7 @@ fn has_supervisor_child(pid: u32) -> bool {
 
 #[cfg(all(target_os = "linux", seccomp_supported))]
 #[test]
-fn no_unix_sockets_skips_connect_policy_supervisor() {
+fn no_unix_sockets_skips_uds_policy_but_keeps_loopback_broker() {
     if yama_scope() >= 2 {
         eprintln!("skipping: plain supervisor topology needs yama 0-1");
         return;
@@ -2074,8 +2074,10 @@ fn no_unix_sockets_skips_connect_policy_supervisor() {
     let _ = control.kill();
     let _ = control.wait();
 
-    // AF_UNIX is denied wholesale by seccomp, so no connect broker
-    // (and no degradation warning) is needed.
+    // AF_UNIX is denied wholesale by seccomp, so the UDS connect
+    // policy is inert here — but the baseline shape still shares the
+    // host network, so the loopback egress denial keeps the broker
+    // alive: the spawn must still happen.
     let mut child = Command::new(arapuca_bin())
         .args([
             "run",
@@ -2092,8 +2094,9 @@ fn no_unix_sockets_skips_connect_policy_supervisor() {
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(700));
     assert!(
-        !has_supervisor_child(child.id()),
-        "--no-unix-sockets must not spawn the connect supervisor"
+        has_supervisor_child(child.id()),
+        "--no-unix-sockets must still spawn the connect supervisor: \
+         the baseline loopback egress denial rides it"
     );
     let _ = child.kill();
     let out = child.wait_with_output().unwrap();

@@ -1750,6 +1750,10 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
             // process-group selectors that would reach the
             // embedder's own session.
             true,
+            // No connect broker exists on this path, so the
+            // loopback-deny shape (and its raw-socket denies)
+            // never applies here.
+            false,
         ) {
             set_error(&format!("seccomp: {e}"));
             return -1;

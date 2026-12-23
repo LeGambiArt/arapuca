@@ -616,6 +616,9 @@ fn main() {
                 // Launch shapes isolate the target's session/pgrp
                 // (setsid), so the PGRP selectors are safe there.
                 false,
+                // Raw/packet sockets are denied in the loopback-egress
+                // shape: they bypass connect()-mediation entirely.
+                unotify_config.as_ref().is_some_and(|c| c.deny_loopback),
             ) {
                 audit_layer(audit_fd, "Seccomp", false, Some(&e.to_string()));
                 eprintln!("arapuca: seccomp: {e}");
@@ -640,14 +643,21 @@ fn main() {
         // exec only after the supervisor holds the listener.
         #[cfg(seccomp_supported)]
         if let Some(sp_fd) = unotify_sp_fd {
+            // Both enforced connect policies (UDS policy, loopback
+            // egress denial) carry the same weight below:
+            // arch-mismatched entries must die instead of bypassing
+            // the broker, and a filter that failed to install must
+            // refuse the launch rather than leave the deny silently
+            // off.
             let policy_active = unotify_config
                 .as_ref()
-                .is_some_and(|c| c.enforce_unix_connect);
+                .is_some_and(|c| c.enforce_unix_connect || c.deny_loopback);
             if let Some(ref config) = unotify_config {
                 let syscalls = arapuca::unotify::target_syscalls(
                     config.audit_file_access,
                     config.audit_network,
                     config.enforce_unix_connect,
+                    config.deny_loopback,
                 );
                 // The host PID is needed by the supervisor for
                 // pidfd_open(). In a PID namespace, getpid() returns
@@ -660,7 +670,7 @@ fn main() {
                 // Under the UDS connect policy, arch-mismatched
                 // entries (int 0x80 compat) must die instead of
                 // bypassing the broker.
-                let build = if config.enforce_unix_connect {
+                let build = if config.enforce_unix_connect || config.deny_loopback {
                     arapuca::unotify::build_unotify_bpf_kill_arch
                 } else {
                     arapuca::unotify::build_unotify_bpf
@@ -725,8 +735,9 @@ fn main() {
                         if policy_active {
                             eprintln!("arapuca: unotify filter: {e}");
                             eprintln!(
-                                "arapuca: refusing to run without the unix \
-                                 socket connect policy enforced"
+                                "arapuca: refusing to run without the enforced connect \
+                                 policies (unix socket connect policy, loopback \
+                                 egress denial)"
                             );
                             unsafe {
                                 libc::close(sp_fd);

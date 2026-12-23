@@ -667,6 +667,36 @@ impl Process {
                                 ),
                                 detail: Some("unotify".into()),
                             }),
+                            "loopback_blocked" => ctx.emit(AuditEvent::NetworkBlocked {
+                                timestamp: ctx.timestamp(),
+                                pid: event_pid,
+                                destination: crate::audit::sanitize_audit_string(
+                                    &entry.dest.unwrap_or_default(),
+                                ),
+                                protocol: crate::audit::sanitize_audit_string(
+                                    &entry
+                                        .syscall
+                                        .clone()
+                                        .or(entry.protocol)
+                                        .unwrap_or_else(|| "tcp".into()),
+                                ),
+                                detail: Some("loopback".into()),
+                            }),
+                            "fastopen_blocked" => ctx.emit(AuditEvent::NetworkBlocked {
+                                timestamp: ctx.timestamp(),
+                                pid: event_pid,
+                                destination: crate::audit::sanitize_audit_string(
+                                    &entry.dest.unwrap_or_default(),
+                                ),
+                                protocol: crate::audit::sanitize_audit_string(
+                                    &entry
+                                        .syscall
+                                        .clone()
+                                        .or(entry.protocol)
+                                        .unwrap_or_else(|| "tcp".into()),
+                                ),
+                                detail: Some("tcp-fastopen".into()),
+                            }),
                             "unix_socket_blocked" => ctx.emit(AuditEvent::UnixSocketBlocked {
                                 timestamp: ctx.timestamp(),
                                 pid: event_pid,

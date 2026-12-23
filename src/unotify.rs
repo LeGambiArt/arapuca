@@ -75,11 +75,48 @@ struct SeccompNotifAddfd {
 
 // ─── BPF construction ─────────────────────────────────────────────
 
+/// `MSG_FASTOPEN`: a sendto/sendmsg/sendmmsg carrying this flag
+/// performs a full TCP connect with the message's destination — no
+/// connect(2) ever runs, so a connect()-only broker never sees it
+/// (same value on x86_64 and aarch64 Linux; not in libc 0.2).
+const MSG_FASTOPEN: u64 = 0x2000_0000;
+
+/// One USER_NOTIF filter entry. Plain entries trap every invocation;
+/// masked entries trap only when `args[flag_arg] & flag_mask != 0`, so
+/// e.g. sendto is trapped for MSG_FASTOPEN sends while plain
+/// datagrams (DNS to the host resolver) stay unintercepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnotifyEntry {
+    pub nr: i64,
+    /// 0-based seccomp_data.args index for the flag check.
+    pub flag_arg: Option<u8>,
+    pub flag_mask: u64,
+}
+
+impl UnotifyEntry {
+    fn plain(nr: i64) -> Self {
+        UnotifyEntry {
+            nr,
+            flag_arg: None,
+            flag_mask: 0,
+        }
+    }
+
+    fn masked(nr: i64, flag_arg: u8, flag_mask: u64) -> Self {
+        UnotifyEntry {
+            nr,
+            flag_arg: Some(flag_arg),
+            flag_mask,
+        }
+    }
+}
+
 const BPF_LD: u16 = 0x00;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
@@ -112,7 +149,7 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 ///
 /// See [`build_unotify_bpf_kill_arch`] for the variant used while the
 /// UDS connect policy is active.
-pub fn build_unotify_bpf(syscalls: &[i64]) -> crate::Result<Vec<libc::sock_filter>> {
+pub fn build_unotify_bpf(syscalls: &[UnotifyEntry]) -> crate::Result<Vec<libc::sock_filter>> {
     build_unotify_bpf_impl(syscalls, false)
 }
 
@@ -125,12 +162,14 @@ pub fn build_unotify_bpf(syscalls: &[i64]) -> crate::Result<Vec<libc::sock_filte
 /// connect() would skip the broker entirely, so the filter must
 /// fail closed. This breaks 32-bit-compat targets under the policy —
 /// accepted.
-pub fn build_unotify_bpf_kill_arch(syscalls: &[i64]) -> crate::Result<Vec<libc::sock_filter>> {
+pub fn build_unotify_bpf_kill_arch(
+    syscalls: &[UnotifyEntry],
+) -> crate::Result<Vec<libc::sock_filter>> {
     build_unotify_bpf_impl(syscalls, true)
 }
 
 fn build_unotify_bpf_impl(
-    syscalls: &[i64],
+    syscalls: &[UnotifyEntry],
     kill_arch: bool,
 ) -> crate::Result<Vec<libc::sock_filter>> {
     if syscalls.len() > 127 {
@@ -143,32 +182,77 @@ fn build_unotify_bpf_impl(
     // int 0x80 compat) must die; the KILL return sits one instruction
     // past the default ALLOW so it is only reachable via this jump.
     let extra: u8 = if kill_arch { 1 } else { 0 };
-    let mut prog = Vec::with_capacity(4 + syscalls.len() * 2 + 1 + extra as usize);
+    // Each entry consumes 2 instructions (nr check + return) plus 2
+    // more when it carries a flag mask (arg load + flag check).
+    let entry_len = |e: &UnotifyEntry| 2usize + if e.flag_arg.is_some() { 2 } else { 0 };
+    // The arch-mismatch jump offset is a u8 field in the BPF program;
+    // the jump displacement (1 + total + extra) must reach the default
+    // return (or the KILL past it under kill_arch), so 255 is the
+    // ceiling. Overflowing it would wrap the offset and turn the
+    // fail-closed arch kill fail-open — refuse the program instead
+    // of building it.
+    let total: usize = syscalls.iter().map(entry_len).sum();
+    if total + 1 + extra as usize > u8::MAX as usize {
+        return Err(Error::Seccomp(format!(
+            "unotify BPF: instruction budget exceeded ({total} entry \
+             instructions, max {})",
+            u8::MAX as usize - 1 - extra as usize
+        )));
+    }
+    let mut prog = Vec::with_capacity(4 + total + 1 + extra as usize);
 
     // Load seccomp_data.arch (offset 4)
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, 4));
     // Check arch matches — skip 1 instruction if match, else jump to
     // the mismatch action (ALLOW, or KILL for the kill_arch variant).
-    let allow_offset = (syscalls.len() * 2) as u8;
     prog.push(bpf_jump(
         BPF_JMP | BPF_JEQ | BPF_K,
         AUDIT_ARCH,
         0,
-        allow_offset + 1 + extra,
+        // Skip the nr load, all entries, and land on the default
+        // return (or the KILL past it under kill_arch). The budget
+        // check above guarantees this fits the u8 jump field.
+        (1 + total + extra as usize) as u8,
     ));
 
     // Load seccomp_data.nr (offset 0)
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, 0));
 
-    // For each syscall: compare and return USER_NOTIF
-    for (i, &nr) in syscalls.iter().enumerate() {
-        let remaining = (syscalls.len() - i - 1) as u8;
-        // If match: jump to the next instruction (USER_NOTIF return)
-        // If no match: skip the USER_NOTIF return
-        prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, nr as u32, 0, 1));
-        // Return USER_NOTIF
-        prog.push(bpf_stmt(BPF_RET | BPF_K, libc::SECCOMP_RET_USER_NOTIF));
-        let _ = remaining; // used for documentation clarity
+    // For each entry: compare nr; masked entries additionally check
+    // that a flag bit is set before trapping.
+    for entry in syscalls {
+        let entry_len = entry_len(entry);
+        match entry.flag_arg {
+            None => {
+                // If match: fall into the return. If not: skip it.
+                prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, entry.nr as u32, 0, 1));
+                prog.push(bpf_stmt(BPF_RET | BPF_K, libc::SECCOMP_RET_USER_NOTIF));
+            }
+            Some(arg) => {
+                // If nr matches, check the flag; if the bit is clear,
+                // continue to the next entry (no trap — plain
+                // datagrams must not pay the broker round trip).
+                prog.push(bpf_jump(
+                    BPF_JMP | BPF_JEQ | BPF_K,
+                    entry.nr as u32,
+                    0,
+                    (entry_len - 1) as u8,
+                ));
+                // Load the low 32 bits of args[arg]: seccomp_data.args
+                // starts at offset 16, 8 bytes per argument. The masks
+                // in use (MSG_FASTOPEN) fit in 32 bits.
+                prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, 16 + 8 * arg as u32));
+                // If the flag bit is set: fall into the return.
+                // If not: skip it.
+                prog.push(bpf_jump(
+                    BPF_JMP | BPF_JSET | BPF_K,
+                    entry.flag_mask as u32,
+                    0,
+                    1,
+                ));
+                prog.push(bpf_stmt(BPF_RET | BPF_K, libc::SECCOMP_RET_USER_NOTIF));
+            }
+        }
     }
 
     // Default: ALLOW
@@ -181,34 +265,48 @@ fn build_unotify_bpf_impl(
     Ok(prog)
 }
 
-/// Collect the syscall numbers to intercept based on the audit config
-/// and the UDS connect policy.
+/// Collect the syscall entries to intercept based on the audit config
+/// and the connect policies.
 pub fn target_syscalls(
     audit_file_access: bool,
     audit_network: bool,
     enforce_unix_connect: bool,
-) -> Vec<i64> {
+    deny_loopback: bool,
+) -> Vec<UnotifyEntry> {
     let mut syscalls = Vec::new();
 
     if audit_file_access {
-        syscalls.push(libc::SYS_openat);
+        syscalls.push(UnotifyEntry::plain(libc::SYS_openat));
         // openat2 (kernel 5.6+, syscall 437 on both x86_64 and aarch64)
-        syscalls.push(437);
+        syscalls.push(UnotifyEntry::plain(437));
         #[cfg(target_arch = "x86_64")]
-        syscalls.push(libc::SYS_open);
-        syscalls.push(libc::SYS_execve);
-        syscalls.push(libc::SYS_execveat);
+        syscalls.push(UnotifyEntry::plain(libc::SYS_open));
+        syscalls.push(UnotifyEntry::plain(libc::SYS_execve));
+        syscalls.push(UnotifyEntry::plain(libc::SYS_execveat));
     }
 
     if audit_network {
-        syscalls.push(libc::SYS_connect);
-        syscalls.push(libc::SYS_sendto);
-        syscalls.push(libc::SYS_sendmsg);
-        syscalls.push(libc::SYS_sendmmsg);
-    } else if enforce_unix_connect {
+        syscalls.push(UnotifyEntry::plain(libc::SYS_connect));
+        syscalls.push(UnotifyEntry::plain(libc::SYS_sendto));
+        syscalls.push(UnotifyEntry::plain(libc::SYS_sendmsg));
+        syscalls.push(UnotifyEntry::plain(libc::SYS_sendmmsg));
+    } else if enforce_unix_connect || deny_loopback {
         // The connect broker intercepts connect() even without the
         // audit-network feature.
-        syscalls.push(libc::SYS_connect);
+        syscalls.push(UnotifyEntry::plain(libc::SYS_connect));
+    }
+
+    if deny_loopback && !audit_network {
+        // MSG_FASTOPEN sends are a TCP connect with no connect(2):
+        // mask-narrow the trap to the fastopen flag so plain datagram
+        // sends stay unintercepted. Under --audit-network the plain
+        // entries above already trap every send; the broker-side
+        // check denies the fastopen ones there. Flag argument
+        // positions: sendto(sockfd, buf, len, FLAGS, ...),
+        // sendmsg(sockfd, &msghdr, FLAGS), sendmmsg(..., FLAGS).
+        syscalls.push(UnotifyEntry::masked(libc::SYS_sendto, 3, MSG_FASTOPEN));
+        syscalls.push(UnotifyEntry::masked(libc::SYS_sendmsg, 2, MSG_FASTOPEN));
+        syscalls.push(UnotifyEntry::masked(libc::SYS_sendmmsg, 3, MSG_FASTOPEN));
     }
 
     syscalls
@@ -369,8 +467,24 @@ pub struct SockaddrInfo {
     pub family: u16,
     /// Human-readable destination (e.g., "1.2.3.4:443").
     pub destination: String,
+    /// Destination address, normalized: an IPv4-mapped IPv6 address
+    /// (the `::ffff:127.0.0.1` form a connect target can carry)
+    /// becomes its IPv4 form, so endpoint comparisons match the same
+    /// service regardless of the family it was spelled in.
+    pub ip: std::net::IpAddr,
     /// Port number.
     pub port: u16,
+}
+
+/// Normalize an IPv6 address that carries an IPv4 mapping.
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(mapped) => std::net::IpAddr::V4(mapped),
+            None => ip,
+        },
+        std::net::IpAddr::V4(_) => ip,
+    }
 }
 
 /// Parsed AF_UNIX sockaddr contents.
@@ -453,6 +567,7 @@ fn read_sockaddr(mem: &MemFd, addr: u64, addrlen: u64) -> SockaddrResult {
                 SockaddrResult::Inet(SockaddrInfo {
                     family,
                     destination: format!("{ip}:{port}"),
+                    ip: std::net::IpAddr::V4(ip),
                     port,
                 })
             } else {
@@ -475,6 +590,7 @@ fn read_sockaddr(mem: &MemFd, addr: u64, addrlen: u64) -> SockaddrResult {
                 SockaddrResult::Inet(SockaddrInfo {
                     family,
                     destination: format!("[{ip}]:{port}"),
+                    ip: normalize_ip(std::net::IpAddr::V6(ip)),
                     port,
                 })
             } else {
@@ -569,13 +685,37 @@ pub fn handle_notification(
     let nr = notif.data.nr as i64;
     let args = &notif.data.args;
 
+    // MSG_FASTOPEN sends are a TCP connect with no connect(2): deny
+    // them in loopback-deny shapes before any inspection — the flags
+    // live in the notification itself, so no /proc/pid/mem read can
+    // fail-open this check, and CONTINUE is never an option (the
+    // destination buffer could be rewritten to loopback between the
+    // check and the kernel's execution). EOPNOTSUPP is what a kernel
+    // without fastopen support returns; RFC 7413 clients fall back
+    // to a regular connect(), which the broker handles.
+    if config.deny_loopback {
+        let fastopen = match nr {
+            libc::SYS_sendto | libc::SYS_sendmmsg => args[3] & MSG_FASTOPEN != 0,
+            libc::SYS_sendmsg => args[2] & MSG_FASTOPEN != 0,
+            _ => false,
+        };
+        if fastopen {
+            write_audit_line(
+                audit_fd,
+                dropped,
+                &format!("{{\"type\":\"fastopen_blocked\",\"pid\":{pid},\"syscall\":\"{nr}\"}}"),
+            );
+            return respond_errno(listener_fd, notif, libc::EOPNOTSUPP);
+        }
+    }
+
     // Opened once per notification. connect() under the UDS policy
     // requires it (fail-closed); audit-only syscalls keep the lenient
     // failure mode below.
     let mem = MemFd::open(pid);
 
     match nr {
-        libc::SYS_connect if config.enforce_unix_connect => broker_connect(
+        libc::SYS_connect if config.enforce_unix_connect || config.deny_loopback => broker_connect(
             listener_fd,
             notif,
             mem.as_ref(),
@@ -1169,6 +1309,7 @@ fn snapshot_inet_info(snapshot: &[u8], domain: i32) -> Option<SockaddrInfo> {
             Some(SockaddrInfo {
                 family: libc::AF_INET as u16,
                 destination: format!("{ip}:{port}"),
+                ip: std::net::IpAddr::V4(ip),
                 port,
             })
         }
@@ -1181,6 +1322,7 @@ fn snapshot_inet_info(snapshot: &[u8], domain: i32) -> Option<SockaddrInfo> {
             Some(SockaddrInfo {
                 family: libc::AF_INET6 as u16,
                 destination: format!("[{ip}]:{port}"),
+                ip: normalize_ip(std::net::IpAddr::V6(ip)),
                 port,
             })
         }
@@ -1481,6 +1623,18 @@ fn broker_connect(
             return respond_errno(listener_fd, notif, libc::EACCES);
         }
     };
+    // Loopback-deny-only shapes (the UDS connect policy opted out)
+    // do NOT get a CONTINUE shortcut for non-INET families. CONTINUE
+    // re-executes connect() against the target's LIVE fd table: a
+    // racing target can close the AF_UNIX fd, re-open a TCP socket
+    // at the same number, and the CONTINUE'd syscall becomes an
+    // unmediated INET connect — bypassing the deny. This is the
+    // same fd-swap race that makes the UDS policy dial instead of
+    // CONTINUE, and the deny inherits it: every connect() in a
+    // deny_loopback shape is brokered. AF_UNIX connects are dialed
+    // and delivered (SO_PEERCRED on the delivered socket reports
+    // the supervisor's pid — documented in the README); unsupported
+    // families (AF_NETLINK, ...) are denied without a dial attempt.
     let so_type = match get_sockopt_int(dup, libc::SO_TYPE) {
         Ok(t) => t,
         Err(_) => {
@@ -1715,6 +1869,33 @@ fn broker_connect(
                         close_both(private);
                         return respond_errno(listener_fd, notif, libc::ECONNREFUSED);
                     }
+                }
+                // Loopback egress denial: in baseline shapes that
+                // share the host network, loopback is the HOST's
+                // loopback, so an allowed connect exposes every
+                // local service — the host's sshd included. The
+                // check runs against the pinned snapshot, so a
+                // racing target cannot swap the destination after
+                // it. The --allow-proxy-env carve-out exempts the
+                // caller's own proxy endpoint: a deliberate trust
+                // grant, not a hole.
+                if config.deny_loopback
+                    && crate::proxy::is_loopback(info.ip)
+                    && !config
+                        .loopback_allows
+                        .iter()
+                        .any(|(ip, port)| *ip == info.ip && *port == info.port)
+                {
+                    write_audit_line(
+                        audit_fd,
+                        dropped,
+                        &format!(
+                            "{{\"type\":\"loopback_blocked\",\"pid\":{pid},\"dest\":\"{}\",\"syscall\":\"connect\"}}",
+                            escape_for_audit(&info.destination),
+                        ),
+                    );
+                    close_both(private);
+                    return respond_errno(listener_fd, notif, libc::ECONNREFUSED);
                 }
             }
             None => {
@@ -2263,7 +2444,7 @@ fn probe_addfd_support() -> bool {
     // returns ENOTTY (pre-5.9 kernel); a known one returns a stale-id
     // error instead. The filter must exist for the ioctl to be
     // meaningful on the listener fd.
-    let bpf = match build_unotify_bpf(&[libc::SYS_getpid]) {
+    let bpf = match build_unotify_bpf(&[UnotifyEntry::plain(libc::SYS_getpid)]) {
         Ok(b) => b,
         Err(_) => return false,
     };
@@ -2423,7 +2604,7 @@ fn probe_seccomp_unotify() -> bool {
     // filter on the current process would affect it permanently.
     // Build the BPF program before fork to avoid heap allocation in the
     // child (which is unsafe in multi-threaded processes).
-    let bpf = match build_unotify_bpf(&[libc::SYS_getpid]) {
+    let bpf = match build_unotify_bpf(&[UnotifyEntry::plain(libc::SYS_getpid)]) {
         Ok(b) => b,
         Err(_) => return false,
     };
@@ -2493,6 +2674,19 @@ pub struct UnotifyConfig {
     /// `SECCOMP_IOCTL_NOTIF_ADDFD` (SETFD). The target's original
     /// socket is never connected, in any branch.
     pub enforce_unix_connect: bool,
+    /// Deny loopback connect() destinations (127.0.0.0/8, ::1, and
+    /// their IPv4-mapped spellings) in baseline launches that share
+    /// the host network. On Linux there is no network namespace in
+    /// those shapes, so loopback IS the host's loopback — the same
+    /// hole the Seatbelt deny closes on darwin. Enforced on the same
+    /// brokered dial as the UDS policy: the snapshot is pinned, so a
+    /// racing target cannot rewrite the destination after the check.
+    pub deny_loopback: bool,
+    /// Proxy endpoints (`--allow-proxy-env`) carved back out of the
+    /// loopback deny: the caller's explicit trust grant, parsed from
+    /// the launcher's HTTP(S)_PROXY/ALL_PROXY URLs (credentials
+    /// stripped, IP literals and localhost only).
+    pub loopback_allows: Vec<(std::net::IpAddr, u16)>,
     /// Deny roots for the UDS connect policy: the connection is
     /// denied when the peer's bound path (as reported by
     /// `getpeername`, i.e. the listener's bind()-time literal) equals
@@ -2503,7 +2697,10 @@ pub struct UnotifyConfig {
 
 impl UnotifyConfig {
     pub fn any_enabled(&self) -> bool {
-        self.audit_file_access || self.audit_network || self.enforce_unix_connect
+        self.audit_file_access
+            || self.audit_network
+            || self.enforce_unix_connect
+            || self.deny_loopback
     }
 }
 
@@ -2636,6 +2833,8 @@ pub fn fork_unotify_supervisor(
         dns_port: config.dns_port,
         enforce_network: config.enforce_network,
         enforce_unix_connect: config.enforce_unix_connect,
+        deny_loopback: config.deny_loopback,
+        loopback_allows: config.loopback_allows.clone(),
         unix_deny_roots: config.unix_deny_roots.clone(),
     };
 
@@ -3622,7 +3821,10 @@ mod tests {
 
     #[test]
     fn bpf_program_has_correct_structure() {
-        let syscalls = vec![libc::SYS_openat, libc::SYS_execve];
+        let syscalls = vec![
+            UnotifyEntry::plain(libc::SYS_openat),
+            UnotifyEntry::plain(libc::SYS_execve),
+        ];
         let bpf = build_unotify_bpf(&syscalls).unwrap();
         // 3 header (load arch, arch check, load nr) +
         // 2 syscalls × 2 (compare + return) + 1 default allow = 8
@@ -3638,14 +3840,14 @@ mod tests {
 
     #[test]
     fn bpf_first_instruction_loads_arch() {
-        let bpf = build_unotify_bpf(&[libc::SYS_openat]).unwrap();
+        let bpf = build_unotify_bpf(&[UnotifyEntry::plain(libc::SYS_openat)]).unwrap();
         assert_eq!(bpf[0].code, BPF_LD | BPF_W | BPF_ABS);
         assert_eq!(bpf[0].k, 4); // offset of arch in seccomp_data
     }
 
     #[test]
     fn bpf_last_instruction_is_allow() {
-        let bpf = build_unotify_bpf(&[libc::SYS_openat]).unwrap();
+        let bpf = build_unotify_bpf(&[UnotifyEntry::plain(libc::SYS_openat)]).unwrap();
         let last = bpf.last().unwrap();
         assert_eq!(last.code, BPF_RET | BPF_K);
         assert_eq!(last.k, 0x7fff_0000); // SECCOMP_RET_ALLOW
@@ -3653,7 +3855,7 @@ mod tests {
 
     #[test]
     fn bpf_contains_user_notif_return() {
-        let bpf = build_unotify_bpf(&[libc::SYS_openat]).unwrap();
+        let bpf = build_unotify_bpf(&[UnotifyEntry::plain(libc::SYS_openat)]).unwrap();
         let has_notif = bpf
             .iter()
             .any(|i| i.code == BPF_RET | BPF_K && i.k == libc::SECCOMP_RET_USER_NOTIF);
@@ -3665,55 +3867,108 @@ mod tests {
 
     #[test]
     fn target_syscalls_file_access() {
-        let syscalls = target_syscalls(true, false, false);
-        assert!(syscalls.contains(&libc::SYS_openat));
-        assert!(syscalls.contains(&437)); // openat2
-        assert!(syscalls.contains(&libc::SYS_execve));
-        assert!(syscalls.contains(&libc::SYS_execveat));
-        assert!(!syscalls.contains(&libc::SYS_connect));
+        let syscalls = target_syscalls(true, false, false, false);
+        let nrs = |nr: i64| syscalls.iter().any(|e| e.nr == nr && e.flag_arg.is_none());
+        assert!(nrs(libc::SYS_openat));
+        assert!(nrs(437)); // openat2
+        assert!(nrs(libc::SYS_execve));
+        assert!(nrs(libc::SYS_execveat));
+        assert!(!nrs(libc::SYS_connect));
     }
 
     #[test]
     fn target_syscalls_network() {
-        let syscalls = target_syscalls(false, true, false);
-        assert!(syscalls.contains(&libc::SYS_connect));
-        assert!(syscalls.contains(&libc::SYS_sendto));
-        assert!(syscalls.contains(&libc::SYS_sendmsg));
-        assert!(syscalls.contains(&libc::SYS_sendmmsg));
-        assert!(!syscalls.contains(&libc::SYS_openat));
+        let syscalls = target_syscalls(false, true, false, false);
+        let nrs = |nr: i64| syscalls.iter().any(|e| e.nr == nr && e.flag_arg.is_none());
+        assert!(nrs(libc::SYS_connect));
+        assert!(nrs(libc::SYS_sendto));
+        assert!(nrs(libc::SYS_sendmsg));
+        assert!(nrs(libc::SYS_sendmmsg));
+        assert!(!nrs(libc::SYS_openat));
     }
 
     #[test]
     fn target_syscalls_both() {
-        let syscalls = target_syscalls(true, true, false);
-        assert!(syscalls.contains(&libc::SYS_openat));
-        assert!(syscalls.contains(&libc::SYS_connect));
+        let syscalls = target_syscalls(true, true, false, false);
+        assert!(syscalls.iter().any(|e| e.nr == libc::SYS_openat));
+        assert!(syscalls.iter().any(|e| e.nr == libc::SYS_connect));
     }
 
     #[test]
     fn target_syscalls_neither() {
-        let syscalls = target_syscalls(false, false, false);
+        let syscalls = target_syscalls(false, false, false, false);
         assert!(syscalls.is_empty());
+    }
+
+    #[test]
+    fn target_syscalls_deny_loopback() {
+        // connect() unmasked; the fastopen-capable send syscalls
+        // masked to the MSG_FASTOPEN bit so plain datagrams (DNS)
+        // stay unintercepted.
+        let syscalls = target_syscalls(false, false, false, true);
+        assert!(
+            syscalls
+                .iter()
+                .any(|e| e.nr == libc::SYS_connect && e.flag_arg.is_none())
+        );
+        for nr in [libc::SYS_sendto, libc::SYS_sendmsg, libc::SYS_sendmmsg] {
+            let entry = syscalls
+                .iter()
+                .find(|e| e.nr == nr)
+                .unwrap_or_else(|| panic!("missing masked entry for {nr}"));
+            assert!(entry.flag_arg.is_some(), "send entries must be masked");
+            assert_eq!(entry.flag_mask, MSG_FASTOPEN);
+        }
+        assert!(!syscalls.iter().any(|e| e.nr == libc::SYS_openat));
     }
 
     #[test]
     fn target_syscalls_uds_policy() {
         // The connect broker intercepts connect() even without the
         // audit-network feature.
-        let syscalls = target_syscalls(false, false, true);
-        assert!(syscalls.contains(&libc::SYS_connect));
-        assert!(!syscalls.contains(&libc::SYS_sendto));
-        assert!(!syscalls.contains(&libc::SYS_openat));
+        let syscalls = target_syscalls(false, false, true, false);
+        assert!(
+            syscalls
+                .iter()
+                .any(|e| e.nr == libc::SYS_connect && e.flag_arg.is_none())
+        );
+        assert!(!syscalls.iter().any(|e| e.nr == libc::SYS_sendto));
+        assert!(!syscalls.iter().any(|e| e.nr == libc::SYS_openat));
         // With audit_network, no duplicates.
-        let both = target_syscalls(false, true, true);
-        assert_eq!(both.iter().filter(|&&n| n == libc::SYS_connect).count(), 1);
+        let both = target_syscalls(false, true, true, false);
+        assert_eq!(
+            both.iter()
+                .filter(|e| e.nr == libc::SYS_connect && e.flag_arg.is_none())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn fastopen_masked_entries_do_not_trap_plain_datagrams() {
+        // BPF shape: a masked entry has a nr comparison, an arg load,
+        // a flag jset, and the USER_NOTIF return; the jset's false
+        // path skips the return, so a plain (flag-clear) sendto falls
+        // through to the next entry.
+        let syscalls = target_syscalls(false, false, false, true);
+        let bpf = build_unotify_bpf(&syscalls).unwrap();
+        // Entries: connect (plain, 2 instr) + 3 masked (4 each) = 14
+        // instructions between the nr load and the default ALLOW.
+        let allow = bpf
+            .iter()
+            .position(|i| i.code == BPF_RET | BPF_K && i.k == 0x7fff_0000)
+            .expect("default ALLOW");
+        assert_eq!(allow, 2 /* arch load+jmp */ + 1 /* nr load */ + 14);
+        // The arch-mismatch jump still lands on the default ALLOW.
+        let arch_jmp = &bpf[1];
+        assert_eq!(arch_jmp.jf as usize, allow - 2);
     }
 
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn target_syscalls_includes_open_on_x86_64() {
-        let syscalls = target_syscalls(true, false, false);
-        assert!(syscalls.contains(&libc::SYS_open));
+        let syscalls = target_syscalls(true, false, false, false);
+        assert!(syscalls.iter().any(|e| e.nr == libc::SYS_open));
     }
 
     #[test]
@@ -3741,13 +3996,30 @@ mod tests {
 
     #[test]
     fn bpf_rejects_too_many_syscalls() {
-        let many: Vec<i64> = (0..128).collect();
+        let many: Vec<UnotifyEntry> = (0..128).map(UnotifyEntry::plain).collect();
         assert!(build_unotify_bpf(&many).is_err());
     }
 
     #[test]
+    fn bpf_rejects_instruction_budget_overflow_before_it_wraps() {
+        // 126 masked entries = 504 entry instructions: over the u8
+        // jump budget, under the 127-entry cap — the exact gap that
+        // used to wrap the arch-mismatch offset.
+        let over: Vec<UnotifyEntry> = (0..126)
+            .map(|nr| UnotifyEntry::masked(nr, 3, 0x2000_0000))
+            .collect();
+        assert!(build_unotify_bpf(&over).is_err());
+        assert!(build_unotify_bpf_kill_arch(&over).is_err());
+        // Just under the budget still builds.
+        let under: Vec<UnotifyEntry> = (0..63)
+            .map(|nr| UnotifyEntry::masked(nr, 3, 0x2000_0000))
+            .collect();
+        assert!(build_unotify_bpf(&under).is_ok());
+    }
+
+    #[test]
     fn bpf_accepts_max_syscalls() {
-        let max: Vec<i64> = (0..127).collect();
+        let max: Vec<UnotifyEntry> = (0..127).map(UnotifyEntry::plain).collect();
         assert!(build_unotify_bpf(&max).is_ok());
     }
 
@@ -3761,6 +4033,8 @@ mod tests {
                 dns_port: None,
                 enforce_network: false,
                 enforce_unix_connect: false,
+                deny_loopback: false,
+                loopback_allows: Vec::new(),
                 unix_deny_roots: Vec::new(),
             }
             .any_enabled()
@@ -3773,6 +4047,8 @@ mod tests {
                 dns_port: None,
                 enforce_network: false,
                 enforce_unix_connect: false,
+                deny_loopback: false,
+                loopback_allows: Vec::new(),
                 unix_deny_roots: Vec::new(),
             }
             .any_enabled()
@@ -3785,6 +4061,8 @@ mod tests {
                 dns_port: None,
                 enforce_network: true,
                 enforce_unix_connect: false,
+                deny_loopback: false,
+                loopback_allows: Vec::new(),
                 unix_deny_roots: Vec::new(),
             }
             .any_enabled()
@@ -3797,7 +4075,23 @@ mod tests {
                 dns_port: None,
                 enforce_network: false,
                 enforce_unix_connect: true,
+                deny_loopback: false,
+                loopback_allows: Vec::new(),
                 unix_deny_roots: builtin_unix_deny_roots(),
+            }
+            .any_enabled()
+        );
+        assert!(
+            UnotifyConfig {
+                audit_file_access: false,
+                audit_network: false,
+                bridge_port: None,
+                dns_port: None,
+                enforce_network: false,
+                enforce_unix_connect: false,
+                deny_loopback: true,
+                loopback_allows: Vec::new(),
+                unix_deny_roots: Vec::new(),
             }
             .any_enabled()
         );
@@ -3939,7 +4233,7 @@ mod tests {
 
     #[test]
     fn bpf_kill_arch_appends_kill_return() {
-        let bpf = build_unotify_bpf_kill_arch(&[libc::SYS_connect]).unwrap();
+        let bpf = build_unotify_bpf_kill_arch(&[UnotifyEntry::plain(libc::SYS_connect)]).unwrap();
         // load arch + arch jump + load nr + pair(2) + ALLOW + KILL = 7
         assert_eq!(bpf.len(), 7);
         let last = bpf.last().unwrap();
@@ -3954,7 +4248,8 @@ mod tests {
         // With two syscalls the program is:
         // [load arch, jump, load nr, j1, notif, j2, notif, ALLOW, KILL]
         // The arch jump's false-branch must land on the KILL (last).
-        let bpf = build_unotify_bpf_kill_arch(&[1, 2]).unwrap();
+        let bpf =
+            build_unotify_bpf_kill_arch(&[UnotifyEntry::plain(1), UnotifyEntry::plain(2)]).unwrap();
         let arch_jump = &bpf[1];
         let jf = arch_jump.jf as usize;
         // BPF jump offsets are relative to the next instruction
@@ -3966,7 +4261,7 @@ mod tests {
 
     #[test]
     fn bpf_kill_arch_still_notifies_target_syscalls() {
-        let bpf = build_unotify_bpf_kill_arch(&[libc::SYS_connect]).unwrap();
+        let bpf = build_unotify_bpf_kill_arch(&[UnotifyEntry::plain(libc::SYS_connect)]).unwrap();
         assert!(
             bpf.iter()
                 .any(|i| i.code == BPF_RET | BPF_K && i.k == libc::SECCOMP_RET_USER_NOTIF),

@@ -167,6 +167,27 @@ impl Sandbox for Linux {
             || cfg.network_proxy_socket.is_some()
             || !cfg.allowed_hosts.is_empty()
             || cfg.profile.use_pidns;
+        // Whether this launch runs inside a network namespace.
+        // Computed before the proxy fork because the supervisor-spawn
+        // decision below depends on it; the forked connect proxy's
+        // socket is Some exactly when allowed_hosts are configured,
+        // so this early derivation matches the post-fork one.
+        let netns_launch = cfg.profile.use_netns
+            || cfg.profile.allow_network_listeners
+            || cfg.network_proxy_socket.is_some()
+            || !cfg.allowed_hosts.is_empty();
+        // Loopback egress denial — the Linux twin of the darwin
+        // Seatbelt deny. Baseline launches that share the host
+        // network have no namespace isolation for loopback: it IS
+        // the host's loopback, so an allowed connect reaches every
+        // local service, the host's sshd included. Never active in
+        // netns shapes (loopback there is namespace-local and
+        // carries the proxy bridge), strict shapes (AF_INET is
+        // blocked by the BPF profile), or where no broker can run
+        // (checked below).
+        let deny_loopback = cfg!(seccomp_supported)
+            && !netns_launch
+            && cfg.profile.effective_seccomp_profile() == crate::SeccompProfile::Baseline;
         let unotify_available = if userns_launch {
             crate::unotify::unotify_available_in_userns()
         } else {
@@ -230,6 +251,53 @@ impl Sandbox for Linux {
                  to silence this"
             );
         }
+        // The loopback denial rides the same brokered-dial machinery
+        // the UDS policy uses (snapshot-pinned private dial + ADDFD
+        // delivery), so its backend requirements are the policy's:
+        // NOTIF_ADDFD always, and the child-topology inspection
+        // direction under selfexec. Like a defaulted UDS policy it
+        // degrades loudly when the backend cannot run — never fails
+        // the launch, never silently.
+        let loopback_backend_ok = unotify_available
+            && crate::unotify::addfd_available()
+            && (!crate::selfexec::selfexec_enabled()
+                || if userns_launch {
+                    crate::unotify::unotify_available_in_userns()
+                } else {
+                    crate::unotify::unotify_available_child_topology()
+                });
+        let deny_loopback_active = deny_loopback && loopback_backend_ok && use_wrapper;
+        // The --allow-proxy-env carve-out: the caller's proxy
+        // endpoints are an explicit trust grant punched through the
+        // loopback deny, so a payload meant to egress through a
+        // local proxy can reach it. Same gate as the proxy-var
+        // injection, so the carve never appears in shapes where the
+        // vars are not injected. Credentials in the URL are
+        // stripped during parsing and never reach the config.
+        let loopback_allows: Vec<(std::net::IpAddr, u16)> =
+            if cfg.profile.allow_proxy_env && deny_loopback_active {
+                crate::proxy::endpoints_from_env()
+            } else {
+                Vec::new()
+            };
+        if deny_loopback && !deny_loopback_active {
+            let why = if !use_wrapper {
+                "no wrapper binary available"
+            } else {
+                "unotify supervisor unavailable (kernel < 5.9 or ptrace_scope \
+                 denies inspection)"
+            };
+            log::warn!(
+                "loopback egress denial: {why} — baseline launches that \
+                 share the host network keep reaching host loopback \
+                 services"
+            );
+            eprintln!(
+                "arapuca: loopback egress denial: {why} — baseline launches \
+                 that share the host network keep reaching host loopback \
+                 services"
+            );
+        }
         // Selfexec launches are pinned to the legacy child topology
         // (the wrapper forks its own supervisor): routing them into
         // supervisor mode would exec the consumer's own binary with
@@ -238,7 +306,7 @@ impl Sandbox for Linux {
         // unsandboxed. The selfexec path enforces the policy itself
         // (selfexec.rs probes the child-topology direction).
         let unotify_spawn = use_wrapper
-            && (audit_wants_early || uds_enforced)
+            && (audit_wants_early || uds_enforced || deny_loopback_active)
             && unotify_supported
             && !crate::selfexec::selfexec_enabled();
 
@@ -466,10 +534,10 @@ impl Sandbox for Linux {
         // When allowed_hosts or a caller-supplied proxy socket is
         // set, network namespace isolation is implicitly enabled
         // (the in-namespace bridge only makes sense inside netns).
-        let effective_use_netns = cfg.profile.use_netns
-            || cfg.profile.allow_network_listeners
-            || connect_proxy_socket_local.is_some()
-            || cfg.network_proxy_socket.is_some();
+        // Same derivation as netns_launch above: the fork has run,
+        // so connect_proxy_socket_local.is_some() now equals
+        // !cfg.allowed_hosts.is_empty().
+        let effective_use_netns = netns_launch;
 
         // A network-namespace launch implies a PID namespace: inside
         // one, kill(-1) and pid-addressed signals only reach
@@ -1015,7 +1083,8 @@ impl Sandbox for Linux {
         let audit_wants = (cfg.profile.audit_file_access || cfg.profile.audit_network)
             && use_wrapper
             && cfg!(feature = "serde");
-        let mut unotify_wants = audit_wants || (uds_enforced && use_wrapper);
+        let mut unotify_wants =
+            audit_wants || (uds_enforced && use_wrapper) || deny_loopback_active;
         // Availability was decided at routing time with the
         // direction-aware probe (scope 2 works under the netns
         // modes' user namespace; scopes 0/1 work plain; only 3
@@ -1048,6 +1117,11 @@ impl Sandbox for Linux {
         }
         let mut unotify_audit_pipe = None;
         if unotify_wants {
+            // The loopback denial rides the same config as the UDS
+            // policy; when the UDS policy is being stripped for
+            // degradation, the loopback tokens survive (they were
+            // cleared from deny_loopback_active instead when their
+            // own backend is unavailable).
             let config_env = if uds_degraded {
                 // Strip the UDS tokens so the wrapper/selfexec never
                 // see a policy the launcher decided not to enforce;
@@ -1055,9 +1129,9 @@ impl Sandbox for Linux {
                 let mut stripped = cfg.profile.clone();
                 stripped.unix_socket_connect_policy =
                     crate::profile::UnixSocketConnectPolicy::AllowAll;
-                crate::env::unotify_env(&stripped)
+                crate::env::unotify_env(&stripped, deny_loopback_active, &loopback_allows)
             } else {
-                crate::env::unotify_env(&cfg.profile)
+                crate::env::unotify_env(&cfg.profile, deny_loopback_active, &loopback_allows)
             };
             if audit_wants {
                 let mut fds = [0i32; 2];
@@ -1072,13 +1146,14 @@ impl Sandbox for Linux {
                         command.env(&kv.0, &kv.1);
                     }
                     unotify_audit_pipe = Some((fds[0], fds[1]));
-                } else if uds_enforced {
+                } else if uds_enforced || deny_loopback_active {
                     // Fail-closed: without the pipe the wrapper never
-                    // forks the supervisor and the policy would be
-                    // silently unenforced.
+                    // forks the supervisor and the enforced connect
+                    // policies would be silently unenforced.
                     return Err(Error::Process(
-                        "unotify audit pipe creation failed while the \
-                         unix socket connect policy is active"
+                        "unotify audit pipe creation failed while an \
+                         enforced connect policy (unix socket connect \
+                         policy, loopback egress denial) is active"
                             .into(),
                     ));
                 } else {
@@ -1125,10 +1200,30 @@ impl Sandbox for Linux {
                 ctx.emit(AuditEvent::LayerApplied {
                     timestamp: ctx.timestamp(),
                     layer: SandboxLayer::UnotifySupervisor,
-                    detail: if uds_enforced {
-                        Some(LayerDetail::Other("connect broker (UDS policy)".into()))
-                    } else {
-                        None
+                    detail: {
+                        let enforced = match (uds_enforced, deny_loopback_active) {
+                            (true, true) => "connect broker (UDS policy + loopback deny)",
+                            (true, false) => "connect broker (UDS policy)",
+                            (false, true) => "connect broker (loopback deny)",
+                            (false, false) => "connect broker (audit-only)",
+                        };
+                        // The supervisor runs, but the loopback denial
+                        // could not be enforced (NOTIF_ADDFD missing,
+                        // inspection denied): the applied record must
+                        // say so instead of reading as the denial being
+                        // active.
+                        if deny_loopback && !deny_loopback_active {
+                            Some(LayerDetail::Other(format!(
+                                "{enforced}; loopback egress denial unavailable"
+                            )))
+                        } else if (false, false) == (uds_enforced, deny_loopback_active) {
+                            // Audit-only supervisor: no enforced policy,
+                            // and the pre-existing convention records no
+                            // detail — its events are its footprint.
+                            None
+                        } else {
+                            Some(LayerDetail::Other(enforced.into()))
+                        }
                     },
                 })?;
                 applied_layers.push(SandboxLayer::UnotifySupervisor);
@@ -1136,8 +1231,19 @@ impl Sandbox for Linux {
                 let reason = if !cfg.profile.audit_file_access
                     && !cfg.profile.audit_network
                     && !uds_policy_active
+                    && !deny_loopback
                 {
                     SkipReason::NotConfigured
+                } else if deny_loopback && !deny_loopback_active {
+                    if !use_wrapper {
+                        SkipReason::ComponentMissing("wrapper binary not available".into())
+                    } else {
+                        SkipReason::ComponentMissing(
+                            "connect broker unavailable; loopback egress \
+                             denial left unenforced"
+                                .into(),
+                        )
+                    }
                 } else if uds_policy_active && !use_wrapper {
                     SkipReason::ComponentMissing("wrapper binary not available".into())
                 } else if !cfg!(feature = "serde") {
