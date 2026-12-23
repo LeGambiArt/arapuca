@@ -694,13 +694,45 @@ assert rc == errno.ECONNREFUSED, rc
 
 // ─── selfexec twin path ──────────────────────────────────────────
 
-/// Drive the selfexec trampoline directly (the entry go-arapuca's C
-/// constructor calls): fork, enter a user+network namespace (so the
-/// supervisor can inspect the target on Yama hosts — the same
-/// configuration the wrapper-binary path gets from `unshare`), set
-/// the wrapper environment, and call
-/// `arapuca_handle_selfexec_if_wrapper`. The child execs into
-/// python3 under the full sandbox (Landlock + seccomp + broker).
+// The C-constructor twin: without the .init_array entry the direct
+// exec below would run the test binary's own main instead of the
+// trampoline. Mirrors the constructor go-arapuca installs.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe extern "C" fn constructor(
+    argc: libc::c_int,
+    argv: *const *const libc::c_char,
+    _env: *const *const libc::c_char,
+) {
+    if argc >= 2 {
+        let wrapper = unsafe { libc::getenv(c"ARAPUCA_WRAPPER".as_ptr()) };
+        if !wrapper.is_null()
+            && unsafe { libc::strcmp(wrapper, c"1".as_ptr()) } == 0
+            && unsafe { libc::strcmp(*argv.add(1), c"--".as_ptr()) } == 0
+        {
+            arapuca::selfexec::arapuca_handle_selfexec_if_wrapper(argc, argv);
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static SELFEXEC_CONSTRUCTOR: unsafe extern "C" fn(
+    libc::c_int,
+    *const *const libc::c_char,
+    *const *const libc::c_char,
+) = constructor;
+
+/// Drive the selfexec trampoline through its SUPERVISOR role (the
+/// shape every selfexec launch takes under the parent topology):
+/// fork, enter a user+network namespace (so the supervisor can
+/// inspect the target on Yama hosts — the same configuration the
+/// wrapper-binary path gets from `unshare`), pin this executable,
+/// set the wrapper contract plus the supervisor sentinel, and exec
+/// the test binary with argv ["--", python3, script]. The
+/// constructor dispatches into run_supervisor_mode, which forks the
+/// wrapper-role child; the whole chain re-raises the probe's exit
+/// status.
 #[cfg(target_os = "linux")]
 fn run_selfexec(unotify_config: Option<&str>, script: &str) -> (Option<i32>, String) {
     use std::ffi::CString;
@@ -733,6 +765,7 @@ fn run_selfexec(unotify_config: Option<&str>, script: &str) -> (Option<i32>, Str
         // NUL-terminated literals.
         unsafe {
             libc::setenv(c"ARAPUCA_WRAPPER".as_ptr(), c"1".as_ptr(), 1);
+            libc::setenv(c"ARAPUCA_SUPERVISOR".as_ptr(), c"1".as_ptr(), 1);
             libc::setenv(
                 c"ARAPUCA_READ_PATHS".as_ptr(),
                 c"/usr:/lib:/lib64:/bin:/sbin:/etc".as_ptr(),
@@ -772,6 +805,8 @@ fn run_selfexec(unotify_config: Option<&str>, script: &str) -> (Option<i32>, Str
             // SAFETY: fcntl clearing CLOEXEC on our own descriptor.
             libc::fcntl(pinned, libc::F_SETFD, 0);
         }
+        // SAFETY: execve of our own binary with a NUL-terminated
+        // argv array; on failure the child exits with the errno.
         let exe = std::env::current_exe().expect("current exe");
         let argv: Vec<CString> = vec![
             CString::new(exe.to_string_lossy().as_bytes().to_vec()).unwrap(),
@@ -782,13 +817,12 @@ fn run_selfexec(unotify_config: Option<&str>, script: &str) -> (Option<i32>, Str
         ];
         let mut cargv: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
         cargv.push(std::ptr::null());
-        // Never returns: applies the sandbox and execs python3.
-        // (Safe by signature; it _exit()s or execve()s internally.)
-        arapuca::selfexec::arapuca_handle_selfexec_if_wrapper(
-            (cargv.len() - 1) as libc::c_int,
-            cargv.as_ptr(),
-        );
-        unreachable!();
+        // The constructor fires in the exec'ed binary and never
+        // returns here.
+        unsafe {
+            libc::execv(argv[0].as_ptr(), cargv.as_mut_ptr());
+            libc::_exit(98);
+        }
     }
     // Parent: capture stdout, reap.
     // SAFETY: read end of a valid pipe.

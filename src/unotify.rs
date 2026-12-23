@@ -2508,20 +2508,6 @@ fn probe_unotify_support() -> bool {
     probe_seccomp_unotify()
 }
 
-/// Availability for the legacy child topology (selfexec): the
-/// supervisor is the target's child and must inspect its PARENT —
-/// denied by Yama ptrace_scope >= 1 without a user namespace.
-/// Own cache: the parent- and child-direction probes answer
-/// different questions and must not poison each other's result
-/// (on a Yama-1 host the plain probe caches `true` and would mask
-/// the child-direction denial until run time).
-static AVAILABLE_CHILD_TOPOLOGY: OnceLock<bool> = OnceLock::new();
-
-pub fn unotify_available_child_topology() -> bool {
-    *AVAILABLE_CHILD_TOPOLOGY
-        .get_or_init(|| probe_proc_mem_access_child_to_parent() && probe_seccomp_unotify())
-}
-
 static AVAILABLE_USERNS: OnceLock<bool> = OnceLock::new();
 
 /// Availability for a supervisor that will run INSIDE a user
@@ -2573,30 +2559,6 @@ fn probe_proc_mem_access_parent_to_child() -> bool {
         libc::waitpid(pid, &mut status, 0);
     }
     ok
-}
-
-fn probe_proc_mem_access_child_to_parent() -> bool {
-    // The legacy child-topology relationship: the supervisor (a
-    // child process) reads the target's (its parent's)
-    // /proc/<pid>/mem. Under Yama ptrace_scope=1 this is blocked
-    // without a user namespace.
-    let parent_pid = unsafe { libc::getpid() };
-    // SAFETY: single-threaded at probe time (called during sandbox init).
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return false;
-    }
-    if pid == 0 {
-        // Child: try to open the parent's /proc/<pid>/mem.
-        let mem_path = format!("/proc/{parent_pid}/mem");
-        let ok = std::fs::File::open(&mem_path).is_ok();
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
-    }
-
-    // Parent: wait for child and check exit code.
-    let mut status: libc::c_int = 0;
-    let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
-    ret > 0 && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }
 
 fn probe_seccomp_unotify() -> bool {
@@ -2754,225 +2716,6 @@ pub fn builtin_unix_deny_roots() -> Vec<String> {
     .collect()
 }
 
-/// FDs returned by `fork_unotify_supervisor` for the caller to use.
-pub struct UnotifyFds {
-    /// Parent end of the socketpair for sending the listener FD.
-    pub socketpair_parent: RawFd,
-    /// Read end of the readiness pipe.
-    pub readiness_read: RawFd,
-}
-
-// ─── Fork supervisor ──────────────────────────────────────────────
-
-/// Fork the unotify supervisor child process.
-///
-/// The supervisor is forked BEFORE any seccomp filters are installed
-/// to avoid inheriting the USER_NOTIF filter (which would deadlock
-/// on the supervisor's own openat calls). The listener FD number is
-/// sent to the supervisor via write() on a socketpair; the supervisor
-/// duplicates it via pidfd_getfd().
-///
-/// Uses a **deferred readiness protocol**: the readiness pipe is
-/// returned to the caller, not polled internally. The caller must:
-/// 1. Poll `readiness_read` (confirms supervisor is alive)
-/// 2. Install normal seccomp filters
-/// 3. Install USER_NOTIF filter LAST → get listener FD
-/// 4. Write listener FD number via `write(socketpair_parent, &fd)`
-/// 5. Close socketpair_parent (keep listener_fd for pidfd_getfd)
-///
-/// The supervisor reads the FD number, duplicates it via pidfd_getfd.
-///
-/// `audit_write_fd` is the write end of the audit pipe (created by
-/// the library, passed via ARAPUCA_UNOTIFY_AUDIT_FD).
-pub fn fork_unotify_supervisor(
-    config: &UnotifyConfig,
-    audit_write_fd: RawFd,
-    seccomp_debug: bool,
-) -> crate::Result<UnotifyFds> {
-    // Create Unix socketpair for PID + FD number passing.
-    let mut sv = [0i32; 2];
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-            0,
-            sv.as_mut_ptr(),
-        )
-    } != 0
-    {
-        return Err(Error::Process(format!(
-            "unotify: socketpair: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let sp_parent = sv[0];
-    let sp_child = sv[1];
-
-    // Create readiness pipe.
-    let mut pipe_fds = [0i32; 2];
-    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        unsafe {
-            libc::close(sp_parent);
-            libc::close(sp_child);
-        }
-        return Err(Error::Process(format!(
-            "unotify: pipe2: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let readiness_read = pipe_fds[0];
-    let readiness_write = pipe_fds[1];
-
-    let parent_pid = unsafe { libc::getpid() };
-
-    // Serialize config for the child (consumed after fork via COW).
-    let child_config = UnotifyConfig {
-        audit_file_access: config.audit_file_access,
-        audit_network: config.audit_network,
-        bridge_port: config.bridge_port,
-        dns_port: config.dns_port,
-        enforce_network: config.enforce_network,
-        enforce_unix_connect: config.enforce_unix_connect,
-        deny_loopback: config.deny_loopback,
-        loopback_allows: config.loopback_allows.clone(),
-        unix_deny_roots: config.unix_deny_roots.clone(),
-    };
-
-    // SAFETY: single-threaded at this point (between bridge fork and
-    // seccomp apply, no threads spawned).
-    let child_pid = unsafe { libc::fork() };
-    if child_pid < 0 {
-        unsafe {
-            libc::close(sp_parent);
-            libc::close(sp_child);
-            libc::close(readiness_read);
-            libc::close(readiness_write);
-        }
-        return Err(Error::Process(format!(
-            "unotify: fork: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-
-    if child_pid == 0 {
-        // ── Supervisor child ─────────────────────────────────
-        // All error exits use _exit (child can never return).
-
-        unsafe { libc::close(sp_parent) };
-        unsafe { libc::close(readiness_read) };
-
-        // Close all FDs >= 3 except those we need. The supervisor never
-        // execs, so an incomplete sweep aborts: the parent observes it
-        // through the readiness pipe EOF/timeout.
-        // SAFETY: fds are valid.
-        if unsafe { crate::bridge::close_fds_except(&[sp_child, readiness_write, audit_write_fd]) }
-            .is_err()
-        {
-            // SAFETY: exiting a forked child with no allocated state.
-            unsafe { libc::_exit(1) };
-        }
-
-        // Ignore SIGPIPE (audit pipe writes may fail).
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-
-        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
-            unsafe { libc::_exit(1) };
-        }
-        if unsafe { libc::getppid() } != parent_pid {
-            unsafe { libc::_exit(1) };
-        }
-        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
-            unsafe { libc::_exit(1) };
-        }
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } != 0 {
-            unsafe { libc::_exit(1) };
-        }
-
-        // Apply the supervisor's own seccomp allowlist.
-        #[cfg(seccomp_supported)]
-        if let Err(_e) = apply_supervisor_seccomp(seccomp_debug) {
-            crate::wrapper::write_stderr("unotify supervisor: seccomp failed\n");
-            unsafe { libc::_exit(1) };
-        }
-
-        // Set audit pipe to non-blocking to avoid stalling on full pipe.
-        unsafe {
-            let flags = libc::fcntl(audit_write_fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(audit_write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-
-        // Signal readiness: supervisor is alive, seccomp applied,
-        // waiting for the listener FD.
-        unsafe {
-            libc::write(readiness_write, [1u8].as_ptr().cast(), 1);
-            libc::close(readiness_write);
-        }
-
-        // Read the wrapper's host PID and listener FD number from
-        // the socketpair. The PID may differ from parent_pid when
-        // pidns is active (the wrapper forks after the supervisor).
-        let mut msg = [0u8; 8];
-        if !read_exact_raw(sp_child, &mut msg) {
-            unsafe {
-                libc::close(sp_child);
-                libc::_exit(1);
-            }
-        }
-        let wrapper_pid = i32::from_ne_bytes(msg[..4].try_into().unwrap());
-        let remote_fd = i32::from_ne_bytes(msg[4..].try_into().unwrap());
-        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, wrapper_pid, 0i32) } as i32;
-        if pidfd < 0 {
-            crate::wrapper::write_stderr("unotify supervisor: pidfd_open failed\n");
-            unsafe {
-                libc::close(sp_child);
-                libc::_exit(1);
-            }
-        }
-        let listener_fd =
-            unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd, remote_fd, 0u32) } as i32;
-        unsafe { libc::close(pidfd) };
-        if listener_fd < 0 {
-            crate::wrapper::write_stderr("unotify supervisor: pidfd_getfd failed\n");
-            unsafe {
-                libc::close(sp_child);
-                libc::_exit(1);
-            }
-        }
-
-        // Acknowledge the handover BEFORE the wrapper execs: the
-        // listener fd is CLOEXEC on the wrapper side, so the dup must
-        // win the race against execve or the filter loses its only
-        // listener and every intercepted syscall returns ENOSYS. The
-        // wrapper blocks on this ack; a supervisor that dies before
-        // duplicating closes the socketpair without writing (EOF).
-        unsafe {
-            libc::write(sp_child, [1u8].as_ptr().cast(), 1);
-            libc::close(sp_child);
-        }
-
-        // Enter the supervisor loop and exit with its historical
-        // status (the legacy child's lifecycle is pdeathsig-managed;
-        // there is nothing to reap).
-        let _ = supervisor_loop(listener_fd, audit_write_fd, &child_config, None);
-        unsafe { libc::_exit(0) };
-    }
-
-    // ── Parent (wrapper) ─────────────────────────────────────
-    // (continues in the caller — install filter, write PID+FD,
-    // then proceed to exec)
-    unsafe {
-        libc::close(sp_child);
-        libc::close(readiness_write);
-    }
-
-    Ok(UnotifyFds {
-        socketpair_parent: sp_parent,
-        readiness_read,
-    })
-}
-
 // ─── Supervisor mode ───────────────────────────────────────────────
 //
 // The parent-topology entry point: the launcher spawns the arapuca
@@ -3041,6 +2784,16 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // SAFETY: prctl with scalar arguments.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
         write_stderr("arapuca: supervisor: PR_SET_DUMPABLE failed\n");
+        unsafe { libc::_exit(1) };
+    }
+    // 2b. NO_NEW_PRIVS as early as possible: the supervisor process
+    //     re-runs the consumer's constructors under selfexec — code
+    //     that predates every sandbox layer here — so closing the
+    //     setuid-execution avenue starts now, not after the fork.
+    //     Idempotent with the seccomp requirement later.
+    // SAFETY: prctl with scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } != 0 {
+        write_stderr("arapuca: supervisor: PR_SET_NO_NEW_PRIVS failed\n");
         unsafe { libc::_exit(1) };
     }
 
@@ -3138,7 +2891,12 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // SAFETY: getpid is always safe. Sampled BEFORE the fork so the
     // child's pdeathsig race check compares against the real parent.
     let supervisor_pid = unsafe { libc::getpid() };
-    // SAFETY: single-threaded at this point (fresh exec, no threads).
+    // SAFETY: fork from a possibly-multithreaded process: under
+    // selfexec this process is the consumer binary, so application
+    // constructors may have spawned threads before we got here. The
+    // fork child runs only async-signal-safe code until the exec; the
+    // seccomp filters go in with TSYNC after the fork so those
+    // threads are covered too.
     let child_pid = unsafe { libc::fork() };
     WRAPPER_PID.store(child_pid, std::sync::atomic::Ordering::Release);
     if child_pid < 0 {
@@ -3249,18 +3007,25 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
             ))
             .collect();
 
-        // argv: [arapuca, --, <cmd>...]
-        let argv: Vec<std::ffi::CString> =
-            std::iter::once(std::ffi::CString::new("arapuca").unwrap_or_default())
-                .chain(std::iter::once(
-                    std::ffi::CString::new("--").unwrap_or_default(),
-                ))
-                .chain(
-                    args[cmd_start..]
-                        .iter()
-                        .map(|a| std::ffi::CString::new(a.as_str()).unwrap_or_default()),
-                )
-                .collect();
+        // argv: [own argv[0], --, <cmd>...]: the wrapper-role child
+        // should not present a foreign argv[0] — under selfexec the
+        // exec'ed binary is the consumer executable, and its argv[0]
+        // (what the target later sees in /proc, or a Go runtime
+        // reads for os.Args) must match the binary that runs.
+        let argv0 = args
+            .first()
+            .map(|a| std::ffi::CString::new(a.as_str()).unwrap_or_default())
+            .unwrap_or_default();
+        let argv: Vec<std::ffi::CString> = std::iter::once(argv0)
+            .chain(std::iter::once(
+                std::ffi::CString::new("--").unwrap_or_default(),
+            ))
+            .chain(
+                args[cmd_start..]
+                    .iter()
+                    .map(|a| std::ffi::CString::new(a.as_str()).unwrap_or_default()),
+            )
+            .collect();
 
         let argv_ptrs: Vec<*const libc::c_char> = argv
             .iter()
@@ -3289,6 +3054,21 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // ── Supervisor parent ────────────────────────────────────────
     // SAFETY: close the fork-child-side socketpair end.
     unsafe { libc::close(sp_child) };
+
+    // Ignore SIGPIPE for the supervisor's lifetime: its audit-pipe
+    // and socketpair writes must degrade to error returns, not kill
+    // the process. Under selfexec this image is the consumer
+    // binary, whose constructor context has disarmed nothing (the
+    // arapuca binary gets the ignore from Rust's std init; a Go
+    // consumer gets nothing), and the audit pipe's read end is the
+    // embedder's to close at any time — a default-disposition
+    // SIGPIPE there would take down the whole run through pdeathsig
+    // instead of dropping events. Parent branch only: the fork
+    // child execs onward and does not run this code.
+    // SAFETY: signal disposition change on self.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
 
     // The caller's extra_fds window ([3, 3+E)) is for the TARGET; the
     // fork child passes it through to the wrapper. Holding copies for
@@ -3751,9 +3531,11 @@ fn apply_supervisor_seccomp(debug: bool) -> crate::Result<()> {
         })?;
 
     // clone3 → ENOSYS so glibc falls back to clone (which is not in
-    // the allowlist either — the supervisor is single-threaded). This
-    // must be a separate stacked filter because seccompiler only
-    // supports one match action per filter.
+    // the allowlist either — the supervisor must not spawn threads;
+    // constructor-spawned ones predate the filter and are covered by
+    // TSYNC, not by clone denial). This must be a separate stacked
+    // filter because seccompiler only supports one match action per
+    // filter.
     let mut clone3_deny: HashMap<i64, Vec<SeccompRule>> = HashMap::new();
     clone3_deny.insert(libc::SYS_clone3, vec![]);
     let clone3_filter = SeccompFilter::new(
@@ -3771,60 +3553,19 @@ fn apply_supervisor_seccomp(debug: bool) -> crate::Result<()> {
             })?;
 
     // Install clone3 ENOSYS first, then allowlist (last installed is
-    // checked first; most restrictive action wins).
-    seccompiler::apply_filter(&clone3_prog)
+    // checked first; most restrictive action wins). Both go in with
+    // TSYNC: the supervisor process is the consumer binary under
+    // selfexec, so application constructors may have spawned threads
+    // before this point — a per-thread apply would leave those
+    // threads unfiltered forever. A disallowed syscall in any thread
+    // is KillProcess, and the PDEATHSIG chain then takes down the
+    // target with the supervisor.
+    seccompiler::apply_filter_all_threads(&clone3_prog)
         .map_err(|e| Error::Seccomp(format!("install supervisor clone3 filter: {e}")))?;
-    seccompiler::apply_filter(&prog)
+    seccompiler::apply_filter_all_threads(&prog)
         .map_err(|e| Error::Seccomp(format!("install supervisor filter: {e}")))?;
 
-    log::info!("unotify supervisor: seccomp filter applied");
-    Ok(())
-}
-
-/// Poll the readiness pipe with a timeout.
-///
-/// Used by the caller after `fork_unotify_supervisor` returns to
-/// confirm the supervisor child is alive before proceeding.
-pub fn poll_readiness(readiness_fd: RawFd, timeout_ms: i32) -> crate::Result<()> {
-    let mut pfd = libc::pollfd {
-        fd: readiness_fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-
-    let poll_ret = loop {
-        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        if ret >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break ret;
-        }
-    };
-
-    if poll_ret == 0 {
-        return Err(Error::Process(
-            "unotify supervisor readiness timeout".into(),
-        ));
-    }
-    if poll_ret < 0 {
-        return Err(Error::Process(format!(
-            "unotify supervisor poll: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-
-    let mut buf = [0u8; 1];
-    let n = loop {
-        let ret = unsafe { libc::read(readiness_fd, buf.as_mut_ptr().cast(), 1) };
-        if ret >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break ret;
-        }
-    };
-
-    if n != 1 {
-        return Err(Error::Process(
-            "unotify supervisor readiness signal failed".into(),
-        ));
-    }
-
+    log::info!("unotify supervisor: seccomp filter applied (all threads)");
     Ok(())
 }
 

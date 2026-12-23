@@ -97,6 +97,28 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     let cmd = &args[2];
     let cmd_args = &args[2..];
 
+    // ── Supervisor-role dispatch ──────────────────────────────
+    // The launcher execs the same binary for the supervisor role:
+    // argv ["--", cmd, ...] plus ARAPUCA_SUPERVISOR=1 on top of the
+    // wrapper contract. The constructor contract is identical in
+    // both roles, so this dispatch — checked before the wrapper
+    // path, after the argv parse it hands its &[String] to — is the
+    // only thing that distinguishes them. A supervisor never runs
+    // the wrapper path, and run_supervisor_mode never returns. On
+    // architectures without seccomp user-notification the dispatch
+    // fails closed (an unguarded call would not even compile there)
+    // instead of falling through to a shape that would run the
+    // target without its supervisor.
+    if std::env::var_os("ARAPUCA_SUPERVISOR").as_deref() == Some(OsStr::new("1")) {
+        #[cfg(seccomp_supported)]
+        crate::unotify::run_supervisor_mode(&args);
+        #[cfg(not(seccomp_supported))]
+        {
+            write_stderr("arapuca: selfexec: supervisor mode requires seccomp support\n");
+            unsafe { libc::_exit(1) };
+        }
+    }
+
     // ── Defense-in-depth sentinel check ───────────────────────────
     // C side already verified, but replicate for safety.
     if std::env::var_os("ARAPUCA_WRAPPER").as_deref() != Some(OsStr::new("1")) {
@@ -235,10 +257,13 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
         }
     }
 
-    // ── Unotify supervisor ────────────────────────────────────
-    // Fork BEFORE Landlock, PID namespace, and seccomp.
-    // The supervisor reads /proc/<pid>/mem which Landlock
-    // excludes, and must be in the host PID namespace.
+    // ── Unotify supervisor handover (parent topology) ────────
+    // The launcher spawned this wrapper's supervisor, which forked
+    // us and passed its socketpair end via ARAPUCA_UNOTIFY_SP_FD.
+    // The supervisor is up by construction — it forked us — so
+    // there is no readiness protocol; the ack after the listener
+    // handover is the synchronization point. Config first (strict
+    // parse — a malformed value never degrades the policy).
     #[cfg(seccomp_supported)]
     let unotify_config = match crate::env::parse_unotify_config() {
         Ok(config) => config,
@@ -248,28 +273,24 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
         }
     };
     #[cfg(seccomp_supported)]
-    let unotify_fds = {
-        if let Some(ref config) = unotify_config {
-            // Fail-closed for enforced connect policies. The probe is
-            // the CHILD-topology direction (this wrapper forks its
-            // own supervisor, which inspects its parent) — NOT the
-            // plain parent→child probe the launcher uses. The
-            // launcher already gated both policies on this probe;
-            // reaching here with a failing one means the kernel
-            // state drifted mid-launch — the config is already
-            // baked, so the only options are a refused launch or a
-            // broker that fail-closes EVERY connect, and the refusal
-            // is the diagnosable one.
-            if (config.enforce_unix_connect || config.deny_loopback)
-                && (!crate::unotify::unotify_available_child_topology()
-                    || !crate::unotify::addfd_available())
-            {
+    let unotify_sp_fd: Option<i32> = {
+        let sp: Option<i32> = crate::wrapper::env_fd(
+            "ARAPUCA_UNOTIFY_SP_FD",
+            crate::wrapper::EnvFdRole::SocketPair,
+        )
+        .unwrap_or_else(|e| {
+            write_stderr(&format!("arapuca: selfexec: {e}\n"));
+            unsafe { libc::_exit(1) };
+        });
+        match (sp, unotify_config.as_ref()) {
+            (Some(fd), _) => Some(fd),
+            (None, Some(config)) if config.enforce_unix_connect || config.deny_loopback => {
+                // Fail-closed: an enforced connect policy is active
+                // but the launcher did not provide a supervisor.
                 write_stderr(
                     "arapuca: selfexec: connect broker policies (unix socket \
-                     connect policy, loopback egress denial) require seccomp \
-                     user notification with NOTIF_ADDFD support (kernel >= 5.9, \
-                     ptrace access; Yama ptrace_scope >= 2 denies the capless \
-                     child-topology direction)\n",
+                     connect policy, loopback egress denial) require the \
+                     unotify supervisor (ARAPUCA_UNOTIFY_SP_FD not set)\n",
                 );
                 write_stderr(
                     "arapuca: selfexec: opt out with --allow-unix-socket-connect \
@@ -280,44 +301,9 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
                 );
                 unsafe { libc::_exit(125) };
             }
-            // The audit pipe is optional: policy-only runs pass -1.
-            // The audit pipe is optional: policy-only runs pass -1,
-            // which means "no pipe" rather than a descriptor number.
-            let unotify_audit_fd = match std::env::var("ARAPUCA_UNOTIFY_AUDIT_FD") {
-                Err(_) => -1,
-                Ok(v) if v.trim() == "-1" => -1,
-                Ok(_) => crate::wrapper::env_fd(
-                    "ARAPUCA_UNOTIFY_AUDIT_FD",
-                    crate::wrapper::EnvFdRole::Pipe,
-                )
-                .unwrap_or_else(|e| {
-                    write_stderr(&format!("arapuca: selfexec: {e}\n"));
-                    unsafe { libc::_exit(1) };
-                })
-                .unwrap_or(-1),
-            };
-            match crate::unotify::fork_unotify_supervisor(config, unotify_audit_fd, seccomp_debug) {
-                Ok(fds) => {
-                    audit_layer(audit_fd, "UnotifySupervisor", true, None);
-                    Some(fds)
-                }
-                Err(e) => {
-                    if config.enforce_unix_connect || config.deny_loopback {
-                        write_stderr(&format!("arapuca: selfexec: unotify supervisor: {e}\n"));
-                        write_stderr(
-                            "arapuca: selfexec: refusing to run without the enforced \
-                             connect policies (unix socket connect policy, loopback \
-                             egress denial)\n",
-                        );
-                        unsafe { libc::_exit(125) };
-                    }
-                    audit_layer(audit_fd, "UnotifySupervisor", false, Some(&e.to_string()));
-                    write_stderr(&format!("arapuca: selfexec: unotify supervisor: {e}\n"));
-                    None
-                }
-            }
-        } else {
-            None
+            // Audit-only features tolerate the missing supervisor
+            // (the launcher skips it when unavailable).
+            (None, _) => None,
         }
     };
 
@@ -552,8 +538,14 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     }
 
     // ── Install USER_NOTIF filter LAST + send listener FD ────────
+    // Must be after normal seccomp filters so USER_NOTIF is the
+    // most recently installed filter (required for CONTINUE flag).
+    // The supervisor (our parent) is up by construction — it forked
+    // us — so the handover starts with no readiness poll: write
+    // [host_pid, listener_fd], wait for the ack, exec only after the
+    // supervisor holds the listener.
     #[cfg(seccomp_supported)]
-    if let Some(ref fds) = unotify_fds {
+    if let Some(sp_fd) = unotify_sp_fd {
         // Both enforced connect policies (UDS policy, loopback egress
         // denial) carry the same weight below: arch-mismatched entries
         // must die instead of bypassing the broker, and a filter that
@@ -562,117 +554,98 @@ fn run_wrapper_path(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
         let policy_active = unotify_config
             .as_ref()
             .is_some_and(|c| c.enforce_unix_connect || c.deny_loopback);
-        match crate::unotify::poll_readiness(fds.readiness_read, 5000) {
-            Ok(()) => {
-                unsafe { libc::close(fds.readiness_read) };
-                if let Some(ref config) = unotify_config {
-                    let syscalls = crate::unotify::target_syscalls(
-                        config.audit_file_access,
-                        config.audit_network,
-                        config.enforce_unix_connect,
-                        config.deny_loopback,
-                    );
-                    // The host PID is needed by the supervisor for
-                    // pidfd_open(). In a PID namespace, getpid() returns
-                    // the namespace-local PID (1), so we use the host PID
-                    // piped from fork_into_pidns(). Outside a PID namespace,
-                    // read_host_pid() reads /proc/self/stat — must happen
-                    // BEFORE install_unotify_filter() because the filter
-                    // intercepts openat and would deadlock.
-                    let host_pid = pidns_host_pid.unwrap_or_else(crate::unotify::read_host_pid);
-                    // Under the UDS connect policy, arch-mismatched
-                    // entries (int 0x80 compat) must die instead of
-                    // bypassing the broker.
-                    let build = if config.enforce_unix_connect || config.deny_loopback {
-                        crate::unotify::build_unotify_bpf_kill_arch
-                    } else {
-                        crate::unotify::build_unotify_bpf
-                    };
-                    match build(&syscalls)
-                        .and_then(|bpf| crate::unotify::install_unotify_filter(&bpf))
-                    {
-                        Ok(listener_fd) => {
-                            let mut msg = [0u8; 8];
-                            msg[..4].copy_from_slice(&host_pid.to_ne_bytes());
-                            msg[4..].copy_from_slice(&listener_fd.to_ne_bytes());
-                            if !crate::unotify::write_all_raw(fds.socketpair_parent, &msg) {
-                                write_stderr(&format!(
-                                    "arapuca: selfexec: send unotify fd: {}\n",
-                                    std::io::Error::last_os_error()
-                                ));
-                                unsafe { libc::_exit(1) };
-                            }
-                            // Wait for the supervisor to duplicate the
-                            // listener fd BEFORE exec (see bin/arapuca.rs).
-                            if !crate::unotify::wait_fd_ack(fds.socketpair_parent, 5000) {
-                                // Same fail-closed contract as the
-                                // wrapper binary: a supervisor that
-                                // never took over leaves the
-                                // just-installed USER_NOTIF filter
-                                // orphaned, and the trampoline's own
-                                // execve would block forever in
-                                // seccomp_do_user_notification with
-                                // no listener to answer — the caller
-                                // sees a healthy launch whose child
-                                // never runs. Fail closed in every
-                                // mode; the audit features are lost
-                                // either way.
-                                write_stderr(
-                                    "arapuca: selfexec: unotify supervisor did not \
-                                     take over the listener fd\n",
-                                );
-                                write_stderr(
-                                    "arapuca: selfexec: refusing to continue with an \
-                                     orphaned syscall filter\n",
-                                );
-                                unsafe {
-                                    libc::close(fds.socketpair_parent);
-                                    libc::_exit(125);
+        if let Some(ref config) = unotify_config {
+            let syscalls = crate::unotify::target_syscalls(
+                config.audit_file_access,
+                config.audit_network,
+                config.enforce_unix_connect,
+                config.deny_loopback,
+            );
+            // The host PID is needed by the supervisor for
+            // pidfd_open(). In a PID namespace, getpid() returns
+            // the namespace-local PID (1), so we use the host PID
+            // piped from fork_into_pidns(). Outside a PID namespace,
+            // read_host_pid() reads /proc/self/stat — must happen
+            // BEFORE install_unotify_filter() because the filter
+            // intercepts openat and would deadlock.
+            let host_pid = pidns_host_pid.unwrap_or_else(crate::unotify::read_host_pid);
+            // Under an enforced connect policy, arch-mismatched
+            // entries (int 0x80 compat) must die instead of
+            // bypassing the broker.
+            let build = if config.enforce_unix_connect || config.deny_loopback {
+                crate::unotify::build_unotify_bpf_kill_arch
+            } else {
+                crate::unotify::build_unotify_bpf
+            };
+            match build(&syscalls).and_then(|bpf| crate::unotify::install_unotify_filter(&bpf)) {
+                Ok(listener_fd) => {
+                    let mut msg = [0u8; 8];
+                    msg[..4].copy_from_slice(&host_pid.to_ne_bytes());
+                    msg[4..].copy_from_slice(&listener_fd.to_ne_bytes());
+                    if !crate::unotify::write_all_raw(sp_fd, &msg) {
+                        write_stderr(&format!(
+                            "arapuca: selfexec: send unotify fd: {}\n",
+                            std::io::Error::last_os_error()
+                        ));
+                        unsafe { libc::_exit(1) };
+                    }
+                    // Wait for the supervisor to duplicate the
+                    // listener fd BEFORE exec: the fd is CLOEXEC,
+                    // so an exec that wins the race against the
+                    // dup orphans the filter (every intercepted
+                    // syscall would return ENOSYS). A supervisor
+                    // that exited and one that is merely slow both
+                    // mean "no ack", but only the first is
+                    // hopeless; report them apart.
+                    match crate::unotify::wait_fd_ack_outcome(sp_fd, 5000) {
+                        crate::unotify::AckOutcome::Acked => {}
+                        outcome => {
+                            let why = match outcome {
+                                crate::unotify::AckOutcome::SupervisorGone => {
+                                    "exited before taking over the listener fd"
                                 }
-                            }
+                                _ => "did not take over the listener fd within 5s",
+                            };
+                            // A supervisor that never took over
+                            // leaves the just-installed USER_NOTIF
+                            // filter orphaned: the wrapper's own
+                            // execve would then block forever in
+                            // seccomp_do_user_notification with no
+                            // listener to answer — a silent hang of
+                            // the whole launch. Fail closed in every
+                            // mode: the audit features are lost
+                            // either way, and a hang is strictly
+                            // worse than a diagnosable exit.
+                            write_stderr(&format!("arapuca: selfexec: unotify supervisor {why}\n"));
+                            write_stderr(
+                                "arapuca: selfexec: refusing to continue with an \
+                                 orphaned syscall filter\n",
+                            );
                             unsafe {
-                                libc::close(fds.socketpair_parent);
+                                libc::close(sp_fd);
+                                libc::_exit(125);
                             }
                         }
-                        Err(e) => {
-                            if policy_active {
-                                write_stderr(&format!("arapuca: selfexec: unotify filter: {e}\n"));
-                                write_stderr(
-                                    "arapuca: selfexec: refusing to run without the enforced \
-                                     connect policies (unix socket connect policy, \
-                                     loopback egress denial)\n",
-                                );
-                                unsafe {
-                                    libc::close(fds.socketpair_parent);
-                                    libc::_exit(125);
-                                }
-                            }
-                            write_stderr(&format!("arapuca: selfexec: unotify filter: {e}\n"));
-                            unsafe { libc::close(fds.socketpair_parent) };
+                    }
+                    // Keep listener_fd open — the supervisor
+                    // duplicated it above. CLOEXEC closes it at exec.
+                    unsafe { libc::close(sp_fd) };
+                }
+                Err(e) => {
+                    if policy_active {
+                        write_stderr(&format!("arapuca: selfexec: unotify filter: {e}\n"));
+                        write_stderr(
+                            "arapuca: selfexec: refusing to run without the enforced \
+                             connect policies (unix socket connect policy, loopback \
+                             egress denial)\n",
+                        );
+                        unsafe {
+                            libc::close(sp_fd);
+                            libc::_exit(125);
                         }
                     }
-                } else {
-                    unsafe { libc::close(fds.socketpair_parent) };
-                }
-            }
-            Err(e) => {
-                if policy_active {
-                    write_stderr(&format!("arapuca: selfexec: unotify supervisor: {e}\n"));
-                    write_stderr(
-                        "arapuca: selfexec: refusing to run without the enforced connect \
-                         policies (unix socket connect policy, loopback egress \
-                         denial)\n",
-                    );
-                    unsafe {
-                        libc::close(fds.readiness_read);
-                        libc::close(fds.socketpair_parent);
-                        libc::_exit(125);
-                    }
-                }
-                write_stderr("arapuca: selfexec: unotify supervisor readiness timeout\n");
-                unsafe {
-                    libc::close(fds.readiness_read);
-                    libc::close(fds.socketpair_parent);
+                    write_stderr(&format!("arapuca: selfexec: unotify filter: {e}\n"));
+                    unsafe { libc::close(sp_fd) };
                 }
             }
         }
