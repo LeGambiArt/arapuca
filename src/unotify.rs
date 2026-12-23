@@ -2040,22 +2040,117 @@ fn respond_errno(listener_fd: RawFd, notif: &libc::seccomp_notif, errno: i32) ->
 pub(crate) const HANDOVER_TAG: u8 = b'H';
 pub(crate) const SKIP_TAG: u8 = b'S';
 
-/// Read exactly `buf.len()` bytes, retrying on EINTR and short reads.
-fn read_exact_raw(fd: RawFd, buf: &mut [u8]) -> bool {
+/// How long the supervisor waits for the wrapper to reach the listener
+/// handover. Wrapper startup through the handover (exec, PATH
+/// resolution, Landlock, the seccomp allowlist, the unotify build) is
+/// milliseconds warm and can stretch under load; 30s separates slow
+/// from wedged — a wrapper past it is killed and the launch failed
+/// instead of hanging the run forever.
+const HANDOVER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Outcome of a deadline-bounded handover read.
+enum HandoverRead {
+    /// All requested bytes arrived.
+    Data,
+    /// The channel closed: EOF or an unrecoverable error before the
+    /// first byte of the read.
+    Closed,
+    /// The deadline passed before the read completed.
+    Timeout,
+}
+
+/// Read exactly `buf.len()` bytes from the socketpair before
+/// `deadline`, retrying on EINTR and short reads. `Closed` is returned
+/// for EOF or an unrecoverable error at any point in the read,
+/// including after partial data arrived; a read with partial data
+/// that stalls past the deadline returns `Timeout` — the wrapper
+/// sends each message in a single write, so a partial read means the
+/// peer is wedged mid-write or died mid-send.
+fn read_exact_deadline(fd: RawFd, buf: &mut [u8], deadline: std::time::Instant) -> HandoverRead {
     let mut offset = 0;
-    while offset < buf.len() {
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return HandoverRead::Timeout;
+        };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll on a valid socketpair end.
+        let ret = unsafe { libc::poll(&mut pfd, 1, remaining.as_millis() as i32) };
+        if ret < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return HandoverRead::Closed;
+        }
+        if ret == 0 {
+            return HandoverRead::Timeout;
+        }
+        // SAFETY: read of the polled socketpair end.
         let n = unsafe { libc::read(fd, buf[offset..].as_mut_ptr().cast(), buf.len() - offset) };
         if n > 0 {
             offset += n as usize;
-        } else if n == 0 {
-            return false;
-        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            return false;
+            if offset == buf.len() {
+                return HandoverRead::Data;
+            }
+        } else if n == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            // EOF, or an error other than EINTR: the channel is gone.
+            return HandoverRead::Closed;
         }
     }
-    true
+}
+
+/// One deadline-bounded handover read with the shared failure exits:
+/// a closed channel ends the run with the wrapper's real status and
+/// the accurate no-handover message; a timeout kills the wrapper
+/// first (kill-or-wait: it may still live), reaps it, and fails with
+/// the distinct launch-failure code.
+fn handover_read(
+    fd: RawFd,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+    child_pid: i32,
+) -> Option<()> {
+    match read_exact_deadline(fd, buf, deadline) {
+        HandoverRead::Data => Some(()),
+        HandoverRead::Closed => {
+            crate::wrapper::write_stderr(
+                "arapuca: supervisor: no listener handover from the wrapper\n",
+            );
+            close_sp_and_raise(fd, child_pid);
+        }
+        HandoverRead::Timeout => {
+            crate::wrapper::write_stderr(
+                "arapuca: supervisor: wrapper did not reach \
+                 the listener handover in time\n",
+            );
+            // SAFETY: tgkill on our own child.
+            unsafe { libc::syscall(libc::SYS_tgkill, child_pid, child_pid, libc::SIGKILL) };
+            // SAFETY: sp_parent is a validated descriptor; EBADF is
+            // harmless after the kill.
+            unsafe { libc::close(fd) };
+            // Reap, then fail with the distinct launch-failure code:
+            // re-raising the SIGKILL would make the launch failure
+            // indistinguishable from the target's own OOM or a
+            // --timeout kill, and 125 is the code the launcher
+            // reports as a launch failure.
+            let mut wstatus: libc::c_int = 0;
+            loop {
+                // SAFETY: waitpid on our direct child.
+                let ret = unsafe { libc::waitpid(child_pid, &mut wstatus, 0) };
+                if ret == child_pid
+                    || !(ret < 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR))
+                {
+                    break;
+                }
+            }
+            // SAFETY: terminal exit.
+            unsafe { libc::_exit(125) };
+        }
+    }
 }
 
 /// Wait (bounded) for the supervisor's listener-handover ack on the
@@ -2905,7 +3000,10 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // SAFETY: fork from a possibly-multithreaded process: under
     // selfexec this process is the consumer binary, so application
     // constructors may have spawned threads before we got here. The
-    // fork child runs only async-signal-safe code until the exec; the
+    // fork child still performs allocating env/argv surgery before
+    // the exec — not async-signal-safe; a thread holding an allocator
+    // or environ lock at the fork instant can wedge the child. Doing
+    // the surgery before the fork is tracked follow-up work. The
     // seccomp filters go in with TSYNC after the fork so those
     // threads are covered too.
     let child_pid = unsafe { libc::fork() };
@@ -3216,10 +3314,8 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // runs, and a dead child's exit code or signal is never masked to
     // a fixed one.
     let mut tag = [0u8; 1];
-    if !read_exact_raw(sp_parent, &mut tag) {
-        write_stderr("arapuca: supervisor: no listener handover from the wrapper\n");
-        close_sp_and_raise(sp_parent, child_pid);
-    }
+    let handover_deadline = std::time::Instant::now() + HANDOVER_DEADLINE;
+    handover_read(sp_parent, &mut tag, handover_deadline, child_pid);
     if tag[0] == SKIP_TAG {
         // The filter install failed and the wrapper continues without
         // it (announced on its stderr). Supervision fails closed here:
@@ -3240,10 +3336,7 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
         close_sp_and_raise(sp_parent, child_pid);
     }
     let mut msg = [0u8; 8];
-    if !read_exact_raw(sp_parent, &mut msg) {
-        write_stderr("arapuca: supervisor: no listener handover from the wrapper\n");
-        close_sp_and_raise(sp_parent, child_pid);
-    }
+    handover_read(sp_parent, &mut msg, handover_deadline, child_pid);
     let wrapper_pid = i32::from_ne_bytes(msg[..4].try_into().unwrap());
     let remote_fd = i32::from_ne_bytes(msg[4..].try_into().unwrap());
     // SAFETY: pidfd_open on the wrapper (our descendant).

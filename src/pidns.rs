@@ -121,7 +121,11 @@ pub fn fork_into_pidns(
         unsafe { libc::_exit(1) };
     }
 
-    // SAFETY: single-threaded, no async-signal-unsafe state.
+    // SAFETY: fork — under selfexec this image re-runs the consumer's
+    // constructors, which may have spawned threads, and the child
+    // below returns into the rest of the setup sequence, which
+    // allocates: not async-signal-safe in a multithreaded parent.
+    // Pre-forking the child's setup is tracked follow-up work.
     let child_pid = unsafe { libc::fork() };
 
     if child_pid < 0 {
