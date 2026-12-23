@@ -428,6 +428,17 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// The TCP port the in-namespace bridge and CONNECT proxy listen
+    /// on.
+    ///
+    /// A method rather than a field so the shape cannot suggest
+    /// configurability: the port is a fixed public-API contract (see
+    /// [`crate::env::BRIDGE_PORT`]) that downstream consumers build
+    /// proxy URLs against.
+    pub fn bridge_port(&self) -> u16 {
+        crate::env::BRIDGE_PORT
+    }
+
     /// Effective signal-scoping request: `None` follows the seccomp
     /// profile (Strict locks it on, Baseline leaves it off), an
     /// explicit value wins. Computed where the real profile lives —
@@ -1092,5 +1103,18 @@ mod pidns_coupling_tests {
             ..Default::default()
         };
         assert!(ok.validate_pidns().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod bridge_port_tests {
+    use super::*;
+
+    #[test]
+    fn bridge_port_matches_the_public_contract() {
+        // Downstream consumers build proxy URLs against this value;
+        // the accessor must never drift from the exported constant.
+        assert_eq!(Profile::default().bridge_port(), crate::env::BRIDGE_PORT);
+        assert_eq!(crate::env::BRIDGE_PORT, 18080);
     }
 }

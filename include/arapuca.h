@@ -20,6 +20,15 @@
  * Fixed port for the proxy bridge TCP listener. The bridge runs
  * inside an isolated network namespace where port conflicts are
  * impossible. Used by both `bridge_env()` and the audit layer.
+ * The TCP port the in-namespace bridge and CONNECT proxy listen on.
+ *
+ * Part of the public API contract: downstream consumers import this
+ * constant to construct proxy origin URLs, so changing the value
+ * breaks them silently — the sandboxed process would connect to the
+ * wrong port. It is not configurable; the accessor on
+ * [`crate::Profile`] exists so consumers can read it without
+ * importing the raw constant, and its shape deliberately does not
+ * suggest optionality.
  */
 #define arapuca_BRIDGE_PORT 18080
 
