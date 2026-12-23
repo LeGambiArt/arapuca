@@ -921,6 +921,54 @@ fn baseline_network_blocks_loopback_v6() {
     );
 }
 
+/// The `--allow-proxy-env` carve-out: the caller's proxy endpoint is
+/// an explicit trust grant punched through the baseline loopback deny,
+/// so a payload meant to egress through a local proxy can reach it.
+/// The same endpoint WITHOUT the opt-in stays denied.
+#[test]
+fn baseline_network_proxy_env_carve_out() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().unwrap().port();
+    let proxy_url = format!("http://127.0.0.1:{port}");
+
+    let run = |allow: bool| {
+        std::process::Command::new(arapuca_bin_path())
+            .arg("run")
+            .args(["--seccomp", "baseline"])
+            .args(if allow {
+                vec!["--allow-proxy-env"]
+            } else {
+                Vec::new()
+            })
+            .arg("--")
+            .arg("/usr/bin/nc")
+            .args(["-vz", "127.0.0.1", &port.to_string()])
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .output()
+            .expect("spawn arapuca run")
+    };
+
+    let output = run(true);
+    assert!(
+        output.status.success(),
+        "baseline + --allow-proxy-env: the configured proxy endpoint \
+         must be reachable; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let output = run(false);
+    assert!(
+        !output.status.success(),
+        "baseline without --allow-proxy-env: the loopback endpoint \
+         must stay denied even with HTTP_PROXY set (the carve-out is \
+         the caller's explicit trust grant); stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 /// The unspecified-address spelling of loopback on macOS: the kernel
 /// maps a connect aimed at 0.0.0.0 to loopback, and Seatbelt's
 /// "localhost" deny covers it — pinned here so a future matcher

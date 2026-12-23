@@ -55,6 +55,13 @@ pub struct ProfileData {
     /// Allow TCP listeners. macOS Seatbelt cannot strictly scope the bind
     /// permission to loopback, so this is intended only for trusted programs.
     pub allow_network_listeners: bool,
+    /// Caller proxy endpoints (`--allow-proxy-env`) carved back out
+    /// of the loopback deny as an explicit trust grant, so a payload
+    /// whose egress is meant to flow through a local proxy can reach
+    /// it. Built from `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` IP
+    /// literals and `localhost` only; credentials in the URL never
+    /// reach this list.
+    pub proxy_endpoints: Vec<(std::net::IpAddr, u16)>,
     /// Allow ioctl on PTY slave devices.
     ///
     /// When true, the profile grants `file-ioctl` scoped to `/dev/ttys*`
@@ -357,6 +364,35 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
                 "(deny network-outbound (remote ip \"localhost:*\"))"
             )
             .unwrap();
+            // --allow-proxy-env trust grant: the caller's proxy is
+            // carved back out of the deny above. Seatbelt's tcp
+            // filter accepts the same "localhost"/"*" host forms as
+            // the ip filter but scopes the allow to TCP — the base
+            // profile grants no UDP, and the carve must not add it.
+            // Loopback endpoints use the "localhost" matcher (the
+            // same one the deny uses); other literals use "*:port":
+            // every non-local TCP host on that port is already
+            // covered by the TCP allow above, so the delta the allow
+            // adds is exactly the host's own addresses, which the
+            // deny also matches on current macOS.
+            let mut seen = std::collections::HashSet::new();
+            for (ip, port) in &data.proxy_endpoints {
+                let target = if crate::proxy::is_loopback(*ip) {
+                    format!("localhost:{port}")
+                } else {
+                    format!("*:{port}")
+                };
+                if seen.insert(target.clone()) {
+                    writeln!(
+                        profile,
+                        "(allow network-outbound (remote tcp \"{target}\"))"
+                    )
+                    .unwrap();
+                }
+            }
+            if !seen.is_empty() {
+                writeln!(profile).unwrap();
+            }
         }
         // mDNSResponder — DNS resolution on macOS goes through this socket.
         writeln!(
@@ -701,6 +737,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
 
@@ -826,6 +863,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
         let off = std::fs::read_to_string(generate_profile(&off_dir, &base).unwrap()).unwrap();
@@ -860,6 +898,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: true,
         };
 
@@ -889,6 +928,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
         let base_path = generate_profile(&base_dir, &base).unwrap();
@@ -899,6 +939,7 @@ mod tests {
 
         let listeners = ProfileData {
             allow_network_listeners: true,
+            proxy_endpoints: Vec::new(),
             ..base
         };
         let listeners_path = generate_profile(&listeners_dir, &listeners).unwrap();
@@ -927,6 +968,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
         let path = generate_profile(&dir, &data).unwrap();
@@ -976,6 +1018,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
         let path = generate_profile(&dir, &data).unwrap();
@@ -1013,6 +1056,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
 
@@ -1039,6 +1083,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
 
@@ -1098,6 +1143,81 @@ mod tests {
     }
 
     #[test]
+    fn test_generate_profile_proxy_endpoints_carve_out_the_deny() {
+        let dir = std::env::temp_dir().join("arapuca-test-profile-proxy-carveout");
+        // A leftover read-only profile.sb from a failed run would
+        // break the write below; start clean.
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut data = ProfileData {
+            read_paths: vec![],
+            write_paths: vec![],
+            exec_paths: vec![],
+            control_socket: None,
+            llm_socket: None,
+            allow_network: true,
+            allow_keychain: false,
+            allow_exec: true,
+            mach_lookup_services: vec![],
+            allow_network_listeners: false,
+            proxy_endpoints: vec![
+                ("127.0.0.1".parse().unwrap(), 8118),
+                ("127.0.0.1".parse().unwrap(), 8118),
+                ("::1".parse().unwrap(), 8118),
+                ("192.168.3.100".parse().unwrap(), 8123),
+                ("fe80::1".parse().unwrap(), 9999),
+            ],
+            tty: false,
+        };
+
+        let path = generate_profile(&dir, &data).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+
+        // The deny is present and each carve-out follows it: a
+        // shared "localhost" allow for the loopback family, and
+        // "*:port" allows for non-loopback literals (the host's own
+        // interface addresses are part of what the deny matches on
+        // current macOS, and the ip filter accepts no literal
+        // hosts).
+        let deny_at = content
+            .find("(deny network-outbound (remote ip \"localhost:*\"))")
+            .expect("loopback deny");
+        for needle in [
+            "(allow network-outbound (remote tcp \"localhost:8118\"))",
+            "(allow network-outbound (remote tcp \"*:8123\"))",
+            "(allow network-outbound (remote tcp \"*:9999\"))",
+        ] {
+            match content.find(needle) {
+                Some(at) => assert!(
+                    at > deny_at,
+                    "{needle} must come after the loopback deny (last match wins)"
+                ),
+                None => panic!("missing carve-out: {needle}"),
+            }
+        }
+        // Dedup: 127.0.0.1:8118 and ::1:8118 collapse to one shared
+        // "localhost" rule, so three endpoints leave three rules.
+        assert_eq!(
+            content
+                .matches("(allow network-outbound (remote tcp \"")
+                .count(),
+            3,
+            "carve-out rules must be deduplicated"
+        );
+
+        // The listeners opt-in drops the deny, so no carve-out is
+        // needed and none is emitted.
+        data.allow_network_listeners = true;
+        let _ = std::fs::remove_file(&path);
+        let path = generate_profile(&dir, &data).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("localhost:8118"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_generate_profile_keychain() {
         let dir_off = std::env::temp_dir().join("arapuca-test-profile-keychain-off");
         let dir_on = std::env::temp_dir().join("arapuca-test-profile-keychain-on");
@@ -1116,6 +1236,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
         let content_off =
@@ -1157,6 +1278,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
         let content_both =
@@ -1192,6 +1314,7 @@ mod tests {
             allow_exec: true,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
 
@@ -1243,6 +1366,7 @@ mod tests {
             allow_exec: false,
             mach_lookup_services: vec![],
             allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
             tty: false,
         };
         let path = generate_profile(&dir, &data).unwrap();

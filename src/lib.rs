@@ -30,6 +30,7 @@ pub mod pidns;
 pub mod platform;
 mod process;
 mod profile;
+pub mod proxy;
 #[cfg(unix)]
 pub mod rlimit;
 #[cfg(seccomp_supported)]
