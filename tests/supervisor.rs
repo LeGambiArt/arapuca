@@ -974,7 +974,11 @@ struct SwapRace {
 
 impl SwapRace {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // The wrapper-trust rules reject any candidate under a
+        // group/world-writable directory, and the system temp dir is
+        // 1777: build the race fixture under the build directory.
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .expect("race fixture dir under target");
         let bin = dir.path().join("arapuca");
         let orig = dir.path().join("orig-arapuca");
         let decoy = dir.path().join("decoy");
@@ -1136,6 +1140,15 @@ fn binary_swap_pinned_wrapper_exec_wins() {
     // capability check and the exec must never run. Works without a
     // supervisor (--no-unix-sockets pins the wrapper too).
     swap_race_launch(&["--no-unix-sockets"], 10, Duration::from_secs(120));
+}
+
+#[test]
+fn binary_swap_plain_launch_execs_the_pin() {
+    // Plain launches (no UDS policy, no supervisor features) exec
+    // the pinned inode too: the wrapper swap must never reach a
+    // plain run's exec. This is the end-to-end plant oracle for the
+    // shapes that used to exec the resolved path directly.
+    swap_race_launch(&[], 10, Duration::from_secs(120));
 }
 
 #[test]
@@ -1347,6 +1360,22 @@ fn stalled_handover_fails_closed_without_hanging() {
         .env("ARAPUCA_UNOTIFY_CONFIG", "file")
         .env("ARAPUCA_UNOTIFY_SP_FD", wrapper_end.to_string())
         .args(["--", "/bin/true"]);
+    // The pinned-exec contract, as the launcher sets it.
+    let exe_file = std::fs::File::open(arapuca_bin()).unwrap();
+    // SAFETY: fcntl on a valid fd returns the new descriptor or -1.
+    let pinned = unsafe { libc::fcntl(exe_file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    assert!(pinned >= 64, "dup to the reserved range failed");
+    cmd.env("ARAPUCA_WRAPPER_EXEC_FD", pinned.to_string());
+    // SAFETY: child-side setter only touches the descriptor.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(pinned, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    std::mem::forget(exe_file); // keep the original open; the dup crosses the exec
 
     let start = Instant::now();
     let mut child = cmd.spawn().expect("spawn wrapper");

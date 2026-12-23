@@ -10,10 +10,38 @@
 #![cfg(unix)]
 
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+
+/// Pin `path` the way the launcher does — dup'ed to the reserved
+/// range at 64 or above — and hand the descriptor to a direct
+/// wrapper invocation. The returned descriptor must stay alive
+/// until the command finishes.
+#[cfg(target_os = "linux")]
+fn pin_wrapper(cmd: &mut Command, path: &std::path::Path) -> i32 {
+    let file = std::fs::File::open(path).unwrap();
+    // SAFETY: fcntl on a valid fd returns the new descriptor or -1.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    assert!(fd >= 64, "dup to the reserved range failed");
+    std::mem::forget(file);
+    cmd.env("ARAPUCA_WRAPPER_EXEC_FD", fd.to_string());
+    // SAFETY: child-side setter only touches the descriptor.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    fd
+}
 
 fn arapuca_bin() -> PathBuf {
     // Compile-time location of the binary built by this package:
@@ -718,6 +746,31 @@ fn run_selfexec(unotify_config: Option<&str>, script: &str) -> (Option<i32>, Str
                 let cfg_c = CString::new(cfg).unwrap();
                 libc::setenv(c"ARAPUCA_UNOTIFY_CONFIG".as_ptr(), cfg_c.as_ptr(), 1);
             }
+            // The pinned-exec contract: pin this executable and hand
+            // the descriptor to the trampoline, dup'ed into the
+            // reserved range like the launcher does. libc::open (no
+            // O_CLOEXEC) so the descriptor survives into the
+            // trampoline; the trampoline closes it at its top.
+            let exe_c = CString::new(
+                std::env::current_exe()
+                    .expect("current exe")
+                    .to_string_lossy()
+                    .as_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            // SAFETY: single-threaded post-fork child; open with
+            // standard flags on a NUL-terminated path.
+            let raw = libc::open(exe_c.as_ptr(), libc::O_RDONLY);
+            assert!(raw >= 0, "open current exe failed");
+            // SAFETY: fcntl on a valid fd returns the new descriptor or -1.
+            let pinned = libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 64);
+            assert!(pinned >= 64, "dup to the reserved range failed");
+            libc::close(raw);
+            let pinned_c = CString::new(pinned.to_string()).unwrap();
+            libc::setenv(c"ARAPUCA_WRAPPER_EXEC_FD".as_ptr(), pinned_c.as_ptr(), 1);
+            // SAFETY: fcntl clearing CLOEXEC on our own descriptor.
+            libc::fcntl(pinned, libc::F_SETFD, 0);
         }
         let exe = std::env::current_exe().expect("current exe");
         let argv: Vec<CString> = vec![
@@ -1064,15 +1117,16 @@ int main(int argc, char **argv) {
 #[test]
 fn malformed_unotify_config_fails_closed() {
     for bad in ["uds,uds_deny_roots=", "udsx"] {
-        let out = Command::new(arapuca_bin())
+        let mut command = Command::new(arapuca_bin());
+        command
             .args(["--", "/bin/true"])
             .env("ARAPUCA_WRAPPER", "1")
             // Direct wrapper invocation: declare that no caller extra_fds cross.
             .env("ARAPUCA_TARGET_FDS", "0")
             .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin")
-            .env("ARAPUCA_UNOTIFY_CONFIG", bad)
-            .output()
-            .unwrap();
+            .env("ARAPUCA_UNOTIFY_CONFIG", bad);
+        let _pin = pin_wrapper(&mut command, &arapuca_bin());
+        let out = command.output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),

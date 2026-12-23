@@ -66,19 +66,49 @@ pub fn validate_unix_socket_policy(
     Ok(())
 }
 
-/// Release the pinned wrapper descriptor after the trampoline exec.
+/// Release the pinned wrapper descriptor at the top of the wrapper
+/// path.
+///
+/// Every launcher pins the executable it execs and hands the
+/// descriptor here, so the variable is required: a missing value is
+/// a launcher/wrapper version mismatch and fails closed exactly like
+/// a missing `ARAPUCA_TARGET_FDS` — treating it as absent would leave
+/// the descriptor open into the target. Validation is the shared
+/// descriptor surface (parses, names an open descriptor, is a
+/// regular file) plus the launcher's reservation bound: the pin is
+/// dup'ed to 64 or above, outside the extra-FD/internal-pipe
+/// remapping range, and a value below that did not come from this
+/// launcher.
 #[cfg(target_os = "linux")]
 pub fn close_wrapper_exec_fd() -> crate::Result<()> {
-    if let Some(v) = std::env::var_os("ARAPUCA_WRAPPER_EXEC_FD") {
-        let fd = v
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|&fd| fd >= 64)
-            .ok_or_else(|| crate::Error::Validation("invalid wrapper exec FD".into()))?;
-        // SAFETY: the launcher reserves this descriptor for the executable.
-        if unsafe { libc::close(fd) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+    const NAME: &str = "ARAPUCA_WRAPPER_EXEC_FD";
+    match std::env::var_os(NAME) {
+        None => Err(unset_wrapper_exec_fd_error()),
+        Some(raw) => close_pinned_wrapper_fd(raw.to_str().unwrap_or_default()),
+    }
+}
+
+/// The unset-case error, pinned verbatim because it is the
+/// co-version contract's diagnostic: it names the variable and the
+/// mismatch so a stale launcher pairing is diagnosable from the
+/// child's stderr alone.
+#[cfg(target_os = "linux")]
+fn unset_wrapper_exec_fd_error() -> crate::Error {
+    crate::Error::Validation("ARAPUCA_WRAPPER_EXEC_FD not set — launcher/wrapper mismatch".into())
+}
+
+#[cfg(target_os = "linux")]
+fn close_pinned_wrapper_fd(raw: &str) -> crate::Result<()> {
+    const NAME: &str = "ARAPUCA_WRAPPER_EXEC_FD";
+    let fd = validate_fd_value(NAME, raw, EnvFdRole::RegularFile)?;
+    if fd < 64 {
+        return Err(crate::Error::Validation(format!(
+            "{NAME} must be the launcher's reserved descriptor (>= 64), got {fd}"
+        )));
+    }
+    // SAFETY: the launcher reserves this descriptor for the executable.
+    if unsafe { libc::close(fd) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
 }
@@ -148,17 +178,30 @@ pub enum EnvFdRole {
 /// Read and validate a descriptor number from the environment.
 ///
 /// Returns `Ok(None)` when the variable is unset — the feature behind
-/// it is optional. A variable that is set but does not parse, does not
-/// name an open descriptor, or names a descriptor whose type does not
-/// match `role` is a caller/launcher mismatch and fails closed: the
-/// alternative is acting on a descriptor chosen by whoever controlled
-/// the environment.
+/// it is optional. A variable that is set but does not parse, is not
+/// valid UTF-8, does not name an open descriptor, or names a
+/// descriptor whose type does not match `role` is a caller/launcher
+/// mismatch and fails closed: the alternative is acting on a
+/// descriptor chosen by whoever controlled the environment.
 #[cfg(unix)]
 pub fn env_fd(name: &str, role: EnvFdRole) -> crate::Result<Option<i32>> {
-    let raw = match std::env::var(name) {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
+    match std::env::var(name) {
+        Ok(v) => validate_fd_value(name, &v, role).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        // A value the wrapper cannot even read is a mismatch like any
+        // other set-but-invalid one, not an unset variable.
+        Err(_) => Err(crate::Error::Validation(format!(
+            "{name} is not valid UTF-8"
+        ))),
+    }
+}
+
+/// The value-level half of [`env_fd`]: validate a raw variable value
+/// as a descriptor number of the expected role. Split out so the
+/// required-variable consumers (which own their unset-case message)
+/// share the parse/fstat/role validation.
+#[cfg(unix)]
+fn validate_fd_value(name: &str, raw: &str, role: EnvFdRole) -> crate::Result<i32> {
     let fd: i32 = raw
         .trim()
         .parse()
@@ -186,7 +229,7 @@ pub fn env_fd(name: &str, role: EnvFdRole) -> crate::Result<Option<i32>> {
             "{name} ({fd}) does not hold the expected descriptor type"
         )));
     }
-    Ok(Some(fd))
+    Ok(fd)
 }
 
 /// Simple PATH lookup for a command name.
@@ -402,6 +445,68 @@ pub fn override_resolv_conf() -> ResolvOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn wrapper_exec_fd_unset_message_names_the_mismatch() {
+        let err = unset_wrapper_exec_fd_error().to_string();
+        assert!(
+            err.contains("ARAPUCA_WRAPPER_EXEC_FD not set")
+                && err.contains("launcher/wrapper mismatch"),
+            "the unset case must name the variable and the mismatch: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn wrapper_exec_fd_garbage_value_names_the_variable() {
+        let err = close_pinned_wrapper_fd("not-a-number")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid ARAPUCA_WRAPPER_EXEC_FD"),
+            "garbage must get the variable-naming message: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn wrapper_exec_fd_wrong_type_names_the_variable() {
+        let mut fds = [0i32; 2];
+        // SAFETY: fds is a valid 2-element array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let raw = fds[0].to_string();
+        let err = close_pinned_wrapper_fd(&raw).unwrap_err().to_string();
+        assert!(
+            err.contains("ARAPUCA_WRAPPER_EXEC_FD") && err.contains("expected descriptor type"),
+            "a non-regular descriptor must fail with the role message: {err}"
+        );
+        // SAFETY: both pipe ends are ours to close.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn wrapper_exec_fd_below_reservation_bound_is_rejected() {
+        // A regular file opened by the test sits below 64: it cannot
+        // be the launcher's reserved pin, so it must be rejected
+        // before the close ever happens.
+        let file = std::fs::File::create(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/target/wrapper-exec-fd-bound-test"
+        ))
+        .unwrap();
+        use std::os::fd::AsRawFd;
+        let raw = file.as_raw_fd().to_string();
+        let err = close_pinned_wrapper_fd(&raw).unwrap_err().to_string();
+        assert!(
+            err.contains(">= 64"),
+            "a below-reservation descriptor must be rejected: {err}"
+        );
+    }
 
     #[test]
     #[cfg(unix)]

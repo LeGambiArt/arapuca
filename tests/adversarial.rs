@@ -7,6 +7,8 @@
 //! Requires Linux with Landlock (5.13+) and seccomp.
 #![cfg(target_os = "linux")]
 
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -18,6 +20,30 @@ fn arapuca_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_arapuca"))
 }
 
+/// Pin `path` the way the launcher does — dup'ed to the reserved
+/// range at 64 or above — and hand the descriptor to a direct
+/// wrapper invocation. The returned OwnedFd must stay alive until
+/// the command finishes; dropping it would close the descriptor
+/// before the child inherits it.
+fn pin_wrapper(cmd: &mut Command, path: &std::path::Path) -> std::os::fd::OwnedFd {
+    let file = std::fs::File::open(path).unwrap();
+    // SAFETY: fcntl on a valid fd returns the new descriptor or -1.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    assert!(fd >= 64, "dup to the reserved range failed");
+    // SAFETY: successful duplication returns a descriptor we own.
+    let pinned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    cmd.env("ARAPUCA_WRAPPER_EXEC_FD", fd.to_string());
+    // SAFETY: child-side setter only touches the descriptor.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    pinned
+}
 /// Run a command through the arapuca sandbox with given paths.
 fn sandboxed_command(
     read_paths: &str,
@@ -25,21 +51,23 @@ fn sandboxed_command(
     cmd: &str,
     args: &[&str],
 ) -> std::process::Output {
-    Command::new(arapuca_bin())
+    let mut command = Command::new(arapuca_bin());
+    command
         .args(["--", cmd])
         .args(args)
         .env("ARAPUCA_WRAPPER", "1")
         // Direct wrapper invocation: declare that no caller extra_fds cross.
         .env("ARAPUCA_TARGET_FDS", "0")
         .env("ARAPUCA_READ_PATHS", read_paths)
-        .env("ARAPUCA_WRITE_PATHS", write_paths)
-        .output()
-        .expect("failed to run arapuca")
+        .env("ARAPUCA_WRITE_PATHS", write_paths);
+    let _pin = pin_wrapper(&mut command, &arapuca_bin());
+    command.output().expect("failed to run arapuca")
 }
 
 #[cfg(seccomp_supported)]
 fn seccomp_only_command(cmd: &str, args: &[&str]) -> std::process::Output {
-    Command::new(arapuca_bin())
+    let mut command = Command::new(arapuca_bin());
+    command
         .args(["--", cmd])
         .args(args)
         .env("ARAPUCA_WRAPPER", "1")
@@ -49,9 +77,9 @@ fn seccomp_only_command(cmd: &str, args: &[&str]) -> std::process::Output {
             "ARAPUCA_READ_PATHS",
             "/usr:/lib:/lib64:/bin:/sbin:/etc:/dev:/proc:/tmp",
         )
-        .env("ARAPUCA_WRITE_PATHS", "/tmp")
-        .output()
-        .expect("failed to run arapuca")
+        .env("ARAPUCA_WRITE_PATHS", "/tmp");
+    let _pin = pin_wrapper(&mut command, &arapuca_bin());
+    command.output().expect("failed to run arapuca")
 }
 
 #[test]
@@ -185,16 +213,17 @@ fn seccomp_blocks_ptrace() {
 #[test]
 fn env_stripping() {
     // ARAPUCA_* env vars should be stripped before exec.
-    let output = Command::new(arapuca_bin())
+    let mut command = Command::new(arapuca_bin());
+    command
         .args(["--", "/bin/sh", "-c", "env | grep ARAPUCA_ || echo CLEAN"])
         .env("ARAPUCA_WRAPPER", "1")
         // Direct wrapper invocation: declare that no caller extra_fds cross.
         .env("ARAPUCA_TARGET_FDS", "0")
         .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc:/dev")
         .env("ARAPUCA_WRITE_PATHS", "/tmp")
-        .env("ARAPUCA_SECRET", "should-not-leak")
-        .output()
-        .expect("failed to run arapuca");
+        .env("ARAPUCA_SECRET", "should-not-leak");
+    let _pin = pin_wrapper(&mut command, &arapuca_bin());
+    let output = command.output().expect("failed to run arapuca");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains("CLEAN"),
@@ -205,16 +234,17 @@ fn env_stripping() {
 #[test]
 fn non_arapuca_env_preserved() {
     // Non-ARAPUCA env vars should be preserved.
-    let output = Command::new(arapuca_bin())
+    let mut command = Command::new(arapuca_bin());
+    command
         .args(["--", "/bin/sh", "-c", "echo $AGENT_TEST_VAR"])
         .env("ARAPUCA_WRAPPER", "1")
         // Direct wrapper invocation: declare that no caller extra_fds cross.
         .env("ARAPUCA_TARGET_FDS", "0")
         .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc:/dev")
         .env("ARAPUCA_WRITE_PATHS", "/tmp")
-        .env("AGENT_TEST_VAR", "preserved")
-        .output()
-        .expect("failed to run arapuca");
+        .env("AGENT_TEST_VAR", "preserved");
+    let _pin = pin_wrapper(&mut command, &arapuca_bin());
+    let output = command.output().expect("failed to run arapuca");
     let stdout = String::from_utf8_lossy(&output.stdout);
     // Note: the arapuca binary clears the environment and only passes
     // through non-ARAPUCA vars from the parent. But it also sets a

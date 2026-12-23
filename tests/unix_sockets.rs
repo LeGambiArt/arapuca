@@ -3,8 +3,9 @@
 
 use arapuca::platform::Sandbox;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -107,16 +108,41 @@ fn default_off_retains_unix_socket_compatibility() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("UNIX_ALLOWED"));
 }
 
+/// Pin `path` the way the launcher does — dup'ed to the reserved
+/// range at 64 or above — and hand the descriptor to a direct
+/// wrapper/trampoline invocation. The returned OwnedFd must stay
+/// alive until the command finishes.
+fn pin_wrapper(cmd: &mut Command, path: &std::path::Path) -> std::os::fd::OwnedFd {
+    let file = File::open(path).unwrap();
+    // SAFETY: fcntl on a valid fd returns the new descriptor or -1.
+    let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 64) };
+    assert!(fd >= 64, "dup to the reserved range failed");
+    // SAFETY: successful duplication returns a descriptor we own.
+    let pinned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    cmd.env("ARAPUCA_WRAPPER_EXEC_FD", fd.to_string());
+    // SAFETY: child-side setter only touches the descriptor.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    pinned
+}
+
 #[test]
 fn malformed_policy_transport_prevents_execution() {
-    let out = Command::new(binary())
+    let mut command = Command::new(binary());
+    command
         .args(["--", "/bin/echo", "TARGET_EXECUTED"])
         .env("ARAPUCA_WRAPPER", "1")
         // Direct wrapper invocation: declare that no caller extra_fds cross.
         .env("ARAPUCA_TARGET_FDS", "0")
-        .env("ARAPUCA_DENY_UNIX_SOCKETS", "bad")
-        .output()
-        .unwrap();
+        .env("ARAPUCA_DENY_UNIX_SOCKETS", "bad");
+    let _pin = pin_wrapper(&mut command, &binary());
+    let out = command.output().unwrap();
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stdout).contains("TARGET_EXECUTED"));
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid ARAPUCA_DENY_UNIX_SOCKETS"));
@@ -213,16 +239,18 @@ static SELFEXEC_CONSTRUCTOR: unsafe extern "C" fn(
 #[test]
 #[cfg(target_env = "gnu")]
 fn selfexec_constructor_enforces_policy() {
-    let out = Command::new(std::env::current_exe().unwrap())
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new(&exe);
+    command
         .args(["--", "/usr/bin/python3", "-c", SOCKET_PROBE])
         .env("ARAPUCA_WRAPPER", "1")
         // Direct wrapper invocation: declare that no caller extra_fds cross.
         .env("ARAPUCA_TARGET_FDS", "0")
         .env("ARAPUCA_DENY_UNIX_SOCKETS", "1")
         .env("ARAPUCA_ALLOW_EXEC", "1")
-        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc")
-        .output()
-        .unwrap();
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc");
+    let _pin = pin_wrapper(&mut command, &exe);
+    let out = command.output().unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -359,10 +387,11 @@ fn selfexec_constructor_keeps_unotify_and_pid_namespace_functional() {
     let dir = tempfile::tempdir().unwrap();
     let audit = File::create(dir.path().join("audit")).unwrap();
     let fd = audit.as_raw_fd();
+    let exe = std::env::current_exe().unwrap();
     let mut command = Command::new("unshare");
     command
         .args(["--user", "--map-root-user", "--"])
-        .arg(std::env::current_exe().unwrap())
+        .arg(&exe)
         .args(["--", "/usr/bin/python3", "-c", SOCKET_PROBE])
         .env("ARAPUCA_WRAPPER", "1")
         // Direct wrapper invocation: declare that no caller extra_fds cross.
@@ -373,6 +402,7 @@ fn selfexec_constructor_keeps_unotify_and_pid_namespace_functional() {
         .env("ARAPUCA_PID_NS", "1")
         .env("ARAPUCA_UNOTIFY_CONFIG", "file")
         .env("ARAPUCA_UNOTIFY_AUDIT_FD", fd.to_string());
+    let _pin = pin_wrapper(&mut command, &exe);
     unsafe {
         command.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
@@ -493,9 +523,11 @@ fn selfexec_constructor_keeps_the_delegated_bridge_functional() {
     let script = format!(
         "{SOCKET_PROBE}\ns=socket.create_connection(('127.0.0.1',18080),timeout=5); s.sendall(b'RELAYOK'); assert s.recv(7)==b'RELAYOK'"
     );
-    let out = Command::new("unshare")
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new("unshare");
+    command
         .args(["--user", "--map-root-user", "--net", "--"])
-        .arg(std::env::current_exe().unwrap())
+        .arg(&exe)
         .args(["--", "/usr/bin/python3", "-c", &script])
         .env("ARAPUCA_WRAPPER", "1")
         // Direct wrapper invocation: declare that no caller extra_fds cross.
@@ -505,9 +537,9 @@ fn selfexec_constructor_keeps_the_delegated_bridge_functional() {
         .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc")
         .env("ARAPUCA_WRITE_PATHS", dir.path())
         .env("ARAPUCA_SECCOMP_PROFILE", "baseline")
-        .env("ARAPUCA_PROXY_BRIDGE", format!("18080:{}", path.display()))
-        .output()
-        .unwrap();
+        .env("ARAPUCA_PROXY_BRIDGE", format!("18080:{}", path.display()));
+    let _pin = pin_wrapper(&mut command, &exe);
+    let out = command.output().unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -744,7 +776,11 @@ fn wrapper_compatibility_fixture() {
 fn compatibility_gate_and_enforcement_oracle_cover_version_skew() {
     use std::os::unix::fs::PermissionsExt;
     for kind in ["legacy", "advertises_without_enforcing"] {
-        let dir = tempfile::tempdir().unwrap();
+        // The wrapper-trust rules reject candidates under a
+        // group/world-writable directory, and on Linux the system
+        // temp dir is 1777: stage under the build directory.
+        let dir = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .expect("fixture dir under target");
         let consumer = dir.path().join("consumer");
         std::fs::copy(std::env::current_exe().unwrap(), &consumer).unwrap();
         let wrapper = dir.path().join("arapuca");

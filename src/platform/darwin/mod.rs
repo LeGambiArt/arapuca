@@ -13,7 +13,7 @@
 
 mod darwin_profile;
 
-use std::os::unix::io::{FromRawFd, OwnedFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -222,6 +222,28 @@ impl Sandbox for Darwin {
 
         let wrapper = Self::wrapper_path();
         let use_wrapper = wrapper.is_some();
+        // The fd-verified ownership check: open the resolved
+        // candidate and verify the descriptor before the exec.
+        // macOS has no exec-by-descriptor (execve of /dev/fd/N is
+        // EPERM on this platform), so the chain is verify-on-open
+        // then exec-by-path — strictly stronger than today's
+        // path-only check, and the residual between the verified
+        // open and the path exec (a same-uid attacker with
+        // directory control can substitute the binary) is
+        // documented: no metadata check can distinguish a planted
+        // binary from a genuine one under that threat model.
+        if let Some(ref path) = wrapper {
+            let file = std::fs::File::open(path).map_err(|e| {
+                crate::Error::Validation(format!(
+                    "wrapper candidate {}: open failed: {e}",
+                    path.display()
+                ))
+            })?;
+            crate::env::verify_wrapper_fd(file.as_raw_fd(), path, crate::env::consumer_uid())?;
+            // Dropped before the exec: the wrapper branch on this
+            // platform has no fd sweep, and the pinned descriptor
+            // must not leak into the target.
+        }
         if !use_wrapper {
             // On macOS the wrapper contributes rlimits only (the
             // kernel policy is Seatbelt's), but that is still every

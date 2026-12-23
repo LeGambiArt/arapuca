@@ -336,14 +336,7 @@ pub fn wrapper_path() -> Option<PathBuf> {
     // process that execs the wrapper is the same principal either
     // way).
     #[cfg(unix)]
-    let consumer_uid: Option<u32> = {
-        use std::os::unix::fs::MetadataExt;
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| std::fs::metadata(exe).ok())
-            .map(|md| md.uid())
-            .or_else(|| Some(unsafe { libc::geteuid() }))
-    };
+    let consumer_uid: Option<u32> = consumer_uid();
     #[cfg(not(unix))]
     let consumer_uid: Option<u32> = None;
 
@@ -385,16 +378,185 @@ pub fn wrapper_path() -> Option<PathBuf> {
     None
 }
 
+/// The consumer principal for wrapper ownership checks: the
+/// executable's owner when it can be determined, the effective uid
+/// otherwise. The process that execs the wrapper is the same
+/// principal either way.
+#[cfg(unix)]
+pub(crate) fn consumer_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| std::fs::metadata(exe).ok())
+        .map(|md| md.uid())
+        .or_else(|| Some(unsafe { libc::geteuid() }))
+}
+
+/// The first ancestor directory of `path` (up to and including `/`)
+/// that is writable beyond its owner, if any.
+///
+/// The walk runs over the tree the path resolves into (the path is
+/// canonicalized first), so a symlink at a clean path aliasing a
+/// candidate planted under a writable one is judged by the tree it
+/// points into, not by the link's own clean parents; symlinks in the
+/// middle of the chain resolve the same way. A path that cannot be
+/// resolved (a dangling symlink, an entry that vanished between the
+/// caller's existence check and here) is rejected like an ancestor
+/// that cannot be stat'ed: fail closed — judging the unresolved
+/// components would turn this into a fail-open walk. The write
+/// predicate is [`write_bits_acceptable`]: world-write rejects
+/// outright, and group-write only outside the user-private-group
+/// shape — a `1777` directory rejects, a `1755` sticky one does not
+/// (sticky only blocks removing or renaming entries owned by
+/// others, not planting new ones), and a `0775` directory owned
+/// `uid:uid` does not either.
+#[cfg(unix)]
+pub(crate) fn writable_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        // Fail closed: the unresolved path's own components were
+        // never inspected, so the candidate counts as planted.
+        Err(_) => return Some(path.to_path_buf()),
+    };
+    resolved
+        .ancestors()
+        .skip(1)
+        .find(|dir| {
+            std::fs::metadata(dir)
+                .map(|md| !write_bits_acceptable(md.mode(), md.uid(), md.gid()))
+                .unwrap_or(true)
+        })
+        .map(|dir| dir.to_path_buf())
+}
+
+/// Whether a file's group/world write bits keep it safe as part of
+/// the wrapper trust chain: world-write never does (anyone can plant
+/// or replace the file), and group-write only in the
+/// user-private-group shape, where the owning group is the owner's
+/// own (`gid == uid`) and cannot contain a second principal. A
+/// shared group with write access can plant or replace the file, so
+/// it rejects like world-write. This keeps user-created directories
+/// under a umask-002 user-private-group install (mode `0775`, owned
+/// `uid:uid`) usable, while a `0775` directory owned by any shared
+/// group still rejects.
+#[cfg(unix)]
+pub(crate) fn write_bits_acceptable(mode: u32, uid: u32, gid: u32) -> bool {
+    if mode & 0o002 != 0 {
+        return false;
+    }
+    mode & 0o020 == 0 || gid == uid
+}
+
+/// The pin-time wrapper predicates, run on the descriptor that will
+/// be exec'd (or, on platforms without fd exec, on the descriptor
+/// opened from the verified path): regular file, owner is the
+/// consumer executable's uid (or root), and no write bits beyond
+/// the owner's (see [`write_bits_acceptable`] for the user-private-
+/// group carve-out). The check and the exec reference the same
+/// inode; the parent-directory component is path-based by necessity
+/// (fstat has no parent) and belongs to resolution /
+/// [`writable_ancestor`].
+///
+/// A rejected candidate names its path, the failing clause, and the
+/// remedy, so an operator can tell a relocated install from a
+/// planted binary.
+#[cfg(unix)]
+pub(crate) fn verify_wrapper_fd(
+    fd: std::os::fd::RawFd,
+    path: &Path,
+    consumer_uid: Option<u32>,
+) -> crate::Result<()> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let result = (|| {
+        let md = file.metadata().map_err(|e| {
+            crate::Error::Validation(format!(
+                "wrapper candidate {}: stat failed: {e}",
+                path.display()
+            ))
+        })?;
+        if !md.is_file() {
+            return Err(crate::Error::Validation(format!(
+                "wrapper candidate {} is not a regular file",
+                path.display()
+            )));
+        }
+        if let Some(uid) = consumer_uid {
+            if !wrapper_owner_acceptable(md.uid(), uid) {
+                return Err(crate::Error::Validation(format!(
+                    "wrapper candidate {} is owned by uid {}, expected the \
+                     consumer executable's uid ({uid}) or root",
+                    path.display(),
+                    md.uid()
+                )));
+            }
+        }
+        if !write_bits_acceptable(md.mode(), md.uid(), md.gid()) {
+            return Err(crate::Error::Validation(format!(
+                "wrapper candidate {} is writable by group or others \
+                 (chmod go-w)",
+                path.display()
+            )));
+        }
+        Ok(())
+    })();
+    // SAFETY: from_raw_fd took ownership only to read metadata;
+    // hand the descriptor back untouched.
+    std::mem::forget(file);
+    result
+}
+
+#[cfg(unix)]
+/// Whether a wrapper file's owner is acceptable for a consumer
+/// running as `consumer_uid`: the consumer's own uid (the principal
+/// the launcher acts for) or root (which no other principal can
+/// impersonate in a non-group/world-writable file).
+#[cfg(unix)]
+pub(crate) fn wrapper_owner_acceptable(owner_uid: u32, consumer_uid: u32) -> bool {
+    owner_uid == consumer_uid || owner_uid == 0
+}
+
+/// Pin-time form of the parent-directory rule: the full error for a
+/// candidate whose ancestor chain contains a group/world-writable
+/// directory (see [`writable_ancestor`]), or for one that cannot be
+/// resolved at all.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_wrapper_ancestors(path: &Path) -> crate::Result<()> {
+    if let Some(dir) = writable_ancestor(path) {
+        let detail = if dir == path {
+            "cannot be resolved (dangling symlink or vanished path)".to_string()
+        } else {
+            format!(
+                "sits under group/world-writable directory {} \
+                 (relocate it, or chmod go-w on the directory)",
+                dir.display()
+            )
+        };
+        return Err(crate::Error::Validation(format!(
+            "wrapper candidate {}: {}",
+            path.display(),
+            detail
+        )));
+    }
+    Ok(())
+}
+
 /// Whether a resolved wrapper candidate is safe to exec; returns it
 /// if so, logging the rejection otherwise.
 ///
 /// Regular file, owned by the consumer executable's uid (or root,
-/// which no other principal can replace in a non-group/world-writable
-/// file), and not writable by group or world. The consumer's own uid
-/// matters because a same-uid owner is who the launcher acts for; a
-/// different non-root owner means someone else controls the binary
-/// the sandbox policy flows through. On non-Unix platforms only the
-/// regular-file check applies.
+/// which no other principal can replace in a file nobody else can
+/// write), no write bits beyond the owner's (user-private-group
+/// group-write passes; see [`write_bits_acceptable`]), and no
+/// ancestor directory writable beyond its owner up to `/` — a
+/// candidate planted at any depth under a writable directory passes
+/// the file-level checks and only the ancestor rule stops it. The
+/// consumer's own uid matters because a same-uid owner is who the
+/// launcher acts for; a different non-root owner means someone else
+/// controls the binary the sandbox policy flows through. On
+/// non-Unix platforms only the regular-file check applies.
 fn accept_candidate(candidate: &Path, consumer_uid: Option<u32>) -> Option<PathBuf> {
     if !candidate.exists() {
         return None;
@@ -414,7 +576,10 @@ fn accept_candidate(candidate: &Path, consumer_uid: Option<u32>) -> Option<PathB
                     return false;
                 }
             }
-            if md.mode() & 0o022 != 0 {
+            if !write_bits_acceptable(md.mode(), md.uid(), md.gid()) {
+                return false;
+            }
+            if writable_ancestor(candidate).is_some() {
                 return false;
             }
         }
@@ -1178,7 +1343,12 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn wrapper_acceptable_rejects_permissive_modes() {
-        let dir = std::env::temp_dir().join("arapuca-wrapper-accept-test");
+        // Stage under the build directory: the ancestor rule rejects
+        // candidates under a group/world-writable directory, and on
+        // Linux the system temp dir is 1777.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("arapuca-wrapper-accept-test");
         std::fs::create_dir_all(&dir).unwrap();
         let candidate = dir.join("arapuca-wrapper");
         std::fs::write(&candidate, b"#!/bin/sh\n").unwrap();
@@ -1190,8 +1360,9 @@ mod tests {
             std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(mode)).unwrap();
             accept_candidate(&candidate, Some(uid)).is_some()
         };
-        // Group- or world-writable candidates are rejected even though
-        // the ownership matches.
+        // World-writable candidates (and group-writable ones outside
+        // the user-private-group shape) are rejected even though the
+        // ownership matches.
         assert!(!accept(0o666));
         assert!(!accept(0o622));
         // Owner-writable, locked down elsewhere: accepted.
@@ -1204,6 +1375,36 @@ mod tests {
         assert!(accept_candidate(Path::new("/nonexistent/arapuca"), Some(1)).is_none());
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn wrapper_write_bits_predicate() {
+        // World-write never passes; group-write only in the
+        // user-private-group shape (gid == uid), so a umask-002
+        // install's 0775 uid:uid directories stay usable while any
+        // shared group's writable directory rejects.
+        assert!(write_bits_acceptable(0o755, 1000, 20));
+        assert!(write_bits_acceptable(0o775, 1000, 1000));
+        assert!(write_bits_acceptable(0o770, 1000, 1000));
+        assert!(!write_bits_acceptable(0o775, 1000, 20));
+        assert!(!write_bits_acceptable(0o770, 1000, 1001));
+        assert!(!write_bits_acceptable(0o777, 1000, 1000));
+        assert!(!write_bits_acceptable(0o002, 0, 0));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn wrapper_owner_predicate() {
+        // The consumer's own uid and root are acceptable owners of a
+        // wrapper; any other uid means someone else controls the
+        // binary the sandbox policy flows through. Exercised as a
+        // pure predicate because staging a foreign-owned file is
+        // impossible on filesystems that coerce ownership.
+        assert!(wrapper_owner_acceptable(1000, 1000));
+        assert!(wrapper_owner_acceptable(0, 1000));
+        assert!(!wrapper_owner_acceptable(1, 1000));
+        assert!(!wrapper_owner_acceptable(1000, 1001));
+    }
+
     /// A PATH-directory candidate must pass the same ownership checks
     /// as the walk: this pins the PATH tier's gating without depending
     /// on where the test binary happens to sit (the walk would find
@@ -1212,7 +1413,11 @@ mod tests {
     #[cfg(unix)]
     fn path_tier_is_ownership_gated() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join("arapuca-wrapper-path-tier");
+        // Stage under the build directory (same ancestor-rule reason
+        // as the permissive-modes test above).
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("arapuca-wrapper-path-tier");
         std::fs::create_dir_all(&dir).unwrap();
         let candidate = dir.join("arapuca");
         std::fs::write(&candidate, b"#!/bin/sh\n").unwrap();
@@ -1233,8 +1438,17 @@ mod tests {
         if uid == 0 {
             use std::os::unix::fs::chown;
             chown(&candidate, Some(1), None).unwrap();
-            assert!(accept_candidate(&candidate, Some(0)).is_none());
-            chown(&candidate, Some(0), None).unwrap();
+            if std::fs::metadata(&candidate).unwrap().uid() == 1 {
+                assert!(accept_candidate(&candidate, Some(0)).is_none());
+                chown(&candidate, Some(0), None).unwrap();
+            } else {
+                // Some shared filesystems coerce ownership on chown
+                // (a container's virtiofs share reports every file as
+                // the container user): the uid-mismatch clause cannot
+                // be staged there. The owner-predicate unit oracle
+                // covers the logic instead.
+                eprintln!("skipping uid-mismatch clause: filesystem coerces ownership");
+            }
         } else {
             assert!(accept_candidate(&candidate, Some(uid + 1)).is_none());
         }

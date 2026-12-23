@@ -310,30 +310,54 @@ impl Sandbox for Linux {
             && unotify_supported
             && !crate::selfexec::selfexec_enabled();
 
-        let pinned_wrapper = if (cfg.profile.deny_unix_sockets || uds_enforced || unotify_spawn)
-            && !crate::selfexec::selfexec_enabled()
-        {
-            let path = wrapper.as_ref().ok_or_else(|| {
-                Error::Validation("Unix socket denial / connect policy requires a wrapper".into())
-            })?;
-            let pinned = super::wrapper_exec::PinnedWrapper::open(path)?;
-            pinned.check()?;
-            Some(pinned)
+        // ── Always pin ───────────────────────────────────────────
+        // Every wrapper launch execs the pinned inode rather than a
+        // path the environment could swap between resolution and
+        // exec, and the ownership predicates run on the pinned
+        // descriptor's fstat (plus the ancestor re-check, which the
+        // selfexec shape needs because it resolves to the current
+        // executable without the candidate walk). Pin-time rejection
+        // fails the launch loudly: for selfexec there is no tier to
+        // fall back to (the candidate IS the executable), and for the
+        // binary wrapper a candidate that resolved but cannot be
+        // pinned is an integrity failure, not "no wrapper available"
+        // (that degrade happens at resolution and stays loud).
+        let pinned_wrapper = if use_wrapper {
+            let path = wrapper
+                .as_ref()
+                .expect("use_wrapper implies a resolved wrapper");
+            Some(super::wrapper_exec::PinnedWrapper::open(
+                path,
+                crate::env::consumer_uid(),
+            )?)
         } else {
             None
         };
+        // The capability probe cannot run against a selfexec pin: its
+        // protocol guard is argv[1]=="--", so probing a consumer
+        // executable would exec the application's own main
+        // unsandboxed. The shapes that need the probe are
+        // binary-wrapper shapes.
+        if let Some(pinned) = pinned_wrapper.as_ref() {
+            if (cfg.profile.deny_unix_sockets || uds_enforced || unotify_spawn)
+                && !crate::selfexec::selfexec_enabled()
+            {
+                pinned.check()?;
+            }
+        }
 
         if use_wrapper {
-            let wrapper_path = wrapper.as_ref().unwrap();
             let mut wrapper_args = vec!["--".to_string(), actual_cmd];
             wrapper_args.extend(actual_args);
             if unotify_spawn {
                 wrapper_args.insert(0, "--supervisor".to_string());
             }
+            // use_wrapper implies the pin succeeded above; exec the
+            // pinned inode, never a re-resolved path.
             actual_cmd = pinned_wrapper
                 .as_ref()
-                .map(|p| p.path())
-                .unwrap_or_else(|| wrapper_path.clone())
+                .expect("wrapper launch without a pin")
+                .path()
                 .to_string_lossy()
                 .into_owned();
             actual_args = wrapper_args;
