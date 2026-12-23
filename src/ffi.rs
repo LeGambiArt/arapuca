@@ -1678,9 +1678,23 @@ pub unsafe extern "C" fn arapuca_apply(profile: *const ArapucaProfile) -> i32 {
     let scope_signals =
         inner.effective_scope_signals() && crate::landlock::signal_scope_supported();
     #[cfg(target_os = "linux")]
-    if let Err(e) = crate::landlock::apply(inner, None, scope_signals) {
-        set_error(&format!("landlock: {e}"));
-        return -1;
+    match crate::landlock::apply(inner, None, scope_signals) {
+        Err(e) => {
+            set_error(&format!("landlock: {e}"));
+            return -1;
+        }
+        Ok(crate::landlock::RulesetStatus::PartiallyEnforced) => {
+            // Not an error — the ruleset confines what the kernel ABI
+            // allows — but direct apply has no audit pipe to carry a
+            // degraded record, so the caller's only signal is the
+            // log. Prominent on purpose: silently returning success
+            // would read as full enforcement on old kernels.
+            log::warn!(
+                "arapuca_apply: landlock partially enforced \
+                 (kernel ABI below requested rights)"
+            );
+        }
+        Ok(_) => {}
     }
     #[cfg(seccomp_supported)]
     {
