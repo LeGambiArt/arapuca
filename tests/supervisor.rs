@@ -963,6 +963,215 @@ fn supervisor_rejects_wrong_type_audit_fd() {
     );
 }
 
+// ─── No-handover shapes: the wrapper's real outcome must survive ───
+
+/// Drive the supervisor directly with a script pinned as the wrapper:
+/// the fork child execs /proc/self/fd/N (the script), which plays the
+/// wrapper role however the test needs — dying before the handover, or
+/// announcing a deliberate skip — without needing a real filter-install
+/// failure to trigger the branch.
+#[cfg(seccomp_supported)]
+fn supervisor_with_script_wrapper(script: &str) -> (std::process::ExitStatus, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wrapper-script");
+    std::fs::write(&path, script).unwrap();
+    make_executable(&path);
+    let wrapper = std::fs::File::open(&path).unwrap();
+    let fd = wrapper.as_raw_fd();
+    let mut command = Command::new(arapuca_bin());
+    command
+        .env("ARAPUCA_SUPERVISOR", "1")
+        .env("ARAPUCA_WRAPPER_EXEC_FD", fd.to_string())
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_UNOTIFY_CONFIG", "file")
+        .args(["--supervisor", "--", "/bin/true"]);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = command.output().unwrap();
+    (
+        out.status,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn supervisor_raises_wrappers_real_status_when_it_dies_before_handover() {
+    // A wrapper that exits before delivering the listener used to be
+    // reaped as an unconditional 125 with a "died before handover"
+    // message that printed before any death. The supervisor must
+    // propagate the wrapper's real status instead: a wrapper exiting 7
+    // is reported as 7, never masked to the policy-shape failure code.
+    let (status, stderr) = supervisor_with_script_wrapper("#!/bin/sh\nexit 7\n");
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "wrapper's real status must propagate: {stderr}"
+    );
+    assert!(
+        stderr.contains("no listener handover"),
+        "the no-handover message must be accurate: {stderr}"
+    );
+    assert!(
+        !stderr.contains("died before handover"),
+        "the message must not claim death that has not been observed: {stderr}"
+    );
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn supervisor_dies_with_the_wrappers_signal() {
+    // A wrapper killed by a signal before the handover keeps the
+    // signal as its status: the supervisor re-raises it, so the
+    // caller's wait sees the same signal death, not a fabricated
+    // exit code. (Blocked-signal callers get 128+sig instead — the
+    // fidelity goal is that the death is never masked to 125.)
+    // Both a terminating default (TERM) and a second signal (USR1)
+    // are driven, so a hard-coded re-raise of one specific signal
+    // cannot pass.
+    use std::os::unix::process::ExitStatusExt;
+    for (name, sig) in [("TERM", libc::SIGTERM), ("USR1", libc::SIGUSR1)] {
+        let script = format!("#!/bin/sh\nkill -{name} $$\n");
+        let (status, stderr) = supervisor_with_script_wrapper(&script);
+        assert_eq!(
+            status.signal(),
+            Some(sig),
+            "the wrapper's {name} death must be re-raised as {name}: {stderr}"
+        );
+        assert!(
+            stderr.contains("no listener handover"),
+            "the no-handover message must be accurate: {stderr}"
+        );
+    }
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn supervisor_raises_true_outcome_when_wrapper_skips_the_filter() {
+    // The deliberate-skip shape: the filter install failed with no
+    // policy to enforce, and the wrapper continues without it, closing
+    // its socketpair end on purpose. The supervision itself fails
+    // closed (no listener, no notification loop), but the run's true
+    // outcome must reach the caller: a wrapper that skips and exits 42
+    // is reported as 42, not as a fabricated launch failure.
+    let (status, stderr) =
+        supervisor_with_script_wrapper("#!/bin/sh\nprintf S >&$ARAPUCA_UNOTIFY_SP_FD\nexit 42\n");
+    assert_eq!(
+        status.code(),
+        Some(42),
+        "skip shape must keep the real outcome: {stderr}"
+    );
+    assert!(
+        stderr.contains("without the syscall filter"),
+        "the skip must be announced as a skip, not as death: {stderr}"
+    );
+    assert!(
+        !stderr.contains("no listener handover"),
+        "a tagged skip is not a lost handover: {stderr}"
+    );
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn skip_anchor_reaps_adopted_descendants() {
+    // The skip-path supervisor stays as the run's anchor, and it is
+    // a child subreaper: orphans of the wrapper's subtree re-parent
+    // to it. An anchor wait that only names the wrapper would leave
+    // every adopted descendant that dies as a zombie — counting
+    // against pids.max and RLIMIT_NPROC for the run's lifetime. The
+    // wrapper script orphans a grandchild that dies mid-run and
+    // leaves a marker, so the test can tell "drained" from "never
+    // orphaned".
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("grandchild-died");
+    let script = format!(
+        "#!/bin/sh\nprintf S >&$ARAPUCA_UNOTIFY_SP_FD\nsh -c 'sh -c \"sleep 2; touch {}\" & exit' &\nsleep 6\n",
+        marker.display()
+    );
+    let path = dir.path().join("wrapper-script");
+    std::fs::write(&path, script).unwrap();
+    make_executable(&path);
+    let wrapper = std::fs::File::open(&path).unwrap();
+    let fd = wrapper.as_raw_fd();
+    let mut command = Command::new(arapuca_bin());
+    command
+        .env("ARAPUCA_SUPERVISOR", "1")
+        .env("ARAPUCA_WRAPPER_EXEC_FD", fd.to_string())
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_UNOTIFY_CONFIG", "file")
+        .args(["--supervisor", "--", "/bin/true"]);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().expect("spawn supervisor");
+    let supervisor_pid = child.id() as i32;
+
+    // Wait for the orphaned grandchild to die (marker appears), then
+    // verify no zombie is parked against the supervisor while the
+    // anchor still lives (the wrapper sleeps past this point).
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        marker.exists(),
+        "the orphaned grandchild must run and die: the anchor wait must not block it"
+    );
+    for _ in 0..8 {
+        let zombies = zombie_ppids(supervisor_pid);
+        assert!(
+            zombies == 0,
+            "adopted descendants must be reaped by the anchor wait, found {zombies} zombies"
+        );
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the run's outcome must still propagate: {stderr}"
+    );
+    assert_eq!(output.status.signal(), None);
+}
+
+/// Count zombie processes whose parent is `ppid` (children of the
+/// supervisor that died without being reaped).
+#[cfg(seccomp_supported)]
+fn zombie_ppids(ppid: i32) -> usize {
+    let mut count = 0;
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // The comm field may contain spaces and parens; everything
+        // after the last ')' is: state ppid ...
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next().unwrap_or("");
+        let parent: i32 = fields.next().unwrap_or("").parse().unwrap_or(-1);
+        if state == "Z" && parent == ppid {
+            count += 1;
+        }
+    }
+    count
+}
+
 // ─── Executable pinning (TOCTOU on the wrapper binary) ─────────
 
 struct SwapRace {
