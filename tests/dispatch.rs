@@ -66,6 +66,49 @@ fn wrapper_with_sentinel_and_paths_succeeds() {
     );
 }
 
+#[cfg(all(unix, seccomp_supported))]
+#[test]
+fn wrapper_with_sp_fd_but_no_config_fails_closed() {
+    // The reverse of the missing-supervisor gate: a socketpair end
+    // with no unotify feature configured is a launcher/wrapper
+    // mismatch and must fail at startup with the policy-shape code,
+    // not run under a supervisor that would kill it at the deadline.
+    let mut sv = [0i32; 2];
+    assert_eq!(
+        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) },
+        0
+    );
+    let sp_fd = sv[1];
+    let mut command = Command::new(arapuca_bin());
+    command
+        .args(["--", "/bin/true"])
+        .env("ARAPUCA_WRAPPER", "1")
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin")
+        .env("ARAPUCA_WRITE_PATHS", "/tmp")
+        .env("ARAPUCA_UNOTIFY_SP_FD", sp_fd.to_string());
+    let _pin = pin_wrapper(&mut command, &arapuca_bin());
+    // The wrapper validates the fd as a socketpair end, so the
+    // descriptor must reach it (the socketpair was created without
+    // CLOEXEC).
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(125),
+        "sp-without-config must fail with the policy-shape code: {stderr}"
+    );
+    assert!(
+        stderr.contains("ARAPUCA_UNOTIFY_SP_FD") && stderr.contains("launcher/wrapper mismatch"),
+        "the rejection must name the variable and the mismatch: {stderr}"
+    );
+    // SAFETY: both ends belong to this test.
+    unsafe {
+        libc::close(sv[0]);
+        libc::close(sv[1]);
+    }
+}
+
 // ─── Supervisor mode sentinel ────────────────────────────────────
 
 #[test]
