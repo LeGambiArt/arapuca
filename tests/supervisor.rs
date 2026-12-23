@@ -963,6 +963,90 @@ fn supervisor_rejects_wrong_type_audit_fd() {
     );
 }
 
+// ─── Inherited audit-fd closes (the supervisor is not the writer) ───
+
+#[cfg(seccomp_supported)]
+#[test]
+fn supervisor_rejects_garbage_inherited_audit_fd() {
+    // The supervisor drops the wrapper's audit-pipe write ends it
+    // inherited so the launcher's read side reaches EOF at the right
+    // time; the read validates like every other descriptor consumer,
+    // so a set-but-invalid value fails closed instead of a parse-only
+    // close aiming at an arbitrary descriptor.
+    let wrapper = std::fs::File::open(arapuca_bin()).unwrap();
+    let wrapper_fd = wrapper.as_raw_fd();
+    let mut command = Command::new(arapuca_bin());
+    command
+        .env("ARAPUCA_SUPERVISOR", "1")
+        .env("ARAPUCA_WRAPPER_EXEC_FD", wrapper_fd.to_string())
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_UNOTIFY_CONFIG", "file")
+        .env("ARAPUCA_AUDIT_FD", "not-a-descriptor")
+        .args(["--supervisor", "--", "/bin/true"]);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(wrapper_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "garbage inherited audit fd must exit 1: {stderr}"
+    );
+    assert!(
+        stderr.contains("ARAPUCA_AUDIT_FD"),
+        "error must name the audit fd: {stderr}"
+    );
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn supervisor_rejects_wrong_type_inherited_dns_audit_fd() {
+    // An open descriptor that is not a pipe fails the same way: the
+    // supervisor would otherwise close() an arbitrary open file the
+    // environment pointed at.
+    let dir = tempfile::tempdir().unwrap();
+    let file = std::fs::File::create(dir.path().join("not-a-pipe")).unwrap();
+    let fd = file.as_raw_fd();
+    let wrapper = std::fs::File::open(arapuca_bin()).unwrap();
+    let wrapper_fd = wrapper.as_raw_fd();
+    let mut command = Command::new(arapuca_bin());
+    command
+        .env("ARAPUCA_SUPERVISOR", "1")
+        .env("ARAPUCA_WRAPPER_EXEC_FD", wrapper_fd.to_string())
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_UNOTIFY_CONFIG", "file")
+        .env("ARAPUCA_DNS_AUDIT_FD", fd.to_string())
+        .args(["--supervisor", "--", "/bin/true"]);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(wrapper_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "non-pipe inherited audit fd must exit 1: {stderr}"
+    );
+    assert!(
+        stderr.contains("ARAPUCA_DNS_AUDIT_FD"),
+        "error must name the audit fd: {stderr}"
+    );
+}
+
 // ─── No-handover shapes: the wrapper's real outcome must survive ───
 
 /// Drive the supervisor directly with a script pinned as the wrapper:

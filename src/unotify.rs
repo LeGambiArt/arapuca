@@ -3216,9 +3216,19 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // The unotify-audit fd is deliberately KEPT — the supervisor
     // is its writer.
     for var in ["ARAPUCA_AUDIT_FD", "ARAPUCA_DNS_AUDIT_FD"] {
-        if let Some(fd) = std::env::var(var).ok().and_then(|s| s.parse::<i32>().ok()) {
-            // SAFETY: fd inherited from the launcher; an EBADF from
-            // an already-closed descriptor is ignored.
+        // The same role-validated read as the wrapper's close site: the
+        // supervisor is not the writer of these pipes (the wrapper is);
+        // it drops its inherited write ends so the launcher's read side
+        // reaches EOF at the right time. A set-but-invalid value is a
+        // launcher/supervisor mismatch and fails closed instead of
+        // aiming close() at a descriptor chosen by whoever controlled
+        // the environment.
+        let fd = crate::wrapper::env_fd(var, crate::wrapper::EnvFdRole::Pipe).unwrap_or_else(|e| {
+            write_stderr(&format!("arapuca: supervisor: {e}\n"));
+            unsafe { libc::_exit(1) };
+        });
+        if let Some(fd) = fd {
+            // SAFETY: fd came from env_fd validation.
             unsafe { libc::close(fd) };
         }
     }
