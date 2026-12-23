@@ -478,6 +478,18 @@ impl Sandbox for Darwin {
         };
         let llm_socket = cfg.network_proxy_socket.as_ref().map(|p| canon(p));
 
+        // --allow-proxy-env's trust grant: the caller's proxy
+        // endpoints are carved back out of the baseline loopback
+        // deny so a payload meant to egress through a local proxy can
+        // reach it. Same gate as the proxy-var injection below, so
+        // the carve-out never appears in shapes where the vars are
+        // not injected.
+        let proxy_endpoints = if cfg.profile.allow_proxy_env && allow_network {
+            crate::proxy::endpoints_from_env()
+        } else {
+            Vec::new()
+        };
+
         let profile_data = darwin_profile::ProfileData {
             read_paths,
             write_paths,
@@ -489,6 +501,7 @@ impl Sandbox for Darwin {
             allow_exec: cfg.profile.allow_exec,
             mach_lookup_services: cfg.profile.mach_lookup_services.clone(),
             allow_network_listeners: cfg.profile.allow_network_listeners,
+            proxy_endpoints,
             tty: cfg.tty,
         };
 
