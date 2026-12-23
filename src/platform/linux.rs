@@ -162,6 +162,11 @@ impl Sandbox for Linux {
         // capability bypass does not apply and the plain capless
         // probes are the truth — including when a requested --userns
         // fell back to unavailable and the launch proceeds plain.
+        // Seccomp user-notification does not exist on this
+        // architecture: the supervisor probes and the NOTIF_ADDFD
+        // check compile only where the backend does, and the
+        // availability answer is a constant false everywhere else.
+        #[cfg(seccomp_supported)]
         let userns_launch = cfg.profile.use_netns
             || cfg.profile.allow_network_listeners
             || cfg.network_proxy_socket.is_some()
@@ -188,34 +193,29 @@ impl Sandbox for Linux {
         let deny_loopback = cfg!(seccomp_supported)
             && !netns_launch
             && cfg.profile.effective_seccomp_profile() == crate::SeccompProfile::Baseline;
+        #[cfg(seccomp_supported)]
         let unotify_available = if userns_launch {
             crate::unotify::unotify_available_in_userns()
         } else {
             crate::unotify::unotify_available()
         };
+        #[cfg(not(seccomp_supported))]
+        let unotify_available = false;
         // The connect policy additionally needs NOTIF_ADDFD
         // (kernel >= 5.9) for socket delivery; audit-only features
         // work without it and must never be refused for lacking it.
-        // Selfexec launches enforce the policy from the trampoline,
-        // whose supervisor inspects its PARENT (child topology): the
-        // launcher must predict what the trampoline's own probe will
-        // find, or the trampoline fail-closes a launch the launcher
-        // predicted enforceable. The map-root-user shapes give the
-        // trampoline's supervisor capabilities over the namespace
-        // (only scope 3 denies); every other shape — plain launches,
-        // and the capless --map-current-user standalone userns — is
-        // probed with the real capless child-to-parent direction
-        // (Yama scopes 0-1), matching the trampoline's shape-blind
-        // runtime probe exactly.
-        let policy_backend_ok = unotify_available
-            && (!uds_policy_active || crate::unotify::addfd_available())
-            && (!uds_policy_active
-                || !crate::selfexec::selfexec_enabled()
-                || if userns_launch {
-                    crate::unotify::unotify_available_in_userns()
-                } else {
-                    crate::unotify::unotify_available_child_topology()
-                });
+        // Every launch shape now uses the parent topology — the
+        // supervisor inspects its own child — so the probe that ran
+        // for `unotify_available` (userns-aware) is the whole story:
+        // the map-root-user shapes give the supervisor capabilities
+        // over the namespace (only scope 3 denies), every other
+        // shape needs the capless parent→child direction (Yama
+        // scopes 0-1).
+        #[cfg(seccomp_supported)]
+        let policy_backend_ok =
+            unotify_available && (!uds_policy_active || crate::unotify::addfd_available());
+        #[cfg(not(seccomp_supported))]
+        let policy_backend_ok = false;
         // A defaulted policy degrades loudly when the backend cannot
         // enforce it here; an explicit request keeps failing closed
         // (pinned-wrapper gate below, unotify_wants block later).
@@ -254,18 +254,16 @@ impl Sandbox for Linux {
         // The loopback denial rides the same brokered-dial machinery
         // the UDS policy uses (snapshot-pinned private dial + ADDFD
         // delivery), so its backend requirements are the policy's:
-        // NOTIF_ADDFD always, and the child-topology inspection
-        // direction under selfexec. Like a defaulted UDS policy it
-        // degrades loudly when the backend cannot run — never fails
-        // the launch, never silently.
-        let loopback_backend_ok = unotify_available
-            && crate::unotify::addfd_available()
-            && (!crate::selfexec::selfexec_enabled()
-                || if userns_launch {
-                    crate::unotify::unotify_available_in_userns()
-                } else {
-                    crate::unotify::unotify_available_child_topology()
-                });
+        // NOTIF_ADDFD always. Under the parent topology the
+        // supervisor inspects its own child for every shape, so the
+        // probe that ran for `unotify_available` (userns-aware) is
+        // the whole story. Like a defaulted UDS policy it degrades
+        // loudly when the backend cannot run — never fails the
+        // launch, never silently.
+        #[cfg(seccomp_supported)]
+        let loopback_backend_ok = unotify_available && crate::unotify::addfd_available();
+        #[cfg(not(seccomp_supported))]
+        let loopback_backend_ok = false;
         let deny_loopback_active = deny_loopback && loopback_backend_ok && use_wrapper;
         // The --allow-proxy-env carve-out: the caller's proxy
         // endpoints are an explicit trust grant punched through the
@@ -298,17 +296,14 @@ impl Sandbox for Linux {
                  services"
             );
         }
-        // Selfexec launches are pinned to the legacy child topology
-        // (the wrapper forks its own supervisor): routing them into
-        // supervisor mode would exec the consumer's own binary with
-        // argv "--supervisor" and no exec fd — the trampoline never
-        // fires, and an argv-tolerant embedder runs its own main()
-        // unsandboxed. The selfexec path enforces the policy itself
-        // (selfexec.rs probes the child-topology direction).
+        // Both entry points now spawn the supervisor as the
+        // wrapper's parent: the binary through the "--supervisor"
+        // argv dispatch, selfexec through the ARAPUCA_SUPERVISOR
+        // sentinel inside the trampoline (the constructor contract
+        // is identical in both roles).
         let unotify_spawn = use_wrapper
             && (audit_wants_early || uds_enforced || deny_loopback_active)
-            && unotify_supported
-            && !crate::selfexec::selfexec_enabled();
+            && unotify_supported;
 
         // ── Always pin ───────────────────────────────────────────
         // Every wrapper launch execs the pinned inode rather than a
@@ -349,7 +344,10 @@ impl Sandbox for Linux {
         if use_wrapper {
             let mut wrapper_args = vec!["--".to_string(), actual_cmd];
             wrapper_args.extend(actual_args);
-            if unotify_spawn {
+            if unotify_spawn && !crate::selfexec::selfexec_enabled() {
+                // The binary dispatches on argv; the selfexec
+                // trampoline dispatches on the sentinel (its
+                // constructor guard requires argv[1] == "--").
                 wrapper_args.insert(0, "--supervisor".to_string());
             }
             // use_wrapper implies the pin succeeded above; exec the

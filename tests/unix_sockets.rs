@@ -88,6 +88,199 @@ fn cli_denial_is_enforced_in_both_profiles() {
     }
 }
 
+// ─── Supervisor-role dispatch (parent topology) ───────────────
+
+/// Drive the selfexec trampoline in its SUPERVISOR role directly:
+/// both sentinels, argv[1] == "--", and a pinned executable. The
+/// dispatch must enter run_supervisor_mode, which forks the
+/// wrapper-role child, execs the pinned executable, applies the
+/// sandbox, and re-raises the target's exit status. A regression in
+/// the ARAPUCA_SUPERVISOR env strip would re-dispatch every wrapper
+/// child into supervisor mode — an exec chain that never reaches
+/// the target; the bounded wait below catches it as a hang.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", seccomp_supported))]
+fn selfexec_supervisor_role_runs_the_target_single_hop() {
+    if !arapuca::unotify::unotify_available() || !arapuca::unotify::addfd_available() {
+        eprintln!("skipping: unotify/NOTIF_ADDFD unavailable");
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new(&exe);
+    command
+        .args(["--", "/bin/sh", "-c", "echo SINGLE_HOP_OK"])
+        .env("ARAPUCA_WRAPPER", "1")
+        .env("ARAPUCA_SUPERVISOR", "1")
+        // Direct wrapper invocation: declare that no caller extra_fds cross.
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc:/proc")
+        .env("ARAPUCA_ALLOW_EXEC", "1")
+        // Audit-only, policy-only: the supervisor runs without an
+        // audit pipe (unset means -1 to it).
+        .env("ARAPUCA_UNOTIFY_CONFIG", "file");
+    let _pin = pin_wrapper(&mut command, &exe);
+    let (status, stdout, stderr) = run_bounded(command, std::time::Duration::from_secs(30));
+    assert!(
+        status.map(|c| c == 0).unwrap_or(false),
+        "supervisor-shape launch must re-raise the target's clean exit: \
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("SINGLE_HOP_OK"),
+        "the target must run exactly once: {stdout}"
+    );
+}
+
+/// The full parent-topology chain under the UDS connect policy:
+/// the supervisor-role dispatch forks the wrapper-role trampoline,
+/// which sandboxes the target and hands the listener over; the
+/// supervisor brokers the connect against the deny roots. This is
+/// the shape every library-level selfexec launch now takes.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", seccomp_supported))]
+fn selfexec_supervisor_role_brokers_connects() {
+    if !arapuca::unotify::unotify_available() || !arapuca::unotify::addfd_available() {
+        eprintln!("skipping: unotify/NOTIF_ADDFD unavailable");
+        return;
+    }
+    if !Command::new("python3")
+        .arg("-c")
+        .arg("pass")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: requires python3");
+        return;
+    }
+    let yama: u32 = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    if yama > 1 {
+        // The plain supervisor inspects its child, which Yama
+        // denies at scopes 2-3 without a user namespace.
+        eprintln!("skipping: yama ptrace_scope={yama} denies the plain supervisor");
+        return;
+    }
+    // The denied root must not sit under a group/world-writable
+    // ancestor (and the system temp dir is 1777 on Linux), so the
+    // socket lives under the build directory.
+    let root = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+        .expect("deny root under target");
+    let sock = root.path().join("denied.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let probe = format!(
+        "import socket, errno\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nrc = s.connect_ex({:?})\nassert rc == errno.EACCES, rc\nprint('BROKER_EACCES_OK')\n",
+        sock.display().to_string()
+    );
+    let config = format!("uds,uds_deny_roots={}", root.path().display());
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new(&exe);
+    command
+        .args(["--", "/usr/bin/python3", "-c", &probe])
+        .env("ARAPUCA_WRAPPER", "1")
+        .env("ARAPUCA_SUPERVISOR", "1")
+        // Direct wrapper invocation: declare that no caller extra_fds cross.
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc:/proc")
+        .env("ARAPUCA_ALLOW_EXEC", "1")
+        .env("ARAPUCA_UNOTIFY_CONFIG", &config);
+    let _pin = pin_wrapper(&mut command, &exe);
+    let (status, stdout, stderr) = run_bounded(command, std::time::Duration::from_secs(30));
+    assert!(
+        status.map(|c| c == 0).unwrap_or(false),
+        "the brokered launch must re-raise the probe's clean exit: \
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("BROKER_EACCES_OK"),
+        "the broker must deny the connect with EACCES: {stdout}"
+    );
+}
+
+/// A set ARAPUCA_SUPERVISOR wins over the wrapper path: without the
+/// pinned-exec fd the dispatch fails closed inside
+/// run_supervisor_mode (exit 125), never reaching the wrapper path
+/// that would sandbox and run the target.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu", seccomp_supported))]
+fn supervisor_sentinel_wins_over_wrapper_path() {
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new(&exe);
+    command
+        .args(["--", "/bin/sh", "-c", "echo WRAPPER_PATH_RAN"])
+        .env("ARAPUCA_WRAPPER", "1")
+        .env("ARAPUCA_SUPERVISOR", "1")
+        .env("ARAPUCA_TARGET_FDS", "0");
+    let (status, stdout, stderr) = run_bounded(command, std::time::Duration::from_secs(30));
+    assert_eq!(
+        status,
+        Some(125),
+        "the supervisor dispatch must fail closed without the pin: {stderr}"
+    );
+    assert!(
+        stderr.contains("ARAPUCA_WRAPPER_EXEC_FD"),
+        "the failure must name the missing pin: {stderr}"
+    );
+    assert!(
+        !stdout.contains("WRAPPER_PATH_RAN"),
+        "the wrapper path must never run: {stdout}"
+    );
+}
+
+/// Spawn and reap with a deadline: a dispatch-loop regression (the
+/// supervisor sentinel not stripped from the wrapper child) would
+/// chain execs forever; a plain wait would hang the harness.
+fn run_bounded(
+    mut command: Command,
+    timeout: std::time::Duration,
+) -> (Option<i32>, String, String) {
+    use std::io::Read;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = out.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().expect("wait") {
+            Some(status) => break Some(status),
+            None => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    };
+    let stdout = stdout_handle
+        .map(|h| h.join().unwrap_or_default())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .map(|h| h.join().unwrap_or_default())
+        .unwrap_or_default();
+    (status.and_then(|s| s.code()), stdout, stderr)
+}
+
 #[test]
 fn default_off_retains_unix_socket_compatibility() {
     let out = Command::new(binary())
