@@ -16,8 +16,6 @@
 
 use crate::{Error, Profile};
 
-const MAX_CPU_TIMEOUT_SECS: u64 = 30 * 24 * 3600;
-
 /// Apply resource limits from the profile to the current process.
 ///
 /// Sets RLIMIT_CORE=0 unconditionally (prevents core dumps from
@@ -39,9 +37,10 @@ const MAX_CPU_TIMEOUT_SECS: u64 = 30 * 24 * 3600;
 pub fn apply(profile: &Profile) -> crate::Result<()> {
     set_rlimit(libc::RLIMIT_CORE as _, 0, "RLIMIT_CORE")?;
     if profile.cpu_timeout_secs > 0 {
-        if profile.cpu_timeout_secs > MAX_CPU_TIMEOUT_SECS {
+        if profile.cpu_timeout_secs > crate::profile::MAX_CPU_TIMEOUT_SECS {
             return Err(Error::Rlimit(format!(
-                "cpu_timeout_secs {} exceeds maximum ({MAX_CPU_TIMEOUT_SECS})",
+                "cpu_timeout_secs {} exceeds maximum ({})",
+                crate::profile::MAX_CPU_TIMEOUT_SECS,
                 profile.cpu_timeout_secs
             )));
         }
@@ -82,9 +81,10 @@ pub fn apply_from_env() -> crate::Result<()> {
         set_rlimit(libc::RLIMIT_NPROC as _, v, "RLIMIT_NPROC")?;
     }
     if let Some(v) = parse_env_u64("ARAPUCA_RLIMIT_CPU")? {
-        if v > MAX_CPU_TIMEOUT_SECS {
+        if v > crate::profile::MAX_CPU_TIMEOUT_SECS {
             return Err(Error::Rlimit(format!(
-                "ARAPUCA_RLIMIT_CPU {v} exceeds maximum ({MAX_CPU_TIMEOUT_SECS})"
+                "ARAPUCA_RLIMIT_CPU {v} exceeds maximum ({})",
+                crate::profile::MAX_CPU_TIMEOUT_SECS
             )));
         }
         set_rlimit(libc::RLIMIT_CPU as _, v, "RLIMIT_CPU")?;
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn cpu_timeout_above_max_rejected() {
         let profile = Profile {
-            cpu_timeout_secs: MAX_CPU_TIMEOUT_SECS + 1,
+            cpu_timeout_secs: crate::profile::MAX_CPU_TIMEOUT_SECS + 1,
             ..Default::default()
         };
         let err = apply(&profile).unwrap_err();
