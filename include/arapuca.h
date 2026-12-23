@@ -258,10 +258,15 @@ void arapuca_profile_set_cgroup_best_effort(struct arapuca_ArapucaProfile *profi
  * time. Independent of `max_cpu_pct` (proportional scheduling).
  * Set to 0 to disable (default).
  *
+ * Returns 0 on success, -1 when the value exceeds the accepted
+ * maximum (30 days) — rejected here, at configuration time, instead
+ * of failing later in the spawned child with an exit the caller
+ * cannot attribute.
+ *
  * # Safety
  * `profile` must be a valid pointer.
  */
-void arapuca_profile_set_cpu_timeout(struct arapuca_ArapucaProfile *profile, uint64_t seconds);
+int32_t arapuca_profile_set_cpu_timeout(struct arapuca_ArapucaProfile *profile, uint64_t seconds);
 
 /**
  * Enable/disable network namespace isolation.
@@ -899,7 +904,20 @@ char *arapuca_make_tmp_dir(const char *task_id);
 /**
  * Find the arapuca wrapper binary.
  *
- * Returns the path or NULL if not found.
+ * Returns the path to the arapuca wrapper binary, or NULL if no
+ * acceptable candidate exists.
+ *
+ * The candidate must pass the ownership check described on
+ * `arapuca::env::wrapper_path`: same uid as the consumer executable
+ * (or root), not group- or world-writable, within a bounded walk of
+ * the executable's directory tree. PATH is not consulted. A call
+ * that returned a path under older versions may return NULL now —
+ * treat NULL as "no enforceable wrapper" and either install the
+ * wrapper relative to the executable or enable selfexec mode via
+ * `arapuca_enable_selfexec_mode()`.
+ *
+ * The result is informational: callers that exec it themselves take
+ * over the enforcement responsibility the launcher would carry.
  * Caller MUST free with `arapuca_free_string()`.
  */
 char *arapuca_wrapper_path(void);

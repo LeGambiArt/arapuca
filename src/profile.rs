@@ -112,6 +112,13 @@ pub enum CgroupPolicy {
     BestEffort,
 }
 
+/// Maximum accepted cpu-time budget for [`Profile::cpu_timeout_secs`].
+///
+/// Shared by every validation site: the rlimit apply, the wrapper's
+/// environment parse, and the FFI setter that rejects the value at
+/// configuration time instead of letting the spawned child fail.
+pub(crate) const MAX_CPU_TIMEOUT_SECS: u64 = 30 * 24 * 3600;
+
 /// Filesystem and resource restrictions for a sandboxed process.
 #[derive(Debug, Clone, Default)]
 pub struct Profile {

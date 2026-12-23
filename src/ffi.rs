@@ -278,18 +278,31 @@ pub unsafe extern "C" fn arapuca_profile_set_cgroup_best_effort(
 /// time. Independent of `max_cpu_pct` (proportional scheduling).
 /// Set to 0 to disable (default).
 ///
+/// Returns 0 on success, -1 when the value exceeds the accepted
+/// maximum (30 days) — rejected here, at configuration time, instead
+/// of failing later in the spawned child with an exit the caller
+/// cannot attribute.
+///
 /// # Safety
 /// `profile` must be a valid pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arapuca_profile_set_cpu_timeout(
     profile: *mut ArapucaProfile,
     seconds: u64,
-) {
+) -> i32 {
+    if seconds > crate::profile::MAX_CPU_TIMEOUT_SECS {
+        set_error(&format!(
+            "cpu timeout {seconds}s exceeds maximum ({}s)",
+            crate::profile::MAX_CPU_TIMEOUT_SECS
+        ));
+        return -1;
+    }
     if let Some(profile) = unsafe { profile.as_mut() } {
         if let Some(inner) = profile.inner.as_mut() {
             inner.cpu_timeout_secs = seconds;
         }
     }
+    0
 }
 
 /// Enable/disable network namespace isolation.
@@ -2083,6 +2096,27 @@ mod tests {
             assert!(!(*p).inner.as_ref().unwrap().allow_network_listeners);
             arapuca_profile_set_network_listeners(p, true);
             assert!((*p).inner.as_ref().unwrap().allow_network_listeners);
+            arapuca_profile_free(p);
+        }
+    }
+
+    #[test]
+    fn profile_set_cpu_timeout_validates_at_config_time() {
+        let p = arapuca_profile_new();
+        assert!(!p.is_null());
+        unsafe {
+            // In-range values are accepted and round-trip.
+            assert_eq!(arapuca_profile_set_cpu_timeout(p, 3600), 0);
+            assert_eq!((*p).inner.as_ref().unwrap().cpu_timeout_secs, 3600);
+            assert_eq!(arapuca_profile_set_cpu_timeout(p, 0), 0);
+            assert_eq!((*p).inner.as_ref().unwrap().cpu_timeout_secs, 0);
+            // Out-of-range is rejected here, not in the spawned child.
+            assert_eq!(
+                arapuca_profile_set_cpu_timeout(p, crate::profile::MAX_CPU_TIMEOUT_SECS + 1),
+                -1
+            );
+            // The rejected value must not stick.
+            assert_eq!((*p).inner.as_ref().unwrap().cpu_timeout_secs, 0);
             arapuca_profile_free(p);
         }
     }
