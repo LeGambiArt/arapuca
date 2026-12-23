@@ -2029,6 +2029,17 @@ fn respond_errno(listener_fd: RawFd, notif: &libc::seccomp_notif, errno: i32) ->
     notif_send(listener_fd, &resp).is_ok()
 }
 
+/// Handover-protocol tags: the first byte the wrapper sends over the
+/// supervisor socketpair. `H` prefixes a live handover message
+/// ([host_pid, listener_fd]); `S` marks a deliberate skip (the filter
+/// install failed with no policy to enforce, and the wrapper
+/// continues without it). Crate-internal: they are protocol framing
+/// between the wrapper and supervisor, not part of the C API, so
+/// keeping them out of cbindgen's export surface leaves the
+/// generated header unchanged.
+pub(crate) const HANDOVER_TAG: u8 = b'H';
+pub(crate) const SKIP_TAG: u8 = b'S';
+
 /// Read exactly `buf.len()` bytes, retrying on EINTR and short reads.
 fn read_exact_raw(fd: RawFd, buf: &mut [u8]) -> bool {
     let mut offset = 0;
@@ -3193,13 +3204,45 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
         }
     }
 
-    // The handover: read [host_pid, listener_fd], duplicate the
-    // listener (parent → child: permitted by Yama without caps),
-    // ack. The wrapper does not exec before the ack.
+    // The handover: the wrapper sends one tag byte first. `H` means a
+    // live handover ([host_pid, listener_fd] follows); the supervisor
+    // duplicates the listener (parent → child: permitted by Yama
+    // without caps) and acks, and the wrapper does not exec before the
+    // ack. `S` means a deliberate skip. EOF or a foreign tag means the
+    // wrapper exited, or a mismatched binary was exec'ed in the wrapper
+    // role. In every no-handover shape the supervision ends here: the
+    // supervisor stays as the caller's anchor and exits with the
+    // wrapper's real status — a live child is never failed while it
+    // runs, and a dead child's exit code or signal is never masked to
+    // a fixed one.
+    let mut tag = [0u8; 1];
+    if !read_exact_raw(sp_parent, &mut tag) {
+        write_stderr("arapuca: supervisor: no listener handover from the wrapper\n");
+        close_sp_and_raise(sp_parent, child_pid);
+    }
+    if tag[0] == SKIP_TAG {
+        // The filter install failed and the wrapper continues without
+        // it (announced on its stderr). Supervision fails closed here:
+        // no listener was handed over, so the notification loop must
+        // not start. The run itself is the wrapper's decision — the
+        // supervisor stays as the caller's anchor, forwards signals,
+        // and exits with the wrapper's real outcome, so a completed
+        // run is not reported as a launch failure and a failed one
+        // keeps its real status.
+        write_stderr(
+            "arapuca: supervisor: wrapper continues \
+             without the syscall filter\n",
+        );
+        close_sp_and_raise(sp_parent, child_pid);
+    }
+    if tag[0] != HANDOVER_TAG {
+        write_stderr("arapuca: supervisor: unknown handover tag from the wrapper\n");
+        close_sp_and_raise(sp_parent, child_pid);
+    }
     let mut msg = [0u8; 8];
     if !read_exact_raw(sp_parent, &mut msg) {
-        write_stderr("arapuca: supervisor: wrapper died before handover\n");
-        reap_and_exit(child_pid, 125);
+        write_stderr("arapuca: supervisor: no listener handover from the wrapper\n");
+        close_sp_and_raise(sp_parent, child_pid);
     }
     let wrapper_pid = i32::from_ne_bytes(msg[..4].try_into().unwrap());
     let remote_fd = i32::from_ne_bytes(msg[4..].try_into().unwrap());
@@ -3207,7 +3250,7 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, wrapper_pid, 0i32) } as i32;
     if pidfd < 0 {
         write_stderr("arapuca: supervisor: pidfd_open failed\n");
-        reap_and_exit(child_pid, 125);
+        close_sp_and_raise(sp_parent, child_pid);
     }
     // SAFETY: pidfd_getfd of the listener from our descendant.
     let listener_fd =
@@ -3216,7 +3259,7 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     unsafe { libc::close(pidfd) };
     if listener_fd < 0 {
         write_stderr("arapuca: supervisor: pidfd_getfd failed\n");
-        reap_and_exit(child_pid, 125);
+        close_sp_and_raise(sp_parent, child_pid);
     }
     // Ack: one byte back through the socketpair.
     // SAFETY: write of one byte on the socketpair parent end.
@@ -3251,30 +3294,7 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
 
     // Reap and exit with the wrapper's status (exit code re-raised,
     // signal deaths re-raised — full fidelity, no status pipe).
-    let mut wstatus: libc::c_int = 0;
-    loop {
-        // SAFETY: waitpid on our direct child.
-        let ret = unsafe { libc::waitpid(child_pid, &mut wstatus, 0) };
-        if ret == child_pid {
-            if libc::WIFEXITED(wstatus) {
-                unsafe { libc::_exit(libc::WEXITSTATUS(wstatus)) };
-            }
-            if libc::WIFSIGNALED(wstatus) {
-                let sig = libc::WTERMSIG(wstatus);
-                // SAFETY: signal + raise to die with the same signal.
-                unsafe {
-                    libc::signal(sig, libc::SIG_DFL);
-                    libc::raise(sig);
-                }
-                unsafe { libc::_exit(128 + sig) };
-            }
-            unsafe { libc::_exit(125) };
-        }
-        if ret < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        unsafe { libc::_exit(125) };
-    }
+    wait_and_raise(child_pid);
 }
 
 /// The wrapper pid for signal forwarding (set after the fork).
@@ -3290,14 +3310,61 @@ extern "C" fn supervisor_forward_signal(sig: libc::c_int) {
     }
 }
 
-/// Reap the wrapper child and exit with `code` (failure paths where
-/// the handover could not complete).
-fn reap_and_exit(child_pid: i32, code: i32) -> ! {
+/// Close the supervisor's socketpair end and exit with the wrapper's
+/// real status — the shared exit for every no-handover and
+/// handover-failure path. Closing the socketpair first lets a wrapper
+/// still waiting for its ack see EOF and exit by its own
+/// supervisor-gone branch instead of stalling on its timeout.
+fn close_sp_and_raise(sp_parent: i32, child_pid: i32) -> ! {
+    // SAFETY: sp_parent is a validated descriptor; EBADF is harmless.
+    unsafe { libc::close(sp_parent) };
+    wait_and_raise(child_pid)
+}
+
+/// Wait for the wrapper child and exit with its real status: the
+/// exit code is re-raised and signal deaths are re-raised, so the
+/// caller's wait() sees the outcome of the process it named. The
+/// wait is pid-agnostic on purpose: the supervisor is a child
+/// subreaper, so orphans of the target subtree re-parent to it, and
+/// a specific-pid wait would leave every adopted descendant that
+/// dies during the anchor as a zombie — counting against the
+/// cgroup's pids.max and the wrapper's RLIMIT_NPROC for the run's
+/// lifetime. Any child that is not the wrapper is reaped and the
+/// wait continues. A waitpid failure other than EINTR falls back to
+/// 125, the policy-shape failure code the launcher reports
+/// distinctly.
+fn wait_and_raise(child_pid: i32) -> ! {
     let mut wstatus: libc::c_int = 0;
-    // SAFETY: waitpid on our direct child; the wrapper exits on its
-    // own (ack EOF fail-closed) — bounded wait.
-    let _ = unsafe { libc::waitpid(child_pid, &mut wstatus, 0) };
-    unsafe { libc::_exit(code) };
+    loop {
+        // SAFETY: waitpid(-1) — the wrapper is our only direct
+        // child; every other reap is an adopted descendant drained
+        // here.
+        let ret = unsafe { libc::waitpid(-1, &mut wstatus, 0) };
+        if ret == child_pid {
+            if libc::WIFEXITED(wstatus) {
+                unsafe { libc::_exit(libc::WEXITSTATUS(wstatus)) };
+            }
+            if libc::WIFSIGNALED(wstatus) {
+                let sig = libc::WTERMSIG(wstatus);
+                // SAFETY: signal + raise to die with the same signal.
+                unsafe {
+                    libc::signal(sig, libc::SIG_DFL);
+                    libc::raise(sig);
+                }
+                unsafe { libc::_exit(128 + sig) };
+            }
+            unsafe { libc::_exit(125) };
+        }
+        if ret > 0 {
+            // An adopted descendant: reaped; keep waiting for the
+            // wrapper.
+            continue;
+        }
+        if ret < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        unsafe { libc::_exit(125) };
+    }
 }
 
 /// Read the caller's host PID from `/proc/self/stat`.

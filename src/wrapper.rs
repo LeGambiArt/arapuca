@@ -1144,9 +1144,14 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                 match build(&syscalls).and_then(|bpf| crate::unotify::install_unotify_filter(&bpf))
                 {
                     Ok(listener_fd) => {
-                        let mut msg = [0u8; 8];
-                        msg[..4].copy_from_slice(&host_pid.to_ne_bytes());
-                        msg[4..].copy_from_slice(&listener_fd.to_ne_bytes());
+                        // One write carries the tag and the payload: the
+                        // supervisor frames on the tag byte, and a
+                        // reader that sees all nine bytes at once can
+                        // never observe a split handover.
+                        let mut msg = [0u8; 9];
+                        msg[0] = crate::unotify::HANDOVER_TAG;
+                        msg[1..5].copy_from_slice(&host_pid.to_ne_bytes());
+                        msg[5..].copy_from_slice(&listener_fd.to_ne_bytes());
                         if !crate::unotify::write_all_raw(sp_fd, &msg) {
                             write_stderr(&format!(
                                 "arapuca: send unotify fd: {}\n",
@@ -1217,6 +1222,24 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                             exit_now(125);
                         }
                         write_stderr(&format!("arapuca: unotify filter: {e}\n"));
+                        // The audit stream must not read the run as
+                        // fully supervised: the interception layer is
+                        // absent, and the record says so like every
+                        // other skipped-or-degraded layer.
+                        audit_layer_status(audit_fd, "Unotify", "skipped", Some(&e.to_string()));
+                        // Tell the supervisor this close is a deliberate
+                        // skip, not death: it stays as the caller's
+                        // anchor, forwards signals, and reports the
+                        // run's real outcome instead of a fabricated
+                        // launch failure. A failed write only means the
+                        // supervisor is gone — no filter was installed,
+                        // so nothing can hang, and the re-armed
+                        // parent-death signal already ends this process.
+                        if !crate::unotify::write_all_raw(sp_fd, &[crate::unotify::SKIP_TAG]) {
+                            write_stderr(
+                                "arapuca: unotify supervisor gone before the skip notice\n",
+                            );
+                        }
                         // SAFETY: sp_fd is a validated descriptor.
                         unsafe { libc::close(sp_fd) };
                     }
