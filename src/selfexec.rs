@@ -80,6 +80,20 @@ pub extern "C" fn arapuca_handle_selfexec_if_wrapper(
 #[cfg(target_os = "linux")]
 fn run_selfexec_entry(argc: libc::c_int, argv: *const *const libc::c_char) -> ! {
     use crate::wrapper::write_stderr;
+    // Ignore SIGPIPE before anything else can write: under selfexec
+    // this image is the consumer binary in constructor context, where
+    // no runtime has disarmed the default disposition yet (the arapuca
+    // binary gets the ignore from Rust's std init; a Go consumer gets
+    // nothing). The trampoline writes to the audit pipe and stderr
+    // during setup, and the launcher is free to drop the audit
+    // reader at any time -- that must cost the run its audit tail,
+    // not its life: a default-disposition SIGPIPE would kill the
+    // trampoline mid-setup and pdeathsig SIGKILL the rest of the
+    // launch. The wrapper path restores SIG_DFL before the target
+    // exec, so the target keeps the conventional pipe death.
+    // SAFETY: signal disposition change on self.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+
     // ── Parse argv from C pointers ───────────────────────────────
     // argv[0] = binary, argv[1] = "--" (verified by C guard),
     // argv[2..] = command and args.
