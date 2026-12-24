@@ -225,11 +225,14 @@ impl Sandbox for Darwin {
         let use_wrapper = wrapper.is_some();
         // The fd-verified ownership check: open the resolved
         // candidate and verify the descriptor before the exec.
-        // macOS has no exec-by-descriptor (execve of /dev/fd/N is
-        // EPERM on this platform), so the chain is verify-on-open
-        // then exec-by-path — strictly stronger than today's
-        // path-only check, and the residual between the verified
-        // open and the path exec (a same-uid attacker with
+        // macOS has no exec-by-descriptor: execve("/dev/fd/N")
+        // fails EPERM from the fdesc device itself, sandboxed or
+        // not (probed directly, with file-read* on /dev/fd allowed
+        // under the profile -- the refusal is not a Seatbelt
+        // restriction one could profile away), so the chain is
+        // verify-on-open then exec-by-path — strictly stronger than
+        // today's path-only check, and the residual between the
+        // verified open and the path exec (a same-uid attacker with
         // directory control can substitute the binary) is
         // documented: no metadata check can distinguish a planted
         // binary from a genuine one under that threat model.
