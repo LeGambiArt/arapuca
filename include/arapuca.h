@@ -10,9 +10,10 @@
 
 /**
  * Current schema version. Incremented only for breaking changes.
- * Additive changes (new fields on `#[non_exhaustive]` events, e.g.
- * the SeccompPolicy block-gate booleans) do NOT bump the version:
- * NDJSON consumers must tolerate unknown fields.
+ * Additive changes do NOT bump the version: new fields on
+ * `#[non_exhaustive]` events and new event types are both
+ * additive. NDJSON consumers must tolerate unknown fields and
+ * unknown `event_type` tags.
  */
 #define arapuca_SCHEMA_VERSION 1
 
