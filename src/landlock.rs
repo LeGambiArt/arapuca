@@ -143,6 +143,16 @@ pub fn apply(
 
     // Enforce. set_no_new_privs(true) is the default and calls
     // prctl(PR_SET_NO_NEW_PRIVS) internally.
+    //
+    // Per-thread: landlock_restrict_self() binds the ruleset to the
+    // CALLING thread's credentials. Threads spawned earlier (under
+    // selfexec, by the consumer's ELF constructors before the
+    // trampoline dispatch) keep their unrestricted credentials for
+    // the process's lifetime. The kernel offers no
+    // thread-synchronization mechanism for Landlock (unlike
+    // seccomp's SECCOMP_FILTER_FLAG_TSYNC), so this residual is a
+    // kernel limitation, documented at the role-runner sites and in
+    // the arapuca_launch threading contract.
     let status = ruleset
         .restrict_self()
         .map_err(|e| Error::Landlock(format!("restrict self: {e}")))?;
