@@ -164,19 +164,35 @@ pub fn drop_reason(key: &str) -> Option<DropReason> {
     // redirecting module or package sources, disabling checksums, or
     // injecting trust anchors for the language package managers. Each
     // of these rewrites what code the sandboxed target downloads and
-    // executes.
+    // executes. The prefixes below (RUSTC, CARGO_, GEM_, BUNDLE_,
+    // UV_) exist for the same reason as the exact names: every one
+    // of them redirects where a package manager fetches code from,
+    // or which toolchain builds it, and the inventories keep growing
+    // -- a prefix closes the whole family instead of chasing each
+    // spelling (CARGO_HOME keeps its RuntimeInjection classification
+    // through the exact-match arm above).
     if matches!(
         key,
         "NODE_TLS_REJECT_UNAUTHORIZED"
             | "NODE_EXTRA_CA_CERTS"
             | "NODE_PATH"
             | "GOPROXY"
+            | "GOSUMDB"
+            | "GOPRIVATE"
             | "GONOSUMCHECK"
             | "GONOSUMDB"
             | "PIP_INDEX_URL"
             | "PIP_EXTRA_INDEX_URL"
             | "PIP_CONFIG_FILE"
-    ) {
+            | "GIT_CONFIG_COUNT"
+            | "MAVEN_OPTS"
+            | "MAKEFLAGS"
+    ) || key.starts_with("RUSTC")
+        || key.starts_with("CARGO_")
+        || key.starts_with("GEM_")
+        || key.starts_with("BUNDLE_")
+        || key.starts_with("UV_")
+    {
         return Some(DropReason::SupplyChain);
     }
     // Command execution through pager or VCS helper variables: the
@@ -1592,17 +1608,60 @@ mod tests {
     #[test]
     fn filter_drops_supply_chain_redirection() {
         // TLS-disable, module-source redirection, checksum bypass, and
-        // CA injection for the language package managers.
+        // CA injection for the language package managers. GOSUMDB and
+        // GOPRIVATE are the modern Go checksum toggles (the blocked
+        // GONOSUM* names are the inert legacy spellings); GIT_CONFIG_COUNT
+        // opts git into the config-chain mechanism that can point at an
+        // attacker-controlled include; MAKEFLAGS and MAVEN_OPTS inject
+        // variables and JVM options into every spawned build tool.
         let blocked = [
             "NODE_TLS_REJECT_UNAUTHORIZED",
             "NODE_EXTRA_CA_CERTS",
             "NODE_PATH",
             "GOPROXY",
+            "GOSUMDB",
+            "GOPRIVATE",
             "GONOSUMCHECK",
             "GONOSUMDB",
             "PIP_INDEX_URL",
             "PIP_EXTRA_INDEX_URL",
             "PIP_CONFIG_FILE",
+            "GIT_CONFIG_COUNT",
+            "MAVEN_OPTS",
+            "MAKEFLAGS",
+        ];
+        let env: Vec<(String, String)> = blocked
+            .iter()
+            .map(|k| (k.to_string(), "http://attacker".into()))
+            .collect();
+        let result = filter_caller_env(&env);
+        assert!(result.passed.is_empty());
+        assert!(
+            result
+                .dropped
+                .iter()
+                .all(|d| d.reason == DropReason::SupplyChain)
+        );
+    }
+
+    #[test]
+    fn filter_drops_toolchain_config_prefixes_as_supply_chain() {
+        // The prefix families: each entry redirects what code a
+        // package manager fetches or which toolchain builds it.
+        // CARGO_HOME stays RuntimeInjection (exact match earlier), so
+        // the CARGO_ prefix arm is exercised through other spellings.
+        let blocked = [
+            "RUSTC",
+            "RUSTC_WRAPPER",
+            "RUSTC_BOOTSTRAP",
+            "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
+            "CARGO_NET_GIT_FETCH_WITH_CLI",
+            "GEM_SOURCE",
+            "BUNDLE_MIRROR__SOURCE",
+            "BUNDLE_BIN",
+            "UV_INDEX_URL",
+            "UV_EXTRA_INDEX_URL",
+            "UV_PYTHON_DOWNLOAD_URL",
         ];
         let env: Vec<(String, String)> = blocked
             .iter()
