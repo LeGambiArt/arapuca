@@ -251,6 +251,47 @@ pub enum AuditEvent {
         syscall: String,
     },
 
+    /// A sandboxed process's file access was denied by the sandbox.
+    ///
+    /// On macOS, captured from Seatbelt violation reports delivered
+    /// over the unified log: a live `log stream` subscriber buffers
+    /// the kernel's violation records during the run and they are
+    /// parsed and emitted after the process exits, so the event
+    /// arrives with the exit sequence rather than at denial time.
+    /// The `timestamp` is the denial time from the log record when
+    /// it carries one (the usual case), falling back to the capture
+    /// time.
+    ///
+    /// Requires `audit_file_access: true` in the profile. The denied
+    /// path is the kernel-resolved path from the violation record,
+    /// not the path the process passed (a symlinked path arrives
+    /// resolved). On current macOS the violation record names the
+    /// offending process itself, so denials raised by descendants
+    /// of the launched process are not reported; record shapes
+    /// that carry a process-group field can still match them, since
+    /// the launched process is a session leader and descendants
+    /// share its process group.
+    #[non_exhaustive]
+    FileDenied {
+        timestamp: AuditTimestamp,
+        pid: u32,
+        path: String,
+        /// Seatbelt operation name (e.g. `file-read-data`,
+        /// `process-exec*`), as reported by the kernel.
+        operation: String,
+        detail: Option<String>,
+    },
+
+    /// Captured denial records were discarded before emission (the
+    /// capture buffer filled). Emitted so the gap in the denial
+    /// audit trail is visible instead of silent.
+    DenialsDropped {
+        timestamp: AuditTimestamp,
+        pid: u32,
+        /// Number of discarded denial records.
+        count: u64,
+    },
+
     /// File opened by the sandboxed process.
     ///
     /// Observed via seccomp user notification (`SECCOMP_RET_USER_NOTIF`)
@@ -288,9 +329,10 @@ pub enum AuditEvent {
 }
 
 /// Current schema version. Incremented only for breaking changes.
-/// Additive changes (new fields on `#[non_exhaustive]` events, e.g.
-/// the SeccompPolicy block-gate booleans) do NOT bump the version:
-/// NDJSON consumers must tolerate unknown fields.
+/// Additive changes do NOT bump the version: new fields on
+/// `#[non_exhaustive]` events and new event types are both
+/// additive. NDJSON consumers must tolerate unknown fields and
+/// unknown `event_type` tags.
 pub const SCHEMA_VERSION: u32 = 1;
 
 // ─── Supporting types ──────────────────────────────────────────────
@@ -794,6 +836,53 @@ mod tests {
         ctx.emit(event).unwrap();
         let events = vec_sink.0.lock().unwrap();
         assert_eq!(events.len(), 1);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn file_denied_event_serializes() {
+        let event = AuditEvent::FileDenied {
+            timestamp: AuditTimestamp(300),
+            pid: 1234,
+            path: "/private/etc/sudoers".into(),
+            operation: "file-read-data".into(),
+            detail: Some("seatbelt-deny".into()),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"event_type\":\"FileDenied\""));
+        assert!(json.contains("\"path\":\"/private/etc/sudoers\""));
+        assert!(json.contains("\"operation\":\"file-read-data\""));
+        assert!(json.contains("\"detail\":\"seatbelt-deny\""));
+    }
+
+    #[test]
+    fn file_denied_event_can_be_constructed() {
+        let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+        let ctx = AuditContext::new(sink, AuditVerbosity::Standard);
+        let event = AuditEvent::FileDenied {
+            timestamp: ctx.timestamp(),
+            pid: 1234,
+            path: "/private/etc/sudoers".into(),
+            operation: "file-read-data".into(),
+            detail: Some("seatbelt-deny".into()),
+        };
+        ctx.emit(event).unwrap();
+        let events = vec_sink.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn denials_dropped_event_serializes() {
+        let event = AuditEvent::DenialsDropped {
+            timestamp: AuditTimestamp(400),
+            pid: 1234,
+            count: 12,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"event_type\":\"DenialsDropped\""));
+        assert!(json.contains("\"count\":12"));
     }
 
     #[test]
