@@ -780,6 +780,18 @@ impl Process {
         }
         capture.shutdown();
 
+        emit_seatbelt_denials(
+            ctx,
+            pid,
+            &capture.lines,
+            capture.emit_network,
+            capture.emit_file,
+        );
+
+        // Report the incompleteness after the denial events so the
+        // drop marker closes the trail rather than opening it; the
+        // events carry denial-time timestamps that predate this
+        // report.
         let dropped = capture.dropped.load(std::sync::atomic::Ordering::Acquire);
         if dropped > 0 {
             log::warn!(
@@ -793,71 +805,6 @@ impl Process {
             }) {
                 log::error!("audit emit failed: {e}");
             }
-        }
-
-        // The violation record carries the offending process's pid
-        // inside the message text (kernel-attributed records have
-        // processID 0); older macOS recorded it in the line's
-        // processID/processGroupID fields, so both forms match.
-        let pid_msg = format!("({pid}) deny(");
-        let pid_field = format!("\"processID\":{pid},");
-        let pid_field_end = format!("\"processID\":{pid}}}");
-        let pgid_field = format!("\"processGroupID\":{pid},");
-        let pgid_field_end = format!("\"processGroupID\":{pid}}}");
-        let mut foreign_subsystem: u64 = 0;
-
-        while let Ok(line) = capture.lines.try_recv() {
-            let ours = line.contains(&pid_msg)
-                || line.contains(&pid_field)
-                || line.contains(&pid_field_end)
-                || line.contains(&pgid_field)
-                || line.contains(&pgid_field_end);
-            if !ours || !line.contains("\"category\":\"violation\"") {
-                continue;
-            }
-            let known_subsystem = line.contains("\"subsystem\":\"com.apple.sandbox\"")
-                || line.contains("\"subsystem\":\"com.apple.sandbox.reporting\"");
-            if !known_subsystem {
-                foreign_subsystem += 1;
-                continue;
-            }
-            let Some(msg) = seatbelt_event_message(&line) else {
-                continue;
-            };
-            if seatbelt_is_duplicate_report(&msg) {
-                continue;
-            }
-            let timestamp = seatbelt_log_epoch_ns(&line)
-                .and_then(|wall| wall.checked_sub(ctx.wall_clock_epoch_ns()))
-                .map(crate::audit::AuditTimestamp)
-                .unwrap_or_else(|| ctx.timestamp());
-            match seatbelt_denial_kind(&line, &msg) {
-                SeatbeltDenial::Network {
-                    destination,
-                    protocol,
-                } => {
-                    if !capture.emit_network {
-                        continue;
-                    }
-                    let result = ctx.emit(AuditEvent::NetworkBlocked {
-                        timestamp,
-                        pid,
-                        destination: crate::audit::sanitize_audit_string(&destination),
-                        protocol: crate::audit::sanitize_audit_string(&protocol),
-                        detail: Some("seatbelt-deny".into()),
-                    });
-                    if let Err(e) = result {
-                        log::error!("audit emit failed: {e}");
-                    }
-                }
-                SeatbeltDenial::Skip => {}
-            }
-        }
-        if foreign_subsystem > 0 {
-            log::debug!(
-                "seatbelt denial capture: {foreign_subsystem} pid-matched \
-                 records carried an unknown subsystem"
-            );
         }
     }
 
@@ -1136,6 +1083,9 @@ pub(crate) struct SeatbeltCapture {
     /// network egress is denied or the consumer asked for network
     /// auditing.
     emit_network: bool,
+    /// Emit FileDenied events from file denials. Mirrors the Linux
+    /// broker: file events gated on `audit_file_access`.
+    emit_file: bool,
 }
 
 /// Bounded channel capacity for captured records. A full channel
@@ -1182,7 +1132,10 @@ pub(crate) const SEATBELT_CAPTURE_SETTLE: std::time::Duration =
 /// sandbox then runs without denial capture, the same posture as the
 /// old post-exit query when `log show` failed to spawn.
 #[cfg(target_os = "macos")]
-pub(crate) fn spawn_seatbelt_capture(emit_network: bool) -> Option<SeatbeltCapture> {
+pub(crate) fn spawn_seatbelt_capture(
+    emit_network: bool,
+    emit_file: bool,
+) -> Option<SeatbeltCapture> {
     use std::os::unix::process::CommandExt as _;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -1284,6 +1237,7 @@ pub(crate) fn spawn_seatbelt_capture(emit_network: bool) -> Option<SeatbeltCaptu
         dropped,
         pid,
         emit_network,
+        emit_file,
     })
 }
 
@@ -1295,29 +1249,79 @@ enum SeatbeltDenial {
         destination: String,
         protocol: String,
     },
+    File {
+        path: String,
+        operation: String,
+    },
+    /// The record matched this sandbox's pid but its operation did
+    /// not parse into a known denial shape. Surfaced as a count at
+    /// drain time: a payload cannot make its denials disappear by
+    /// shaping the record (a crafted process name, a crafted path)
+    /// without leaving a trace.
+    Anomaly,
     Skip,
 }
+
+/// Denials raised by the system while bringing the process up
+/// (dyld, the runtime) rather than by the payload's behavior.
+/// They arrive on every strict launch and would bury the signal
+/// under noise, so they are filtered. Extend the lists here when
+/// a new bootstrap denial shows up, not at the consumer.
+#[cfg(any(target_os = "macos", test))]
+const SEATBELT_BOOTSTRAP_DENY_PATHS: &[&str] = &["/dev/dtracehelper"];
+#[cfg(any(target_os = "macos", test))]
+const SEATBELT_BOOTSTRAP_DENY_OPS: &[&str] = &["system-info"];
 
 /// Classify a Seatbelt violation record into a denial kind.
 ///
 /// `line` is the raw NDJSON record (legacy shapes embed escaped
 /// quotes that are matched as-is); `msg` is the unescaped
-/// eventMessage. Operations outside the network and file families
+/// eventMessage; `pid` is the launched process. Current macOS puts
+/// the attribution slot `({pid}) deny(` between the process name
+/// and the denied operation. The name is attacker-controlled (the
+/// payload picks its own basename), the slot is the kernel's, so
+/// the parse anchors there. Records without the slot (older macOS
+/// shapes, matched by logd-written fields) fall back to the first
+/// `deny(`. A record that matches the pid but does not parse into
+/// a known operation is [`SeatbeltDenial::Anomaly`], never a silent
+/// skip. Operations outside the network and file families
 /// (mach-lookup, user-preference-read, system-info, ...) are Skip:
 /// they are neither NetworkBlocked nor FileDenied material.
 #[cfg(any(target_os = "macos", test))]
-fn seatbelt_denial_kind(line: &str, msg: &str) -> SeatbeltDenial {
-    // Legacy shapes carry quoted addresses; match them on the raw
-    // line first so the newer generic fallback cannot shadow them.
-    if let Some((destination, protocol)) = extract_seatbelt_destination(line) {
-        return SeatbeltDenial::Network {
-            destination,
-            protocol,
-        };
+fn seatbelt_denial_kind(line: &str, msg: &str, pid: u32) -> SeatbeltDenial {
+    let pid_anchor = format!("({pid}) deny(");
+    let (op, arg) = match msg.find(&pid_anchor) {
+        Some(anchor) => {
+            let after = &msg[anchor + pid_anchor.len()..];
+            match seatbelt_op_and_arg(after) {
+                Some(pair) => pair,
+                None => return SeatbeltDenial::Anomaly,
+            }
+        }
+        None => (seatbelt_operation(msg).to_string(), seatbelt_argument(msg)),
+    };
+    if op.is_empty() {
+        return SeatbeltDenial::Anomaly;
     }
-    let op = seatbelt_operation(msg);
-    let arg = seatbelt_argument(msg);
+    if SEATBELT_BOOTSTRAP_DENY_OPS.contains(&op.as_str()) {
+        return SeatbeltDenial::Skip;
+    }
+    // Known kernel operations outside the report families: real,
+    // but neither NetworkBlocked nor FileDenied material.
+    if op.starts_with("mach-") || op.starts_with("user-preference") {
+        return SeatbeltDenial::Skip;
+    }
     if op.starts_with("network") {
+        // Legacy shapes carry quoted addresses; match them on the
+        // raw line. The extractor sees only network operations: a
+        // file path that happens to contain `remote tcp ` must not
+        // turn a file denial into a fabricated network event.
+        if let Some((destination, protocol)) = extract_seatbelt_destination(line) {
+            return SeatbeltDenial::Network {
+                destination,
+                protocol,
+            };
+        }
         let destination = if arg.is_empty() {
             "<unknown>".to_string()
         } else {
@@ -1328,7 +1332,180 @@ fn seatbelt_denial_kind(line: &str, msg: &str) -> SeatbeltDenial {
             protocol: "network".to_string(),
         };
     }
-    SeatbeltDenial::Skip
+    if op.starts_with("file-") || op.starts_with("process-exec") {
+        if arg.is_empty() {
+            return SeatbeltDenial::Anomaly;
+        }
+        if SEATBELT_BOOTSTRAP_DENY_PATHS.contains(&arg.as_str()) {
+            return SeatbeltDenial::Skip;
+        }
+        return SeatbeltDenial::File {
+            path: arg,
+            operation: op,
+        };
+    }
+    SeatbeltDenial::Anomaly
+}
+
+/// Parse `N) <op> <arg>`: the text after the anchored `deny(`.
+/// Returns None when the record does not carry the expected shape
+/// (a forged anchor inside a crafted process name or path lands
+/// here). The operation can carry a trailing `*` (a filter family,
+/// e.g. `process-exec*`); the argument is a quoted string (paths
+/// with spaces) or a bare token up to whitespace.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_op_and_arg(rest: &str) -> Option<(String, String)> {
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    let rest = rest[digits..].strip_prefix(')')?.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let op_end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '*'))
+        .unwrap_or(rest.len());
+    let op = rest[..op_end].to_string();
+    let arg = rest[op_end..].trim_start();
+    let arg = if let Some(stripped) = arg.strip_prefix('"') {
+        stripped
+            .find('"')
+            .map(|end| stripped[..end].to_string())
+            .unwrap_or_else(|| stripped.to_string())
+    } else {
+        arg.find(|c: char| c.is_ascii_whitespace())
+            .map(|end| arg[..end].to_string())
+            .unwrap_or_else(|| arg.to_string())
+    };
+    Some((op, arg))
+}
+
+/// Drain the captured violation records and emit audit events.
+///
+/// The reader thread already scopes buffered records to the
+/// launched pid (published right after the child spawns); this pass
+/// re-checks: the violation record carries the offending pid in
+/// the message text and older macOS recorded it in the line's
+/// processID/processGroupID fields, and the logd-written processID
+/// field additionally rejects records emitted by other live
+/// processes. A pid-matched record that does not parse into a known
+/// denial shape is counted and warned about rather than dropped
+/// silently: a payload must not be able to make its denials
+/// disappear without a trace.
+#[cfg(any(target_os = "macos", test))]
+fn emit_seatbelt_denials(
+    ctx: &crate::audit::AuditContext,
+    pid: u32,
+    lines: &std::sync::mpsc::Receiver<String>,
+    emit_network: bool,
+    emit_file: bool,
+) {
+    let pid_msg = format!("({pid}) deny(");
+    let pid_field = format!("\"processID\":{pid},");
+    let pid_field_end = format!("\"processID\":{pid}}}");
+    let pgid_field = format!("\"processGroupID\":{pid},");
+    let pgid_field_end = format!("\"processGroupID\":{pid}}}");
+    let mut foreign_subsystem: u64 = 0;
+    let mut rejected: u64 = 0;
+    let mut anomalous: u64 = 0;
+
+    while let Ok(line) = lines.try_recv() {
+        let ours = line.contains(&pid_msg)
+            || line.contains(&pid_field)
+            || line.contains(&pid_field_end)
+            || line.contains(&pgid_field)
+            || line.contains(&pgid_field_end);
+        if !ours || !line.contains("\"category\":\"violation\"") {
+            continue;
+        }
+        let known_subsystem = line.contains("\"subsystem\":\"com.apple.sandbox\"")
+            || line.contains("\"subsystem\":\"com.apple.sandbox.reporting\"");
+        if !known_subsystem {
+            foreign_subsystem += 1;
+            continue;
+        }
+        // The processID field is written by logd and cannot be
+        // chosen through message text: kernel records carry 0 and
+        // records from live processes carry their emitter's pid.
+        // A record naming any other live process is not this
+        // sandbox's, whatever its message text claims.
+        if let Some(owner) = seatbelt_process_id(&line) {
+            if owner != 0 && owner != u64::from(pid) {
+                rejected += 1;
+                continue;
+            }
+        }
+        let Some(msg) = seatbelt_event_message(&line) else {
+            continue;
+        };
+        if seatbelt_is_duplicate_report(&msg) {
+            continue;
+        }
+        let timestamp = seatbelt_log_epoch_ns(&line)
+            .and_then(|wall| wall.checked_sub(ctx.wall_clock_epoch_ns()))
+            .map(crate::audit::AuditTimestamp)
+            .unwrap_or_else(|| ctx.timestamp());
+        let event = match seatbelt_denial_kind(&line, &msg, pid) {
+            SeatbeltDenial::Network {
+                destination,
+                protocol,
+            } if emit_network => Some(AuditEvent::NetworkBlocked {
+                timestamp,
+                pid,
+                destination: crate::audit::sanitize_audit_string(&destination),
+                protocol: crate::audit::sanitize_audit_string(&protocol),
+                detail: Some("seatbelt-deny".into()),
+            }),
+            SeatbeltDenial::File { path, operation } if emit_file => Some(AuditEvent::FileDenied {
+                timestamp,
+                pid,
+                path: crate::audit::sanitize_audit_string(&path),
+                operation: crate::audit::sanitize_audit_string(&operation),
+                detail: Some("seatbelt-deny".into()),
+            }),
+            SeatbeltDenial::Anomaly => {
+                anomalous += 1;
+                None
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            if let Err(e) = ctx.emit(event) {
+                log::error!("audit emit failed: {e}");
+            }
+        }
+    }
+    if foreign_subsystem > 0 {
+        log::debug!(
+            "seatbelt denial capture: {foreign_subsystem} pid-matched \
+             records carried an unknown subsystem"
+        );
+    }
+    if rejected > 0 {
+        log::warn!(
+            "seatbelt denial capture: rejected {rejected} records \
+             whose processID named another live process"
+        );
+    }
+    if anomalous > 0 {
+        log::warn!(
+            "seatbelt denial capture: {anomalous} pid-matched records \
+             did not parse into a known denial shape"
+        );
+    }
+}
+
+/// The logd-written `processID` field of a record, when present and
+/// numeric. Kernel-attributed violation records carry 0; records
+/// from live processes carry the emitter's pid.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_process_id(line: &str) -> Option<u64> {
+    const KEY: &str = "\"processID\":";
+    let start = line.find(KEY)? + KEY.len();
+    let rest = &line[start..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// The operation token of a `deny(N) <op> <arg>` message.
@@ -1644,7 +1821,7 @@ mod tests {
         let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: curl(9) deny(1) network-outbound remote:*:81"}"#;
         let msg = "Sandbox: curl(9) deny(1) network-outbound remote:*:81";
         assert_eq!(
-            seatbelt_denial_kind(line, msg),
+            seatbelt_denial_kind(line, msg, 9),
             SeatbeltDenial::Network {
                 destination: "remote:*:81".into(),
                 protocol: "network".into(),
@@ -1657,7 +1834,7 @@ mod tests {
         let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: curl(9) deny(1) network-outbound \/private\/var\/run\/mDNSResponder"}"#;
         let msg = "Sandbox: curl(9) deny(1) network-outbound /private/var/run/mDNSResponder";
         assert_eq!(
-            seatbelt_denial_kind(line, msg),
+            seatbelt_denial_kind(line, msg, 9),
             SeatbeltDenial::Network {
                 destination: "/private/var/run/mDNSResponder".into(),
                 protocol: "network".into(),
@@ -1672,7 +1849,7 @@ mod tests {
         let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: nc(9) deny(1) network-bind local:*:1234"}"#;
         let msg = "Sandbox: nc(9) deny(1) network-bind local:*:1234";
         assert_eq!(
-            seatbelt_denial_kind(line, msg),
+            seatbelt_denial_kind(line, msg, 9),
             SeatbeltDenial::Network {
                 destination: "local:*:1234".into(),
                 protocol: "network".into(),
@@ -1685,7 +1862,7 @@ mod tests {
         let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: x(9) deny(1) network-outbound"}"#;
         let msg = "Sandbox: x(9) deny(1) network-outbound";
         assert_eq!(
-            seatbelt_denial_kind(line, msg),
+            seatbelt_denial_kind(line, msg, 9),
             SeatbeltDenial::Network {
                 destination: "<unknown>".into(),
                 protocol: "network".into(),
@@ -1700,7 +1877,7 @@ mod tests {
         let line = "{\"processID\":42,\"eventMessage\":\"deny(1) network-outbound addr \\\"1.2.3.4:443\\\"\"}";
         let msg = "deny(1) network-outbound addr \"1.2.3.4:443\"";
         assert_eq!(
-            seatbelt_denial_kind(line, msg),
+            seatbelt_denial_kind(line, msg, 42),
             SeatbeltDenial::Network {
                 destination: "1.2.3.4:443".into(),
                 protocol: "network".into(),
@@ -1720,17 +1897,303 @@ mod tests {
                 "Sandbox: x(9) deny(1) mach-lookup com.apple.foo",
             ),
         ] {
-            assert_eq!(seatbelt_denial_kind(line, msg), SeatbeltDenial::Skip);
+            assert_eq!(seatbelt_denial_kind(line, msg, 9), SeatbeltDenial::Skip);
         }
     }
 
     #[test]
-    fn seatbelt_kind_no_deny_marker_skips() {
+    fn seatbelt_kind_no_deny_marker_is_an_anomaly() {
+        // A violation record that matches the pid but carries no
+        // denial shape at all is surfaced, not silently skipped.
         let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"irrelevant"}"#;
         assert_eq!(
-            seatbelt_denial_kind(line, "irrelevant"),
-            SeatbeltDenial::Skip
+            seatbelt_denial_kind(line, "irrelevant", 9),
+            SeatbeltDenial::Anomaly
         );
+    }
+
+    #[test]
+    fn seatbelt_kind_unknown_op_is_an_anomaly() {
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: x(9) deny(1) not-an-op /x"}"#;
+        let msg = "Sandbox: x(9) deny(1) not-an-op /x";
+        assert_eq!(seatbelt_denial_kind(line, msg, 9), SeatbeltDenial::Anomaly);
+    }
+
+    #[test]
+    fn seatbelt_kind_crafted_name_cannot_suppress_denials() {
+        // The payload controls its own basename. A name carrying a
+        // fake deny( marker cannot steal the parse: the kernel's
+        // attribution slot is anchored on, and the denial is
+        // reported.
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: x(1) deny(1) (15274) deny(1) file-read-data \/private\/etc\/sudoers"}"#;
+        let msg = "Sandbox: x(1) deny(1) (15274) deny(1) file-read-data /private/etc/sudoers";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg, 15274),
+            SeatbeltDenial::File {
+                path: "/private/etc/sudoers".into(),
+                operation: "file-read-data".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_pid_echoing_name_is_an_anomaly() {
+        // A name embedding the pid and a fake marker fits the
+        // 15-char name budget; anchoring on it yields an unusable
+        // shape, which is surfaced rather than silently consumed.
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: x(15274) deny( (15274) deny(1) file-read-data \/x"}"#;
+        let msg = "Sandbox: x(15274) deny( (15274) deny(1) file-read-data /x";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg, 15274),
+            SeatbeltDenial::Anomaly
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_pid_anchor_in_a_denied_path_is_an_anomaly() {
+        // A denied path containing the pid and a marker cannot turn
+        // another process's record (or its own) into a well-formed
+        // event: the anchor inside the path does not parse.
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: evil(999) deny(1) file-read-data \/tmp\/x(777) deny(1) y"}"#;
+        let msg = "Sandbox: evil(999) deny(1) file-read-data /tmp/x(777) deny(1) y";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg, 777),
+            SeatbeltDenial::Anomaly
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_file_read_data() {
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: cat(65305) deny(1) file-read-data \/private\/etc\/sudoers"}"#;
+        let msg = "Sandbox: cat(65305) deny(1) file-read-data /private/etc/sudoers";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg, 65305),
+            SeatbeltDenial::File {
+                path: "/private/etc/sudoers".into(),
+                operation: "file-read-data".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_file_star_op() {
+        // Filter families carry a trailing star on file ops too.
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: x(9) deny(2) file-read* \/Library\/Preferences\/a"}"#;
+        let msg = "Sandbox: x(9) deny(2) file-read* /Library/Preferences/a";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg, 9),
+            SeatbeltDenial::File {
+                path: "/Library/Preferences/a".into(),
+                operation: "file-read*".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_process_exec_star() {
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: sandbox-exec(9) deny(1) process-exec* \/usr\/sbin\/screencapture"}"#;
+        let msg = "Sandbox: sandbox-exec(9) deny(1) process-exec* /usr/sbin/screencapture";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg, 9),
+            SeatbeltDenial::File {
+                path: "/usr/sbin/screencapture".into(),
+                operation: "process-exec*".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_quoted_path_with_spaces() {
+        let line = "{\"subsystem\":\"com.apple.sandbox.reporting\",\"category\":\"violation\",\"eventMessage\":\"Sandbox: x(9) deny(1) file-read-data \\\"/private/tmp/a b\\\"\"}";
+        let msg = "Sandbox: x(9) deny(1) file-read-data \"/private/tmp/a b\"";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg, 9),
+            SeatbeltDenial::File {
+                path: "/private/tmp/a b".into(),
+                operation: "file-read-data".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_bootstrap_denials_filtered() {
+        // dyld probes dtrace at exec; the runtime queries disk
+        // space. Both are system behavior, not payload behavior.
+        for (line, msg) in [
+            (
+                r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: cat(9) deny(1) file-read-data \/dev\/dtracehelper"}"#,
+                "Sandbox: cat(9) deny(1) file-read-data /dev/dtracehelper",
+            ),
+            (
+                r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: cat(9) deny(1) system-info vfs.disk-space"}"#,
+                "Sandbox: cat(9) deny(1) system-info vfs.disk-space",
+            ),
+        ] {
+            assert_eq!(seatbelt_denial_kind(line, msg, 9), SeatbeltDenial::Skip);
+        }
+    }
+
+    #[test]
+    fn seatbelt_kind_file_without_path_is_an_anomaly() {
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: x(9) deny(1) file-read-data"}"#;
+        let msg = "Sandbox: x(9) deny(1) file-read-data";
+        assert_eq!(seatbelt_denial_kind(line, msg, 9), SeatbeltDenial::Anomaly);
+    }
+
+    /// Drain a synthetic capture and pin what the consumer sees:
+    /// pid matching, duplicate skipping, subsystem allowlisting,
+    /// bootstrap filtering, and both emission gates.
+    #[test]
+    fn seatbelt_drain_emits_gated_denial_events() {
+        use std::sync::mpsc::sync_channel;
+        use std::sync::{Arc, Mutex};
+
+        struct VecSink(Mutex<Vec<crate::audit::AuditEvent>>);
+        impl crate::audit::AuditSink for VecSink {
+            fn emit(&self, event: crate::audit::AuditEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let sink: Arc<dyn crate::audit::AuditSink> = Arc::clone(&vec_sink) as _;
+        let ctx = crate::audit::AuditContext::new(sink, crate::audit::AuditVerbosity::Standard);
+
+        let (tx, rx) = sync_channel::<String>(64);
+        for line in [
+            // Our pid, kernel-attributed network denial: emitted when
+            // emit_network.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"timestamp":"2099-01-01 00:00:01.000000Z","eventMessage":"Sandbox: curl(777) deny(1) network-outbound remote:*:443"}"#.to_string(),
+            // Our pid, kernel-attributed file denial: emitted when
+            // emit_file.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"timestamp":"2099-01-01 00:00:00.061000Z","eventMessage":"Sandbox: cat(777) deny(1) file-read-data \/private\/etc\/sudoers"}"#.to_string(),
+            // Another sandbox's process: skipped regardless of gates.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: cat(999) deny(1) file-read-data \/x"}"#.to_string(),
+            // Forged record: the message claims our pid but the
+            // logd-written processID names the emitter: rejected.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":4242,"eventMessage":"Sandbox: forged(777) deny(1) file-read-data \/etc\/passwd"}"#.to_string(),
+            // A pid-matched record that does not parse into a known
+            // denial shape: consumed with a trace, never emitted.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: x(777) deny(1) not-an-op \/x"}"#.to_string(),
+            // Duplicate report: skipped.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"1 duplicate report for Sandbox: cat(777) deny(1) file-read-data \/private\/etc\/sudoers"}"#.to_string(),
+            // Bootstrap noise for our pid: filtered.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: cat(777) deny(1) file-read-data \/dev\/dtracehelper"}"#.to_string(),
+            // Pid matches but the subsystem is not a sandbox
+            // violation log: counted and skipped.
+            r#"{"subsystem":"com.apple.foo","category":"violation","processID":0,"eventMessage":"Sandbox: x(777) deny(1) file-read-data \/x"}"#.to_string(),
+        ] {
+            tx.send(line).unwrap();
+        }
+        drop(tx);
+
+        emit_seatbelt_denials(&ctx, 777, &rx, true, true);
+
+        let events = vec_sink.0.lock().unwrap();
+        let network: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::NetworkBlocked { .. }))
+            .collect();
+        let file: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::FileDenied { .. }))
+            .collect();
+        assert_eq!(network.len(), 1, "one NetworkBlocked, got: {network:?}");
+        assert_eq!(file.len(), 1, "one FileDenied, got: {file:?}");
+
+        match &network[0] {
+            crate::audit::AuditEvent::NetworkBlocked {
+                destination,
+                protocol,
+                detail,
+                pid,
+                ..
+            } => {
+                assert_eq!(destination, "remote:*:443");
+                assert_eq!(protocol, "network");
+                assert_eq!(detail.as_deref(), Some("seatbelt-deny"));
+                assert_eq!(*pid, 777);
+            }
+            _ => panic!("expected NetworkBlocked"),
+        }
+        match &file[0] {
+            crate::audit::AuditEvent::FileDenied {
+                path,
+                operation,
+                pid,
+                ..
+            } => {
+                assert_eq!(path, "/private/etc/sudoers");
+                assert_eq!(operation, "file-read-data");
+                assert_eq!(*pid, 777);
+            }
+            _ => panic!("expected FileDenied"),
+        }
+
+        // Denial-time timestamps: the two records are 939ms apart;
+        // capture-time timestamps would collapse them to ~0. The
+        // records carry a future wall clock so they are always
+        // after the context anchor.
+        let ts = |e: &crate::audit::AuditEvent| match e {
+            crate::audit::AuditEvent::NetworkBlocked { timestamp, .. }
+            | crate::audit::AuditEvent::FileDenied { timestamp, .. } => timestamp.0,
+            _ => panic!("unexpected event"),
+        };
+        let delta = ts(network[0]).abs_diff(ts(file[0]));
+        assert_eq!(delta, 939_000_000, "denial-time delta, got {delta}ns");
+
+        // Gates: same records, both flags off: nothing is emitted.
+        drop(events);
+        let vec_sink2 = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let sink2: Arc<dyn crate::audit::AuditSink> = Arc::clone(&vec_sink2) as _;
+        let ctx2 = crate::audit::AuditContext::new(sink2, crate::audit::AuditVerbosity::Standard);
+        let (tx2, rx2) = sync_channel::<String>(64);
+        tx2
+            .send(r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: curl(777) deny(1) network-outbound remote:*:443"}"#.to_string())
+            .unwrap();
+        tx2
+            .send(r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: cat(777) deny(1) file-read-data \/private\/etc\/sudoers"}"#.to_string())
+            .unwrap();
+        drop(tx2);
+        emit_seatbelt_denials(&ctx2, 777, &rx2, false, false);
+        assert!(vec_sink2.0.lock().unwrap().is_empty());
+
+        // Mixed gates: network-only and file-only configurations
+        // emit exactly their own kind and nothing of the other.
+        for (emit_network, emit_file, expect_network, expect_file) in
+            [(true, false, 1, 0), (false, true, 0, 1)]
+        {
+            let sink_m = Arc::new(VecSink(Mutex::new(Vec::new())));
+            let sink_dyn: Arc<dyn crate::audit::AuditSink> = Arc::clone(&sink_m) as _;
+            let ctx_m =
+                crate::audit::AuditContext::new(sink_dyn, crate::audit::AuditVerbosity::Standard);
+            let (tx_m, rx_m) = sync_channel::<String>(64);
+            tx_m
+                .send(r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: curl(777) deny(1) network-outbound remote:*:443"}"#.to_string())
+                .unwrap();
+            tx_m
+                .send(r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: cat(777) deny(1) file-read-data \/private\/etc\/sudoers"}"#.to_string())
+                .unwrap();
+            drop(tx_m);
+            emit_seatbelt_denials(&ctx_m, 777, &rx_m, emit_network, emit_file);
+            let got = sink_m.0.lock().unwrap();
+            let n = got
+                .iter()
+                .filter(|e| matches!(e, crate::audit::AuditEvent::NetworkBlocked { .. }))
+                .count();
+            let f = got
+                .iter()
+                .filter(|e| matches!(e, crate::audit::AuditEvent::FileDenied { .. }))
+                .count();
+            assert_eq!(
+                n, expect_network,
+                "NetworkBlocked count for ({emit_network}, {emit_file})"
+            );
+            assert_eq!(
+                f, expect_file,
+                "FileDenied count for ({emit_network}, {emit_file})"
+            );
+        }
     }
 
     #[test]

@@ -889,7 +889,10 @@ impl Sandbox for Darwin {
                 && audit_ctx.is_some();
         let seatbelt_capture = if capture_denials {
             let emit_network = !allow_network || cfg.profile.audit_network;
-            match crate::process::spawn_seatbelt_capture(emit_network) {
+            match crate::process::spawn_seatbelt_capture(
+                emit_network,
+                cfg.profile.audit_file_access,
+            ) {
                 Some(capture) => {
                     if let Some(ref ctx) = audit_ctx {
                         let _ = ctx.emit(AuditEvent::LayerApplied {
