@@ -2850,6 +2850,108 @@ pub fn builtin_unix_deny_roots() -> Vec<String> {
 // plus every ARAPUCA_* var the wrapper itself needs (passed through
 // the exec unchanged, minus the two consumed here).
 
+/// Build the wrapper child's `execve` argv and envp.
+///
+/// Runs in the supervisor PARENT, before the fork: construction
+/// allocates freely there, while the forked child must stay
+/// async-signal-safe (a threaded consumer's constructors may hold
+/// allocator or environ locks at the fork instant).
+///
+/// # Encoding
+///
+/// Env entries are byte-preserving: keys and values pass through as
+/// raw bytes with no UTF-8 assumption and no `to_string_lossy`
+/// mangling -- the execve ABI transports bytes, and the wrapper's own
+/// env collection is byte-preserving to match. An interior NUL in a
+/// key or value (unreachable through any execve-built environment --
+/// a defensive invariant check) fails construction instead of
+/// silently becoming an empty env entry: the old `unwrap_or_default`
+/// made the variable vanish while a garbage `""` entry survived in
+/// envp. The same fail-loud rule covers argv elements, which as Rust
+/// `String`s genuinely can carry a NUL and were silently truncated to
+/// `""` before.
+///
+/// # Filtering
+///
+/// The supervisor-only vars are stripped (`ARAPUCA_PID_REPORT_FD` in
+/// plain mode, `ARAPUCA_CGROUP_SYNC_FD`, `ARAPUCA_SUPERVISOR`), and
+/// exactly one `ARAPUCA_UNOTIFY_SP_FD=<sp_child>` is injected --
+/// replacing, never appending to, any inherited value: env readers
+/// resolve the FIRST entry for a duplicated key, so an appended entry
+/// would leave a caller-supplied value shadowing the socketpair end.
+pub(crate) fn build_wrapper_exec(
+    args: &[String],
+    cmd_start: usize,
+    sp_child: i32,
+    pidns_mode: bool,
+) -> crate::Result<(Vec<std::ffi::CString>, Vec<std::ffi::CString>)> {
+    build_wrapper_exec_from(std::env::vars_os(), args, cmd_start, sp_child, pidns_mode)
+}
+
+/// The pure core of [`build_wrapper_exec`], parameterized over the
+/// environment so unit tests can drive it without touching the
+/// process environment.
+fn build_wrapper_exec_from<I>(
+    env_iter: I,
+    args: &[String],
+    cmd_start: usize,
+    sp_child: i32,
+    pidns_mode: bool,
+) -> crate::Result<(Vec<std::ffi::CString>, Vec<std::ffi::CString>)>
+where
+    I: Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    use std::os::unix::ffi::OsStrExt;
+
+    fn entry(k: &std::ffi::OsStr, v: &std::ffi::OsStr) -> crate::Result<std::ffi::CString> {
+        let mut kv = Vec::with_capacity(k.len() + v.len() + 1);
+        kv.extend_from_slice(k.as_bytes());
+        kv.push(b'=');
+        kv.extend_from_slice(v.as_bytes());
+        std::ffi::CString::new(kv).map_err(|_| {
+            crate::Error::Validation(format!(
+                "environment entry {} carries an interior NUL byte",
+                k.to_string_lossy()
+            ))
+        })
+    }
+
+    let nul_err =
+        |what: &str| crate::Error::Validation(format!("{what} carries an interior NUL byte"));
+
+    let mut envp: Vec<std::ffi::CString> = env_iter
+        .filter(|(k, _)| {
+            (pidns_mode || k != std::ffi::OsStr::new("ARAPUCA_PID_REPORT_FD"))
+                && k != std::ffi::OsStr::new("ARAPUCA_CGROUP_SYNC_FD")
+                && k != std::ffi::OsStr::new("ARAPUCA_SUPERVISOR")
+                && k != std::ffi::OsStr::new("ARAPUCA_UNOTIFY_SP_FD")
+        })
+        .map(|(k, v)| entry(&k, &v))
+        .collect::<crate::Result<_>>()?;
+    // The fd number cannot contain a NUL; a panic here is a parent-
+    // side invariant violation before any fork exists.
+    envp.push(
+        std::ffi::CString::new(format!("ARAPUCA_UNOTIFY_SP_FD={sp_child}"))
+            .expect("fd number has no NUL"),
+    );
+
+    // argv: [own argv[0], --, <cmd>...]: the wrapper-role child
+    // should not present a foreign argv[0] -- under selfexec the
+    // exec'ed binary is the consumer executable, and its argv[0]
+    // (what the target later sees in /proc, or a Go runtime reads
+    // for os.Args) must match the binary that runs.
+    let arg = |s: &str| -> crate::Result<std::ffi::CString> {
+        std::ffi::CString::new(s).map_err(|_| nul_err("an argv element"))
+    };
+    let mut argv: Vec<std::ffi::CString> = Vec::with_capacity(2 + (args.len() - cmd_start));
+    argv.push(arg(args.first().map(String::as_str).unwrap_or(""))?);
+    argv.push(std::ffi::CString::new("--").expect("separator has no NUL"));
+    for a in &args[cmd_start..] {
+        argv.push(arg(a)?);
+    }
+    Ok((argv, envp))
+}
+
 /// Run the supervisor-mode lifecycle. Never returns.
 pub fn run_supervisor_mode(args: &[String]) -> ! {
     use crate::wrapper::write_stderr;
@@ -2976,8 +3078,10 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
         }
     }
 
-    // The pinned wrapper fd: exec /proc/self/fd/N, clearing CLOEXEC
-    // first (the launcher set it to survive only one hop).
+    // The pinned wrapper fd: exec /proc/self/fd/N. The launcher's
+    // inherit_exec_fd pre_exec already cleared FD_CLOEXEC one hop
+    // before this process, so the descriptor crosses this exec too
+    // (see the child branch below for what that means downstream).
     let wrapper_fd: i32 = match crate::wrapper::env_fd(
         "ARAPUCA_WRAPPER_EXEC_FD",
         crate::wrapper::EnvFdRole::RegularFile,
@@ -2997,29 +3101,28 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // SAFETY: getpid is always safe. Sampled BEFORE the fork so the
     // child's pdeathsig race check compares against the real parent.
     let supervisor_pid = unsafe { libc::getpid() };
-    // SAFETY: fork from a possibly-multithreaded process: under
-    // selfexec this process is the consumer binary, so application
-    // constructors may have spawned threads before we got here. The
-    // fork child still performs allocating env/argv surgery before
-    // the exec — not async-signal-safe; a thread holding an allocator
-    // or environ lock at the fork instant can wedge the child. Doing
-    // the surgery before the fork is tracked follow-up work. The
-    // seccomp filters go in with TSYNC after the fork so those
-    // threads are covered too.
-    let child_pid = unsafe { libc::fork() };
-    WRAPPER_PID.store(child_pid, std::sync::atomic::Ordering::Release);
-    if child_pid < 0 {
-        write_stderr(&format!(
-            "arapuca: supervisor: fork: {}\n",
-            std::io::Error::last_os_error()
-        ));
-        unsafe { libc::_exit(1) };
-    }
+
+    // ── Pre-fork construction ─────────────────────────────────
+    // Everything the wrapper child's execve consumes is knowable
+    // here, so ALL allocating work happens on the parent side of
+    // the fork: under selfexec this process re-runs the consumer's
+    // constructors, which may have spawned threads, and a fork
+    // child of a threaded process may only run async-signal-safe
+    // operations until its exec (a malloc or environ lock held by
+    // another thread at the fork instant would otherwise wedge the
+    // child into the readiness timeout). The forked child below
+    // only closes fds, arms prctls, and execs; it allocates nothing
+    // and reads no environment. The seccomp filters go in with TSYNC
+    // after the fork so those threads are covered too.
 
     // The pid report: with ARAPUCA_PID_NS the wrapper (and its
     // relay) owns the report — pass the fd through. Without it, this
     // supervisor is the writer: report the wrapper pid (its own
     // process-group leader), close, and strip from the child env.
+    // The parse keeps its historical exit code (1): the launcher's
+    // taxonomy is 125 = policy-shape failure, 1 = setup failure, and
+    // moving a check across the fork boundary must not silently
+    // recategorize it.
     let pidns_mode = std::env::var("ARAPUCA_PID_NS").as_deref() == Ok("1");
     let pid_report_fd: Option<i32> =
         crate::wrapper::env_fd("ARAPUCA_PID_REPORT_FD", crate::wrapper::EnvFdRole::Pipe)
@@ -3033,8 +3136,59 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
     // --timeout, and the orphan sweep would all target the
     // supervisor instead of the wrapper).
 
+    // The tty flag decides the child's TIOCSCTTY; read here instead
+    // of in the fork child (an allocating env read there is exactly
+    // the hazard this restructure removes).
+    let tty_run = std::env::var("ARAPUCA_SUPERVISOR_TTY").as_deref() == Ok("1");
+
+    // argv/envp for the exec (byte-preserving, NUL-checked, deduped
+    // -- see build_wrapper_exec). A construction failure is a
+    // policy-shape failure: exit 125.
+    let (argv, envp) = match build_wrapper_exec(args, cmd_start, sp_child, pidns_mode) {
+        Ok(built) => built,
+        Err(e) => {
+            write_stderr(&format!("arapuca: supervisor: {e}\n"));
+            unsafe { libc::_exit(125) };
+        }
+    };
+    let argv_ptrs: Vec<*const libc::c_char> = argv
+        .iter()
+        .map(|a| a.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let envp_ptrs: Vec<*const libc::c_char> = envp
+        .iter()
+        .map(|e| e.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    // The path is "/proc/self/fd/<n>": no NUL possible.
+    let c_path = std::ffi::CString::new(wrapper_path.as_bytes()).expect("fd path has no NUL");
+
+    // SAFETY: fork -- see the pre-fork construction note above: the
+    // child branch below runs only async-signal-safe operations
+    // until its execve.
+    let child_pid = unsafe { libc::fork() };
+    if child_pid < 0 {
+        write_stderr(&format!(
+            "arapuca: supervisor: fork: {}\n",
+            std::io::Error::last_os_error()
+        ));
+        unsafe { libc::_exit(1) };
+    }
+    // Parent-branch only: the child execs before anything can read
+    // this, and storing 0 into the child's copy was an unlisted
+    // child-side op (harmless but pointless).
+    if child_pid != 0 {
+        WRAPPER_PID.store(child_pid, std::sync::atomic::Ordering::Release);
+    }
+
     if child_pid == 0 {
         // ── Wrapper child ──────────────────────────────────────
+        // Every operation between the fork and the execve is
+        // async-signal-safe: close, prctl, getppid, setsid, ioctl,
+        // execve, and raw write(2) for the static-string
+        // diagnostics. The exec arrays were built pre-fork; this
+        // branch allocates nothing and reads no environment.
         // SAFETY: close the parent's socketpair end.
         unsafe { libc::close(sp_parent) };
         // Plain mode: the supervisor owns the report pipe. Close
@@ -3047,22 +3201,28 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
                 unsafe { libc::close(fd) };
             }
         }
-        // Clear CLOEXEC on the pinned wrapper fd so execve of
-        // /proc/self/fd/N resolves.
-        // SAFETY: fcntl on a valid fd.
-        let flags = unsafe { libc::fcntl(wrapper_fd, libc::F_GETFD) };
-        if flags >= 0 {
-            // SAFETY: fcntl on a valid fd.
-            unsafe { libc::fcntl(wrapper_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
-        }
+        // The pinned wrapper fd carries NO CLOEXEC in this chain:
+        // the launcher's inherit_exec_fd pre_exec cleared the flag
+        // when spawning the supervisor, so the descriptor SURVIVES
+        // this execve and the wrapper process starts holding it.
+        // That is load-bearing: the wrapper's close_wrapper_exec_fd
+        // (fstat fail-closed) releases it there. Keeping CLOEXEC
+        // here would be a no-op, and "restoring" it upstream at
+        // inherit_exec_fd would break every supervisor launch at
+        // that close site. No fcntl pair is needed in this child
+        // either way -- execve resolves /proc/self/fd/N with the
+        // flag set or clear.
 
         // fork() clears the parent-death signal, and the wrapper only
         // re-arms it after exec, Rust startup, PATH lookup and
         // canonicalize — a window in which a dead supervisor leaves
         // an orphan that sails through its own ppid check. Re-arm
-        // here, before the exec.
+        // here, before the exec, directly followed by the ppid race
+        // check (the arm/check pair is the defense; the two calls
+        // stay adjacent).
         // SAFETY: prctl with scalar arguments.
         if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+            write_stderr("arapuca: supervisor: child PDEATHSIG failed\n");
             unsafe { libc::_exit(1) };
         }
         // SAFETY: getppid is always safe.
@@ -3085,7 +3245,7 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
             write_stderr("arapuca: supervisor: child setsid failed\n");
             unsafe { libc::_exit(1) };
         }
-        if std::env::var("ARAPUCA_SUPERVISOR_TTY").as_deref() == Ok("1") {
+        if tty_run {
             // SAFETY: TIOCSCTTY on stdin (the pty slave stdio the
             // launcher wired). arg=0: do not steal — the slave is
             // unowned (the supervisor never took it).
@@ -3095,68 +3255,33 @@ pub fn run_supervisor_mode(args: &[String]) -> ! {
             }
         }
 
-        // Env surgery: strip the supervisor-only vars, add the
-        // socketpair end. The wrapper sees a clean launcher-shaped
-        // environment. In plain mode the pid-report var goes too
-        // (the supervisor consumed the pipe); under ARAPUCA_PID_NS
-        // the wrapper's relay is the writer and keeps it.
-        let sp_env = format!("ARAPUCA_UNOTIFY_SP_FD={sp_child}");
-        let envp: Vec<std::ffi::CString> = std::env::vars_os()
-            .filter(|(k, _)| {
-                (pidns_mode || k != "ARAPUCA_PID_REPORT_FD")
-                    && k != "ARAPUCA_CGROUP_SYNC_FD"
-                    && k != "ARAPUCA_SUPERVISOR"
-            })
-            .map(|(k, v)| {
-                let kv = format!("{}={}", k.to_string_lossy(), v.to_string_lossy());
-                std::ffi::CString::new(kv).unwrap_or_default()
-            })
-            .chain(std::iter::once(
-                std::ffi::CString::new(sp_env).unwrap_or_default(),
-            ))
-            .collect();
-
-        // argv: [own argv[0], --, <cmd>...]: the wrapper-role child
-        // should not present a foreign argv[0] — under selfexec the
-        // exec'ed binary is the consumer executable, and its argv[0]
-        // (what the target later sees in /proc, or a Go runtime
-        // reads for os.Args) must match the binary that runs.
-        let argv0 = args
-            .first()
-            .map(|a| std::ffi::CString::new(a.as_str()).unwrap_or_default())
-            .unwrap_or_default();
-        let argv: Vec<std::ffi::CString> = std::iter::once(argv0)
-            .chain(std::iter::once(
-                std::ffi::CString::new("--").unwrap_or_default(),
-            ))
-            .chain(
-                args[cmd_start..]
-                    .iter()
-                    .map(|a| std::ffi::CString::new(a.as_str()).unwrap_or_default()),
-            )
-            .collect();
-
-        let argv_ptrs: Vec<*const libc::c_char> = argv
-            .iter()
-            .map(|a| a.as_ptr())
-            .chain(std::iter::once(std::ptr::null()))
-            .collect();
-        let envp_ptrs: Vec<*const libc::c_char> = envp
-            .iter()
-            .map(|e| e.as_ptr())
-            .chain(std::iter::once(std::ptr::null()))
-            .collect();
-        let c_path = std::ffi::CString::new(wrapper_path).unwrap_or_default();
-
-        // SAFETY: execve with valid argv/envp arrays; does not
+        // SAFETY: execve with pre-built argv/envp arrays; does not
         // return on success.
         unsafe {
             libc::execve(c_path.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
         }
-        write_stderr(&format!(
-            "arapuca: supervisor: exec wrapper: {}\n",
-            std::io::Error::last_os_error()
-        ));
+        // Failure path: render the errno into a stack buffer -- no
+        // format!, no allocation (the child may still hold inherited
+        // locks from the threaded parent).
+        write_stderr("arapuca: supervisor: exec wrapper failed, errno ");
+        {
+            let mut digits = [0u8; 12];
+            let mut errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno < 0 {
+                errno = 0;
+            }
+            let mut i = digits.len();
+            loop {
+                i -= 1;
+                digits[i] = b'0' + (errno % 10) as u8;
+                errno /= 10;
+                if errno == 0 || i == 0 {
+                    break;
+                }
+            }
+            let _ = unsafe { libc::write(2, digits[i..].as_ptr().cast(), digits.len() - i) };
+            let _ = unsafe { libc::write(2, b"\n".as_ptr().cast(), 1) };
+        }
         unsafe { libc::_exit(1) };
     }
 
@@ -3742,6 +3867,107 @@ fn apply_supervisor_seccomp(debug: bool) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env_pair(k: &str, v: &str) -> (std::ffi::OsString, std::ffi::OsString) {
+        (std::ffi::OsString::from(k), std::ffi::OsString::from(v))
+    }
+
+    fn envp_strings(envp: &[std::ffi::CString]) -> Vec<Vec<u8>> {
+        envp.iter().map(|e| e.as_bytes().to_vec()).collect()
+    }
+
+    #[test]
+    fn build_wrapper_exec_filters_and_injects_sp_fd() {
+        let env = vec![
+            env_pair("ARAPUCA_PID_REPORT_FD", "9"),
+            env_pair("ARAPUCA_CGROUP_SYNC_FD", "8"),
+            env_pair("ARAPUCA_SUPERVISOR", "1"),
+            // A pre-existing socketpair var must be REPLACED, not
+            // appended: env readers resolve the first entry, so an
+            // appended injection would leave this value winning.
+            env_pair("ARAPUCA_UNOTIFY_SP_FD", "77"),
+            env_pair("PATH", "/usr/bin"),
+            env_pair("OTHER", "x"),
+        ];
+        let args = ["exe".to_string(), "--".to_string(), "cmd".to_string()];
+        let (argv, envp) =
+            build_wrapper_exec_from(env.into_iter(), &args, 2, 5, false).expect("build");
+        let envp = envp_strings(&envp);
+        assert!(
+            !envp
+                .iter()
+                .any(|e| e.starts_with(b"ARAPUCA_PID_REPORT_FD="))
+        );
+        assert!(
+            !envp
+                .iter()
+                .any(|e| e.starts_with(b"ARAPUCA_CGROUP_SYNC_FD="))
+        );
+        assert!(!envp.iter().any(|e| e.starts_with(b"ARAPUCA_SUPERVISOR=")));
+        assert_eq!(
+            envp.iter()
+                .filter(|e| e.starts_with(b"ARAPUCA_UNOTIFY_SP_FD="))
+                .count(),
+            1,
+            "exactly one socketpair entry: {envp:?}"
+        );
+        assert!(envp.contains(&b"ARAPUCA_UNOTIFY_SP_FD=5".to_vec()));
+        assert!(envp.contains(&b"PATH=/usr/bin".to_vec()));
+        assert!(envp.contains(&b"OTHER=x".to_vec()));
+        // argv: [own argv[0], --, <cmd>...]
+        assert_eq!(argv.len(), 3);
+        assert_eq!(argv[0].to_bytes(), b"exe");
+        assert_eq!(argv[1].to_bytes(), b"--");
+        assert_eq!(argv[2].to_bytes(), b"cmd");
+    }
+
+    #[test]
+    fn build_wrapper_exec_keeps_pid_report_fd_in_pidns_mode() {
+        let env = vec![env_pair("ARAPUCA_PID_REPORT_FD", "9")];
+        let args = ["exe".to_string(), "--".to_string(), "cmd".to_string()];
+        let (_, envp) = build_wrapper_exec_from(env.into_iter(), &args, 2, 5, true).expect("build");
+        assert!(envp_strings(&envp).contains(&b"ARAPUCA_PID_REPORT_FD=9".to_vec()));
+    }
+
+    #[test]
+    fn build_wrapper_exec_preserves_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+        let env = vec![(
+            std::ffi::OsString::from("TOKEN"),
+            std::ffi::OsString::from_vec(vec![0xff, 0xfe]),
+        )];
+        let args = ["exe".to_string(), "--".to_string(), "cmd".to_string()];
+        let (_, envp) =
+            build_wrapper_exec_from(env.into_iter(), &args, 2, 5, false).expect("build");
+        let joined: Vec<u8> = envp.iter().flat_map(|e| e.as_bytes().to_vec()).collect();
+        assert!(
+            joined.windows(2).any(|w| w == [0xff, 0xfe]),
+            "raw bytes must pass through unmangled, got {joined:?}"
+        );
+    }
+
+    #[test]
+    fn build_wrapper_exec_rejects_env_nul() {
+        use std::os::unix::ffi::OsStringExt;
+        let env = vec![(
+            std::ffi::OsString::from_vec(b"BAD\0KEY".to_vec()),
+            std::ffi::OsString::from("v"),
+        )];
+        let args = ["exe".to_string(), "--".to_string(), "cmd".to_string()];
+        let err = build_wrapper_exec_from(env.into_iter(), &args, 2, 5, false)
+            .expect_err("interior NUL must fail construction");
+        assert!(err.to_string().contains("NUL"));
+    }
+
+    #[test]
+    fn build_wrapper_exec_rejects_argv_nul() {
+        // args elements are Rust Strings and CAN carry a NUL; the
+        // old builder silently truncated such an element to "".
+        let args = ["exe".to_string(), "--".to_string(), "cmd\0arg".to_string()];
+        let err = build_wrapper_exec_from(std::iter::empty(), &args, 2, 5, false)
+            .expect_err("NUL-bearing argv element must fail construction");
+        assert!(err.to_string().contains("NUL"));
+    }
 
     #[test]
     fn bpf_program_has_correct_structure() {

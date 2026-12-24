@@ -1285,17 +1285,23 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
 
     // Strip ARAPUCA_* env vars so the agent can't inspect its own
     // sandbox configuration. Non-ARAPUCA env vars (e.g., agent-facing
-    // proxy socket config) are preserved. Environment strings cannot
+    // proxy socket config) are preserved. Collection is
+    // BYTE-PRESERVING: vars_os() + raw bytes, no UTF-8 assumption --
+    // the supervisor's exec surgery passes env bytes through
+    // unmodified, and vars() here would panic mid-launch on any
+    // non-UTF-8 entry instead of transporting it (the direct,
+    // non-supervisor launch path already passes such bytes through,
+    // so the two boundaries must agree). Environment strings cannot
     // contain interior NUL bytes, so the CString conversions below
     // only fail for a hand-rolled launcher; fail closed there too.
-    let env: Vec<(CString, CString)> = std::env::vars()
-        .filter(|(k, _)| !k.starts_with("ARAPUCA_"))
+    let env: Vec<(CString, CString)> = std::env::vars_os()
+        .filter(|(k, _)| !k.as_encoded_bytes().starts_with(b"ARAPUCA_"))
         .map(|(k, v)| {
-            let k = CString::new(k).unwrap_or_else(|_| {
+            let k = CString::new(k.into_encoded_bytes()).unwrap_or_else(|_| {
                 write_stderr("arapuca: null byte in env key\n");
                 exit_now(1);
             });
-            let v = CString::new(v).unwrap_or_else(|_| {
+            let v = CString::new(v.into_encoded_bytes()).unwrap_or_else(|_| {
                 write_stderr("arapuca: null byte in env value\n");
                 exit_now(1);
             });
@@ -1338,13 +1344,18 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                 .map(|(k, v)| {
                     // Leak a "key=value" CString for the envp array.
                     // This is fine because execve replaces the process.
-                    let kv = format!("{}={}", k.to_string_lossy(), v.to_string_lossy());
+                    // Byte concatenation, not a lossy format!: the env
+                    // is byte-preserving from the launcher onward, and
+                    // to_string_lossy() here would re-mangle non-UTF-8
+                    // bytes the supervisor just passed through intact.
+                    let mut kv = k.as_bytes().to_vec();
+                    kv.push(b'=');
+                    kv.extend_from_slice(v.as_bytes());
+                    // k and v are NUL-free CStrings, so this cannot
+                    // fail; the guard stays for the hand-rolled caller.
                     CString::new(kv)
                         .unwrap_or_else(|_| {
-                            write_stderr(&format!(
-                                "arapuca: invalid env var (contains null byte): key={}\n",
-                                k.to_string_lossy()
-                            ));
+                            write_stderr("arapuca: null byte in env entry\n");
                             exit_now(1);
                         })
                         .into_raw() as *const libc::c_char
