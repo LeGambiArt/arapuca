@@ -20,8 +20,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use crate::audit::{
-    AuditContext, AuditEvent, AuditVerbosity, InjectReason, InjectedEnvVar, SCHEMA_VERSION,
-    SandboxLayer, SkipReason, sanitize_audit_string,
+    AuditContext, AuditEvent, AuditVerbosity, InjectReason, InjectedEnvVar, LayerDetail,
+    SCHEMA_VERSION, SandboxLayer, SkipReason, sanitize_audit_string,
 };
 use crate::platform::Sandbox;
 use crate::{Config, Error, process::Process};
@@ -875,7 +875,49 @@ impl Sandbox for Darwin {
             });
         }
 
-        let pre_spawn_time = std::time::SystemTime::now();
+        // Arm denial capture before the child spawns so the stream
+        // subscription is active for bootstrap denials. Capture runs
+        // whenever the consumer asks for file auditing or network
+        // auditing, or network egress is denied (the historical
+        // network-denial gate). The settle gives logd time to activate
+        // the subscription; denials before activation are lost either
+        // way. The consumer sees the capture state like any other
+        // layer, so a run without denial events is distinguishable
+        // from a run without denial capture.
+        let capture_denials =
+            (cfg.profile.audit_file_access || cfg.profile.audit_network || !allow_network)
+                && audit_ctx.is_some();
+        let seatbelt_capture = if capture_denials {
+            let emit_network = !allow_network || cfg.profile.audit_network;
+            match crate::process::spawn_seatbelt_capture(emit_network) {
+                Some(capture) => {
+                    if let Some(ref ctx) = audit_ctx {
+                        let _ = ctx.emit(AuditEvent::LayerApplied {
+                            timestamp: ctx.timestamp(),
+                            layer: SandboxLayer::SeatbeltCapture,
+                            detail: Some(LayerDetail::Other(format!(
+                                "buffer {} records",
+                                crate::process::SEATBELT_CAPTURE_CAPACITY
+                            ))),
+                        });
+                    }
+                    std::thread::sleep(crate::process::SEATBELT_CAPTURE_SETTLE);
+                    Some(capture)
+                }
+                None => {
+                    if let Some(ref ctx) = audit_ctx {
+                        let _ = ctx.emit(AuditEvent::LayerSkipped {
+                            timestamp: ctx.timestamp(),
+                            layer: SandboxLayer::SeatbeltCapture,
+                            reason: crate::audit::SkipReason::ComponentMissing("log stream".into()),
+                        });
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         // Hold the remap window so the runtime's spawn-time allocations
         // (the child-error pipe) cannot land inside it; see
@@ -883,17 +925,25 @@ impl Sandbox for Darwin {
         let reserved_window = super::fd::reserve_target_window(target_window_len);
         let spawn_result = command.spawn();
         super::fd::close_reserved(&reserved_window);
-        let child = spawn_result.map_err(|e| {
-            if let Some(m) = pty_master_fd {
-                // SAFETY: valid FD from openpty, cleanup on spawn failure.
-                unsafe { libc::close(m) };
+        let child = match spawn_result {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(m) = pty_master_fd {
+                    // SAFETY: valid FD from openpty, cleanup on spawn failure.
+                    unsafe { libc::close(m) };
+                }
+                if let Some(s) = pty_slave_fd {
+                    // SAFETY: valid FD from openpty, cleanup on spawn failure.
+                    unsafe { libc::close(s) };
+                }
+                // The denial-capture stream was spawned above; without
+                // a child to watch it must die here or it leaks.
+                if let Some(mut capture) = seatbelt_capture {
+                    capture.shutdown();
+                }
+                return Err(Error::Process(format!("start sandboxed process: {e}")));
             }
-            if let Some(s) = pty_slave_fd {
-                // SAFETY: valid FD from openpty, cleanup on spawn failure.
-                unsafe { libc::close(s) };
-            }
-            Error::Process(format!("start sandboxed process: {e}"))
-        })?;
+        };
 
         // Close PTY slave in parent — only needed in the child.
         if let Some(s) = pty_slave_fd {
@@ -902,6 +952,13 @@ impl Sandbox for Darwin {
         }
 
         let pid = child.id();
+
+        // The reader scopes buffered records to the launched pid;
+        // records between the stream spawn and here cannot belong to
+        // this sandbox and were never buffered.
+        if let Some(ref capture) = seatbelt_capture {
+            capture.publish_pid(pid);
+        }
 
         if let Some(ref ctx) = audit_ctx {
             if let Err(e) = ctx.emit(AuditEvent::ProcessStarted {
@@ -938,18 +995,12 @@ impl Sandbox for Darwin {
             });
         }
 
-        let capture_denials = !allow_network && audit_ctx.is_some();
-
         Ok(Process {
             child: crate::process::ChildHandle::Managed(child),
             tmp_dir: tmp_guard.defuse(),
             waited: false,
             pty_master: pty_master_fd.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) }),
-            launch_timestamp: if capture_denials {
-                Some(pre_spawn_time)
-            } else {
-                None
-            },
+            seatbelt_capture,
             monitor_cancel,
             monitor_handle,
             audit_ctx,

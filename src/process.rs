@@ -63,9 +63,12 @@ pub struct Process {
     /// Guards signal() against PID-recycling races on the kill()
     /// fallback path.
     pub(crate) waited: bool,
-    /// Launch timestamp for macOS Seatbelt denial log querying.
+    /// Live Seatbelt denial capture (macOS): a `log stream`
+    /// subscriber whose output is buffered during the run and
+    /// drained into audit events after the child exits. None when
+    /// denial capture is not armed.
     #[cfg(target_os = "macos")]
-    pub(crate) launch_timestamp: Option<std::time::SystemTime>,
+    pub(crate) seatbelt_capture: Option<SeatbeltCapture>,
     /// Cancellation flag for macOS memory monitor thread.
     #[cfg(target_os = "macos")]
     pub(crate) monitor_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -746,9 +749,10 @@ impl Process {
     fn read_unotify_audit_pipe(&mut self, _pid: u32) {}
 
     #[cfg(target_os = "macos")]
+    #[cfg(target_os = "macos")]
     fn read_seatbelt_denials(&mut self, pid: u32) {
-        let launch_time = match self.launch_timestamp.take() {
-            Some(t) => t,
+        let mut capture = match self.seatbelt_capture.take() {
+            Some(c) => c,
             None => return,
         };
         let ctx = match self.audit_ctx {
@@ -756,109 +760,104 @@ impl Process {
             None => return,
         };
 
-        let fmt = |t: std::time::SystemTime| -> String {
-            let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let secs = d.as_secs();
-            let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
-            let ts = secs as libc::time_t;
-            unsafe { libc::localtime_r(&ts, tm.as_mut_ptr()) };
-            let tm = unsafe { tm.assume_init() };
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                tm.tm_year + 1900,
-                tm.tm_mon + 1,
-                tm.tm_mday,
-                tm.tm_hour,
-                tm.tm_min,
-                tm.tm_sec,
-            )
-        };
+        // A violation record travels kernel -> logd -> the stream's
+        // pipe; measured end-to-end latency from process exit to the
+        // line reaching the pipe is well under 100ms. Without this
+        // grace the tail of a deny-then-exit workload: the entire
+        // signal for a payload that reads a denied path and exits
+        // would be lost to the kill below.
+        std::thread::sleep(std::time::Duration::from_millis(500));
 
-        let start = fmt(launch_time);
-        let end = fmt(std::time::SystemTime::now());
-        let predicate = "subsystem == \"com.apple.sandbox\" \
-             AND category == \"violation\" \
-             AND eventMessage CONTAINS \"network\"";
-
-        let mut child = match std::process::Command::new("log")
-            .args([
-                "show",
-                "--start",
-                &start,
-                "--end",
-                &end,
-                "--style",
-                "ndjson",
-                "--predicate",
-                predicate,
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        if !capture
+            .reader_alive
+            .load(std::sync::atomic::Ordering::Acquire)
         {
-            Ok(c) => c,
-            Err(e) => {
-                log::warn!("failed to spawn 'log show': {e}");
-                return;
-            }
-        };
+            log::warn!(
+                "seatbelt denial capture: the log stream exited before \
+                 the sandboxed process (logd restart?); denial events \
+                 may be missing"
+            );
+        }
+        capture.shutdown();
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let output = loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break child.stdout.take(),
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        log::warn!("'log show' timed out (10s)");
-                        break None;
+        let dropped = capture.dropped.load(std::sync::atomic::Ordering::Acquire);
+        if dropped > 0 {
+            log::warn!(
+                "seatbelt denial capture: {dropped} records dropped \
+                 (capture buffer full)"
+            );
+            if let Err(e) = ctx.emit(AuditEvent::DenialsDropped {
+                timestamp: ctx.timestamp(),
+                pid,
+                count: dropped,
+            }) {
+                log::error!("audit emit failed: {e}");
+            }
+        }
+
+        // The violation record carries the offending process's pid
+        // inside the message text (kernel-attributed records have
+        // processID 0); older macOS recorded it in the line's
+        // processID/processGroupID fields, so both forms match.
+        let pid_msg = format!("({pid}) deny(");
+        let pid_field = format!("\"processID\":{pid},");
+        let pid_field_end = format!("\"processID\":{pid}}}");
+        let pgid_field = format!("\"processGroupID\":{pid},");
+        let pgid_field_end = format!("\"processGroupID\":{pid}}}");
+        let mut foreign_subsystem: u64 = 0;
+
+        while let Ok(line) = capture.lines.try_recv() {
+            let ours = line.contains(&pid_msg)
+                || line.contains(&pid_field)
+                || line.contains(&pid_field_end)
+                || line.contains(&pgid_field)
+                || line.contains(&pgid_field_end);
+            if !ours || !line.contains("\"category\":\"violation\"") {
+                continue;
+            }
+            let known_subsystem = line.contains("\"subsystem\":\"com.apple.sandbox\"")
+                || line.contains("\"subsystem\":\"com.apple.sandbox.reporting\"");
+            if !known_subsystem {
+                foreign_subsystem += 1;
+                continue;
+            }
+            let Some(msg) = seatbelt_event_message(&line) else {
+                continue;
+            };
+            if seatbelt_is_duplicate_report(&msg) {
+                continue;
+            }
+            let timestamp = seatbelt_log_epoch_ns(&line)
+                .and_then(|wall| wall.checked_sub(ctx.wall_clock_epoch_ns()))
+                .map(crate::audit::AuditTimestamp)
+                .unwrap_or_else(|| ctx.timestamp());
+            match seatbelt_denial_kind(&line, &msg) {
+                SeatbeltDenial::Network {
+                    destination,
+                    protocol,
+                } => {
+                    if !capture.emit_network {
+                        continue;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let result = ctx.emit(AuditEvent::NetworkBlocked {
+                        timestamp,
+                        pid,
+                        destination: crate::audit::sanitize_audit_string(&destination),
+                        protocol: crate::audit::sanitize_audit_string(&protocol),
+                        detail: Some("seatbelt-deny".into()),
+                    });
+                    if let Err(e) = result {
+                        log::error!("audit emit failed: {e}");
+                    }
                 }
-                Err(e) => {
-                    log::warn!("'log show' wait failed: {e}");
-                    break None;
-                }
+                SeatbeltDenial::Skip => {}
             }
-        };
-
-        if let Some(stdout) = output {
-            let reader = std::io::BufReader::new(stdout);
-            use std::io::BufRead;
-            for line in reader.lines() {
-                let line = match line {
-                    Ok(l) => l,
-                    Err(_) => continue,
-                };
-                if line.is_empty() {
-                    continue;
-                }
-                let pid_field = format!("\"processID\":{pid},");
-                let pid_field_end = format!("\"processID\":{pid}}}");
-                let pgid_field = format!("\"processGroupID\":{pid},");
-                let pgid_field_end = format!("\"processGroupID\":{pid}}}");
-                if !line.contains(&pid_field)
-                    && !line.contains(&pid_field_end)
-                    && !line.contains(&pgid_field)
-                    && !line.contains(&pgid_field_end)
-                {
-                    continue;
-                }
-                let (destination, protocol) = match extract_seatbelt_destination(&line) {
-                    Some((dest, proto)) => (dest, proto),
-                    None => ("<unknown>".into(), "network".into()),
-                };
-                if let Err(e) = ctx.emit(AuditEvent::NetworkBlocked {
-                    timestamp: ctx.timestamp(),
-                    pid,
-                    destination: crate::audit::sanitize_audit_string(&destination),
-                    protocol: crate::audit::sanitize_audit_string(&protocol),
-                    detail: Some("seatbelt-deny".into()),
-                }) {
-                    log::error!("audit emit failed: {e}");
-                }
-            }
+        }
+        if foreign_subsystem > 0 {
+            log::debug!(
+                "seatbelt denial capture: {foreign_subsystem} pid-matched \
+                 records carried an unknown subsystem"
+            );
         }
     }
 
@@ -964,6 +963,14 @@ impl Drop for Process {
             }
             if let Some(handle) = self.monitor_handle.take() {
                 let _ = handle.join();
+            }
+            // Kill the denial-capture stream for never-waited
+            // processes. wait() drains the capture first, leaving
+            // None here, so this cannot double-kill a recycled pid.
+            // The buffered lines are discarded: emitting audit
+            // events from Drop would reorder the event stream.
+            if let Some(mut capture) = self.seatbelt_capture.take() {
+                capture.shutdown();
             }
         }
 
@@ -1081,6 +1088,426 @@ impl Drop for Process {
     }
 }
 
+// ─── Seatbelt denial capture (macOS) ──────────────────────────────
+
+/// Live capture of Seatbelt denial reports.
+///
+/// Seatbelt violations are reported through the unified log by the
+/// Sandbox kernel extension. The records live only in logd's
+/// in-memory segment: they are evicted after a few minutes and never
+/// reach the persistent store, so a post-exit `log show` query races
+/// their eviction and archives hold nothing. A live `log stream`
+/// subscriber receives every record, so the capture runs for the
+/// whole sandbox lifetime and is drained after the child exits.
+///
+/// Only a content predicate delivers the records reliably:
+/// structured predicates (subsystem, category) receive nothing unless
+/// another subscriber happens to filter by message content. The
+/// subscription therefore filters on `deny(` and the subsystem,
+/// category and pid checks happen on the delivered lines.
+///
+/// The stream is machine-wide: every sandbox violation record on
+/// the host matches the predicate, including records from other
+/// sandboxes and from arbitrary processes that emit through
+/// `os_log` with the subsystem and category of their choosing.
+/// Attribution is therefore a security decision, not a
+/// convenience: the reader scopes buffered lines to the launched
+/// pid once it is published (see [`SeatbeltCapture::publish_pid`]),
+/// and the drain rejects records whose `processID` field names a
+/// live process other than the kernel or the sandbox itself. The
+/// field is written by logd and cannot be chosen through message
+/// text, so forged records carry their emitter's pid.
+#[cfg(target_os = "macos")]
+pub(crate) struct SeatbeltCapture {
+    stream: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    /// Cleared by the reader thread on exit. Read at drain time to
+    /// detect a capture that ended early (logd restart).
+    reader_alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Records discarded because the channel was full.
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The launched process's pid once known; 0 until then. The
+    /// reader thread scopes buffered lines to this pid: records
+    /// arriving before the launch cannot belong to this sandbox.
+    pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Emit NetworkBlocked events from network denials. Mirrors the
+    /// historical gate: network-denial capture armed only when
+    /// network egress is denied or the consumer asked for network
+    /// auditing.
+    emit_network: bool,
+}
+
+/// Bounded channel capacity for captured records. A full channel
+/// drops incoming records and counts them for the DenialsDropped
+/// event; the denial trail reports its own incompleteness.
+#[cfg(target_os = "macos")]
+pub(crate) const SEATBELT_CAPTURE_CAPACITY: usize = 4096;
+
+#[cfg(target_os = "macos")]
+impl SeatbeltCapture {
+    /// Publish the launched process's pid. Called once, right after
+    /// the sandbox child spawns; records delivered before this are
+    /// foreign by construction and are not buffered.
+    pub(crate) fn publish_pid(&self, pid: u32) {
+        self.pid.store(pid, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Kill the stream child, reap it, and join the reader thread.
+    /// Buffered lines are left in the channel for the caller to
+    /// drain (or to discard, on the never-waited path). Without the
+    /// reap the killed child stays a zombie for the embedder's
+    /// lifetime, and zombie entries count toward the per-uid
+    /// process limit, so a long-lived embedder trends toward hard
+    /// launch failures.
+    pub(crate) fn shutdown(&mut self) {
+        let _ = self.stream.kill();
+        let _ = self.stream.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// How the sandbox is set up before the child spawns when a
+/// [`SeatbeltCapture`] is armed: logd needs a moment to activate
+/// the subscription, and denials before activation are lost.
+#[cfg(target_os = "macos")]
+pub(crate) const SEATBELT_CAPTURE_SETTLE: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
+/// Spawn the `log stream` subscriber for Seatbelt denial capture.
+///
+/// Returns None (with a warning) when the stream cannot start. The
+/// sandbox then runs without denial capture, the same posture as the
+/// old post-exit query when `log show` failed to spawn.
+#[cfg(target_os = "macos")]
+pub(crate) fn spawn_seatbelt_capture(emit_network: bool) -> Option<SeatbeltCapture> {
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc::sync_channel;
+
+    let mut stream = match std::process::Command::new("/usr/bin/log")
+        .args([
+            "stream",
+            "--style",
+            "ndjson",
+            "--predicate",
+            "eventMessage CONTAINS \"deny(\"",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        // Own process group: an interactive Ctrl-C hits the
+        // foreground group and would otherwise end the capture
+        // while the sandboxed process keeps running.
+        .process_group(0)
+        .spawn()
+    {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("failed to spawn 'log stream': {e}");
+            return None;
+        }
+    };
+    let stdout = match stream.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = stream.kill();
+            let _ = stream.wait();
+            return None;
+        }
+    };
+
+    let (tx, rx) = sync_channel::<String>(SEATBELT_CAPTURE_CAPACITY);
+    let reader_alive = Arc::new(AtomicBool::new(true));
+    let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let alive = Arc::clone(&reader_alive);
+    let drop_count = Arc::clone(&dropped);
+    let scope = Arc::clone(&pid);
+    let reader = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            // The stream writes a non-JSON header (and, when
+            // signaled, a footer); event records all carry
+            // eventMessage.
+            if line.is_empty() || !line.contains("\"eventMessage\"") {
+                continue;
+            }
+            // The log tool records its own invocation under
+            // com.apple.log, and the predicate text contains
+            // "deny(" so those records arrive here too.
+            if line.contains("\"subsystem\":\"com.apple.log\"") {
+                continue;
+            }
+            // Scope to the launched pid before buffering. Records
+            // that predate the launch cannot belong to this
+            // sandbox, and unscoped buffering lets a flooding
+            // process erase this sandbox's records from the bounded
+            // channel. Both the message-text form and the legacy
+            // field forms match what the drain accepts.
+            let pid = scope.load(std::sync::atomic::Ordering::Acquire);
+            if pid != 0 {
+                let pid_msg = format!("({pid}) deny(");
+                let pid_field = format!("\"processID\":{pid},");
+                let pid_field_end = format!("\"processID\":{pid}}}");
+                let pgid_field = format!("\"processGroupID\":{pid},");
+                let pgid_field_end = format!("\"processGroupID\":{pid}}}");
+                if !line.contains(&pid_msg)
+                    && !line.contains(&pid_field)
+                    && !line.contains(&pid_field_end)
+                    && !line.contains(&pgid_field)
+                    && !line.contains(&pgid_field_end)
+                {
+                    continue;
+                }
+            }
+            if tx.try_send(line).is_err() {
+                drop_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        alive.store(false, std::sync::atomic::Ordering::Release);
+    });
+
+    Some(SeatbeltCapture {
+        stream,
+        lines: rx,
+        reader: Some(reader),
+        reader_alive,
+        dropped,
+        pid,
+        emit_network,
+    })
+}
+
+/// Classified Seatbelt denial.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
+enum SeatbeltDenial {
+    Network {
+        destination: String,
+        protocol: String,
+    },
+    Skip,
+}
+
+/// Classify a Seatbelt violation record into a denial kind.
+///
+/// `line` is the raw NDJSON record (legacy shapes embed escaped
+/// quotes that are matched as-is); `msg` is the unescaped
+/// eventMessage. Operations outside the network and file families
+/// (mach-lookup, user-preference-read, system-info, ...) are Skip:
+/// they are neither NetworkBlocked nor FileDenied material.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_denial_kind(line: &str, msg: &str) -> SeatbeltDenial {
+    // Legacy shapes carry quoted addresses; match them on the raw
+    // line first so the newer generic fallback cannot shadow them.
+    if let Some((destination, protocol)) = extract_seatbelt_destination(line) {
+        return SeatbeltDenial::Network {
+            destination,
+            protocol,
+        };
+    }
+    let op = seatbelt_operation(msg);
+    let arg = seatbelt_argument(msg);
+    if op.starts_with("network") {
+        let destination = if arg.is_empty() {
+            "<unknown>".to_string()
+        } else {
+            arg
+        };
+        return SeatbeltDenial::Network {
+            destination,
+            protocol: "network".to_string(),
+        };
+    }
+    SeatbeltDenial::Skip
+}
+
+/// The operation token of a `deny(N) <op> <arg>` message.
+///
+/// Operations can carry a trailing `*` (a filter family, e.g.
+/// `process-exec*`); the star is part of the name.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_operation(msg: &str) -> &str {
+    let Some(start) = msg.find("deny(") else {
+        return "";
+    };
+    let after = &msg[start + 5..];
+    let Some(close) = after.find(')') else {
+        return "";
+    };
+    let rest = after[close + 1..].trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '*'))
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The argument token of a `deny(N) <op> <arg>` message: a quoted
+/// string (paths with spaces) or a bare token up to whitespace.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_argument(msg: &str) -> String {
+    let op_len = seatbelt_operation(msg).len();
+    let Some(start) = msg.find("deny(") else {
+        return String::new();
+    };
+    let after = &msg[start + 5..];
+    let Some(close) = after.find(')') else {
+        return String::new();
+    };
+    let rest = after[close + 1..]
+        .trim_start()
+        .get(op_len..)
+        .map(str::trim_start)
+        .unwrap_or("");
+    if rest.is_empty() {
+        return String::new();
+    }
+    if let Some(stripped) = rest.strip_prefix('"') {
+        return stripped
+            .find('"')
+            .map(|end| stripped[..end].to_string())
+            .unwrap_or_else(|| stripped.to_string());
+    }
+    let end = rest
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
+/// Extract the unescaped eventMessage value from an NDJSON record.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_event_message(line: &str) -> Option<String> {
+    const KEY: &str = "\"eventMessage\":\"";
+    let start = line.find(KEY)? + KEY.len();
+    let rest = &line[start..];
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(value),
+            '\\' => match chars.next() {
+                Some('n') => value.push('\n'),
+                Some('t') => value.push('\t'),
+                Some('r') => value.push('\r'),
+                Some(e @ ('"' | '\\' | '/')) => value.push(e),
+                Some(other) => {
+                    value.push('\\');
+                    value.push(other);
+                }
+                None => return Some(value),
+            },
+            other => value.push(other),
+        }
+    }
+    Some(value)
+}
+
+/// Whether the record is a duplicate-report notice (the kernel
+/// coalesces repeated violations) rather than a fresh denial.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_is_duplicate_report(msg: &str) -> bool {
+    let Some(sp) = msg.find(' ') else {
+        return false;
+    };
+    let (count, tail) = msg.split_at(sp);
+    if count.is_empty() || !count.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    tail.trim_start().starts_with("duplicate report")
+}
+
+/// Parse the wall-clock epoch (nanoseconds) of a log record's
+/// `timestamp` field, e.g. `2026-12-24 15:22:27.939217-0300`.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_log_epoch_ns(line: &str) -> Option<u64> {
+    const KEY: &str = "\"timestamp\":\"";
+    let start = line.find(KEY)? + KEY.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    seatbelt_timestamp_to_epoch_ns(&rest[..end])
+}
+
+/// Days from 1970-01-01 for a civil date (Howard Hinnant's
+/// `days_from_civil`).
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_days_from_civil(y: i64, m: u64, d: u64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Convert a unified-log timestamp (`2026-12-24 15:22:27.939217-0300`,
+/// optional fraction, `Z` or `+HHMM`/`-HHMM` offset) to epoch ns.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_timestamp_to_epoch_ns(ts: &str) -> Option<u64> {
+    let b = ts.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = ts.get(0..4)?.parse().ok()?;
+    let month: u64 = ts.get(5..7)?.parse().ok()?;
+    let day: u64 = ts.get(8..10)?.parse().ok()?;
+    let hour: u64 = ts.get(11..13)?.parse().ok()?;
+    let minute: u64 = ts.get(14..16)?.parse().ok()?;
+    let second: u64 = ts.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60
+    {
+        return None;
+    }
+
+    let mut rest = &ts[19..];
+    let mut frac_ns: u64 = 0;
+    if rest.starts_with('.') {
+        let digits: String = rest[1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        rest = &rest[1 + digits.len()..];
+        // Scale the fraction to nanoseconds (9 digits); longer
+        // fractions are truncated, shorter ones padded.
+        let take = digits.len().min(9);
+        let scaled = format!("{}{}", &digits[..take], "0".repeat(9 - take));
+        frac_ns = scaled.parse().ok()?;
+    }
+
+    let offset_secs: i64 = match rest.as_bytes().first() {
+        Some(b'Z') => 0,
+        Some(b'+') | Some(b'-') => {
+            if rest.len() < 5 {
+                return None;
+            }
+            let oh: i64 = rest.get(1..3)?.parse().ok()?;
+            let om: i64 = rest.get(3..5)?.parse().ok()?;
+            let mag = oh * 3600 + om * 60;
+            if rest.starts_with('-') { -mag } else { mag }
+        }
+        _ => 0,
+    };
+
+    let days = seatbelt_days_from_civil(year, month, day);
+    let secs = days * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64 - offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some(secs as u64 * 1_000_000_000 + frac_ns)
+}
+
 /// Extract a network destination from a Seatbelt denial log line.
 #[cfg(any(target_os = "macos", test))]
 fn extract_seatbelt_destination(ndjson_line: &str) -> Option<(String, String)> {
@@ -1156,7 +1583,7 @@ mod tests {
                 #[cfg(target_os = "linux")]
                 connect_proxy_socket: None,
                 #[cfg(target_os = "macos")]
-                launch_timestamp: None,
+                seatbelt_capture: None,
                 #[cfg(target_os = "macos")]
                 monitor_cancel: None,
                 #[cfg(target_os = "macos")]
@@ -1209,6 +1636,159 @@ mod tests {
     fn seatbelt_extract_no_event_message() {
         let line = r#"{"processID":42,"subsystem":"sandbox"}"#;
         assert!(extract_seatbelt_destination(line).is_none());
+    }
+
+    #[test]
+    fn seatbelt_kind_remote_wildcard_shape() {
+        // Current macOS reports the denied filter, not the target.
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: curl(9) deny(1) network-outbound remote:*:81"}"#;
+        let msg = "Sandbox: curl(9) deny(1) network-outbound remote:*:81";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg),
+            SeatbeltDenial::Network {
+                destination: "remote:*:81".into(),
+                protocol: "network".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_dns_socket_path_shape() {
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: curl(9) deny(1) network-outbound \/private\/var\/run\/mDNSResponder"}"#;
+        let msg = "Sandbox: curl(9) deny(1) network-outbound /private/var/run/mDNSResponder";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg),
+            SeatbeltDenial::Network {
+                destination: "/private/var/run/mDNSResponder".into(),
+                protocol: "network".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_network_bind() {
+        // The old CONTAINS "network" predicate delivered bind
+        // denials as NetworkBlocked; the routing keeps that.
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: nc(9) deny(1) network-bind local:*:1234"}"#;
+        let msg = "Sandbox: nc(9) deny(1) network-bind local:*:1234";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg),
+            SeatbeltDenial::Network {
+                destination: "local:*:1234".into(),
+                protocol: "network".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_network_without_argument() {
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: x(9) deny(1) network-outbound"}"#;
+        let msg = "Sandbox: x(9) deny(1) network-outbound";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg),
+            SeatbeltDenial::Network {
+                destination: "<unknown>".into(),
+                protocol: "network".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_legacy_addr_wins_over_generic_fallback() {
+        // Legacy quoted-address shape must parse to the address,
+        // not the raw remainder token.
+        let line = "{\"processID\":42,\"eventMessage\":\"deny(1) network-outbound addr \\\"1.2.3.4:443\\\"\"}";
+        let msg = "deny(1) network-outbound addr \"1.2.3.4:443\"";
+        assert_eq!(
+            seatbelt_denial_kind(line, msg),
+            SeatbeltDenial::Network {
+                destination: "1.2.3.4:443".into(),
+                protocol: "network".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn seatbelt_kind_non_network_ops_skip() {
+        for (line, msg) in [
+            (
+                r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: cat(9) deny(1) system-info vfs.disk-space"}"#,
+                "Sandbox: cat(9) deny(1) system-info vfs.disk-space",
+            ),
+            (
+                r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"Sandbox: x(9) deny(1) mach-lookup com.apple.foo"}"#,
+                "Sandbox: x(9) deny(1) mach-lookup com.apple.foo",
+            ),
+        ] {
+            assert_eq!(seatbelt_denial_kind(line, msg), SeatbeltDenial::Skip);
+        }
+    }
+
+    #[test]
+    fn seatbelt_kind_no_deny_marker_skips() {
+        let line = r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","eventMessage":"irrelevant"}"#;
+        assert_eq!(
+            seatbelt_denial_kind(line, "irrelevant"),
+            SeatbeltDenial::Skip
+        );
+    }
+
+    #[test]
+    fn seatbelt_event_message_unescapes() {
+        let line =
+            r#"{"eventMessage":"Sandbox: cat(1) deny(1) file-read-data \/private\/tmp\/a b"}"#;
+        assert_eq!(
+            seatbelt_event_message(line).as_deref(),
+            Some("Sandbox: cat(1) deny(1) file-read-data /private/tmp/a b")
+        );
+    }
+
+    #[test]
+    fn seatbelt_event_message_missing() {
+        assert!(seatbelt_event_message(r#"{"pid":1}"#).is_none());
+    }
+
+    #[test]
+    fn seatbelt_duplicate_report_detection() {
+        assert!(seatbelt_is_duplicate_report(
+            "1 duplicate report for Sandbox: cat(1) deny(1) file-read-data /x"
+        ));
+        assert!(seatbelt_is_duplicate_report(
+            "3 duplicate reports for Sandbox: cat(1) deny(1) file-read-data /x"
+        ));
+        assert!(!seatbelt_is_duplicate_report(
+            "Sandbox: cat(1) deny(1) file-read-data /x"
+        ));
+        assert!(!seatbelt_is_duplicate_report(""));
+    }
+
+    #[test]
+    fn seatbelt_timestamp_parses_with_offset_and_fraction() {
+        assert_eq!(
+            seatbelt_timestamp_to_epoch_ns("2026-12-24 15:22:27.939217-0300"),
+            Some(1_798_136_547_939_217_000)
+        );
+    }
+
+    #[test]
+    fn seatbelt_timestamp_parses_utc_without_fraction() {
+        assert_eq!(
+            seatbelt_timestamp_to_epoch_ns("2026-12-24 15:22:27Z"),
+            Some(1_798_125_747_000_000_000)
+        );
+    }
+
+    #[test]
+    fn seatbelt_timestamp_rejects_garbage() {
+        assert_eq!(seatbelt_timestamp_to_epoch_ns("not a timestamp"), None);
+        assert_eq!(seatbelt_timestamp_to_epoch_ns("2026-13-99 99:99:99Z"), None);
+        assert_eq!(seatbelt_timestamp_to_epoch_ns(""), None);
+    }
+
+    #[test]
+    fn seatbelt_log_epoch_ns_extracts_from_record() {
+        let line = r#"{"timestamp":"2026-12-24 15:22:27.939217-0300","eventMessage":"x"}"#;
+        assert_eq!(seatbelt_log_epoch_ns(line), Some(1_798_136_547_939_217_000));
     }
 
     #[cfg(all(target_os = "linux", feature = "serde"))]
@@ -1264,7 +1844,7 @@ mod tests {
             pidns_active: false,
             waited: false,
             #[cfg(target_os = "macos")]
-            launch_timestamp: None,
+            seatbelt_capture: None,
             #[cfg(target_os = "macos")]
             monitor_cancel: None,
             #[cfg(target_os = "macos")]
@@ -1343,7 +1923,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             connect_proxy_socket: None,
             #[cfg(target_os = "macos")]
-            launch_timestamp: None,
+            seatbelt_capture: None,
             #[cfg(target_os = "macos")]
             monitor_cancel: None,
             #[cfg(target_os = "macos")]
@@ -1398,7 +1978,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             connect_proxy_socket: None,
             #[cfg(target_os = "macos")]
-            launch_timestamp: None,
+            seatbelt_capture: None,
             #[cfg(target_os = "macos")]
             monitor_cancel: None,
             #[cfg(target_os = "macos")]

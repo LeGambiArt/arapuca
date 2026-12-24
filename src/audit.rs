@@ -20,8 +20,13 @@ pub struct AuditTimestamp(pub u64);
 
 /// A single audit event emitted during sandbox lifecycle.
 ///
-/// Events within a single sandbox lifecycle are emitted in causal order.
-/// The monotonic [`AuditTimestamp`] provides total ordering.
+/// Events within a single sandbox lifecycle are emitted in causal
+/// order, and the monotonic [`AuditTimestamp`] orders the events a
+/// single consumer observes. Denial events on macOS carry the denial
+/// time from the log record, which can predate their emission
+/// position: a denial that happened mid-run is emitted after the
+/// process exits, with its own timestamp. Order events by emission,
+/// not by timestamp, when reconstructing the stream.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -214,7 +219,10 @@ pub enum AuditEvent {
     /// seccomp-unotify supervisor (when `audit_network` is enabled).
     ///
     /// On macOS, this captures Seatbelt network-outbound denials
-    /// parsed from the unified log after the process exits.
+    /// parsed from the unified log after the process exits. The
+    /// `timestamp` is the denial time from the log record when it
+    /// carries one (the usual case), falling back to the capture
+    /// time, the same semantics as [`AuditEvent::FileDenied`].
     #[non_exhaustive]
     NetworkBlocked {
         timestamp: AuditTimestamp,
@@ -380,6 +388,10 @@ pub enum SandboxLayer {
     UserNamespace,
     UnotifySupervisor,
     ConnectProxy,
+    /// Live Seatbelt denial capture (macOS): a `log stream`
+    /// subscriber whose records are drained into denial audit
+    /// events after the process exits.
+    SeatbeltCapture,
 }
 
 /// Structured detail for a successfully applied layer.
