@@ -834,6 +834,15 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
 
     // 1. Landlock filesystem restrictions (Linux only).
     // 2. Seccomp BPF syscall filter (Linux only).
+    // Proxy env overrides from the bridge block below: passed
+    // through the target envp at the collection site, replacing any
+    // caller value. Byte-level keys/values so the collection stays
+    // byte-preserving.
+    #[cfg(target_os = "linux")]
+    let mut proxy_env_overrides: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    #[cfg(not(target_os = "linux"))]
+    let proxy_env_overrides: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+
     #[cfg(target_os = "linux")]
     {
         let read_paths = env_paths_strict("ARAPUCA_READ_PATHS");
@@ -983,16 +992,22 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                 // the bridge is the namespace's only loopback listener,
                 // so a loopback destination routed through it is a loop.
                 const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1";
-                // SAFETY: pre-exec single-threaded child; no other
-                // thread can observe the environment.
-                unsafe {
-                    std::env::set_var("HTTP_PROXY", &proxy);
-                    std::env::set_var("HTTPS_PROXY", &proxy);
-                    std::env::set_var("http_proxy", &proxy);
-                    std::env::set_var("https_proxy", &proxy);
-                    std::env::set_var("NO_PROXY", LOOPBACK_NO_PROXY);
-                    std::env::set_var("no_proxy", LOOPBACK_NO_PROXY);
-                }
+                // The proxy vars ride the execve envp below, replacing
+                // any caller value (env readers resolve the first entry
+                // of a duplicated key, so the collection drops the
+                // caller's first). Mutating the process environment
+                // instead would be wrong twice: the wrapper image may
+                // be constructor-threaded under selfexec, and a
+                // duplicated envp entry would silently hand the target
+                // the caller's stale proxy value.
+                proxy_env_overrides = vec![
+                    (b"HTTP_PROXY".to_vec(), proxy.clone().into_bytes()),
+                    (b"HTTPS_PROXY".to_vec(), proxy.clone().into_bytes()),
+                    (b"http_proxy".to_vec(), proxy.clone().into_bytes()),
+                    (b"https_proxy".to_vec(), proxy.into_bytes()),
+                    (b"NO_PROXY".to_vec(), LOOPBACK_NO_PROXY.as_bytes().to_vec()),
+                    (b"no_proxy".to_vec(), LOOPBACK_NO_PROXY.as_bytes().to_vec()),
+                ];
                 audit_layer(audit_fd, "ProxyBridge", true, None);
             }
             Ok(None) => {
@@ -1401,8 +1416,12 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
     // so the two boundaries must agree). Environment strings cannot
     // contain interior NUL bytes, so the CString conversions below
     // only fail for a hand-rolled launcher; fail closed there too.
-    let env: Vec<(CString, CString)> = std::env::vars_os()
-        .filter(|(k, _)| !k.as_encoded_bytes().starts_with(b"ARAPUCA_"))
+    let mut env: Vec<(CString, CString)> = std::env::vars_os()
+        .filter(|(k, _)| {
+            let k = k.as_encoded_bytes();
+            !k.starts_with(b"ARAPUCA_")
+                && !proxy_env_overrides.iter().any(|(ok, _)| ok.as_slice() == k)
+        })
         .map(|(k, v)| {
             let k = CString::new(k.into_encoded_bytes()).unwrap_or_else(|_| {
                 write_stderr("arapuca: null byte in env key\n");
@@ -1415,6 +1434,17 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
             (k, v)
         })
         .collect();
+    for (k, v) in &proxy_env_overrides {
+        let k = CString::new(k.as_slice()).unwrap_or_else(|_| {
+            write_stderr("arapuca: null byte in proxy env key\n");
+            exit_now(1);
+        });
+        let v = CString::new(v.as_slice()).unwrap_or_else(|_| {
+            write_stderr("arapuca: null byte in proxy env value\n");
+            exit_now(1);
+        });
+        env.push((k, v));
+    }
 
     // Build the exec arguments.
     let c_cmd = CString::new(cmd.as_str()).unwrap_or_else(|_| {
