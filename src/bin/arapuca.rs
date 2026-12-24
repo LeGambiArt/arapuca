@@ -228,6 +228,7 @@ fn run_subcommand(args: &[String]) {
                  mapped 1:1); isolation only, host network shared"
             );
             eprintln!("  --audit-files      emit file access and process spawn audit events");
+            eprintln!("                     (on macOS: file access denials)");
             eprintln!("  --seccomp-debug    log blocked syscalls to stderr instead of killing");
             eprintln!("  --audit-network    emit network connection audit events");
             eprintln!(

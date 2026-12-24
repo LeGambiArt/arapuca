@@ -368,10 +368,21 @@ pub struct Profile {
     /// `FileAccess` and `ProcessSpawn` audit events. The syscalls are
     /// always allowed through — this is observation only.
     ///
-    /// Requires kernel ≥ 5.5 (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`).
-    /// Silently skipped on older kernels or when Yama `ptrace_scope`
-    /// blocks cross-process `/proc/<pid>/mem` access (unless a user
-    /// namespace is active via `use_netns` or `use_pidns`).
+    /// On Linux, requires kernel ≥ 5.5
+    /// (`SECCOMP_USER_NOTIF_FLAG_CONTINUE`). Silently skipped on older
+    /// kernels or when Yama `ptrace_scope` blocks cross-process
+    /// `/proc/<pid>/mem` access (unless a user namespace is active
+    /// via `use_netns` or `use_pidns`).
+    ///
+    /// On macOS, arms the Seatbelt denial capture: file accesses the
+    /// sandbox refuses are reported as `FileDenied` events (denied
+    /// path plus operation), parsed from the sandbox violation log
+    /// after the process exits. On current macOS the violation
+    /// record names the offending process itself, so denials raised
+    /// by descendants of the launched process are not reported;
+    /// record shapes that carry a process-group field can still
+    /// match them, since the launched process is a session leader
+    /// and descendants share its process group.
     pub audit_file_access: bool,
     /// Audit network connections via seccomp user notification.
     ///
