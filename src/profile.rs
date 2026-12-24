@@ -119,6 +119,35 @@ pub enum CgroupPolicy {
 /// configuration time instead of letting the spawned child fail.
 pub(crate) const MAX_CPU_TIMEOUT_SECS: u64 = 30 * 24 * 3600;
 
+/// Validate one consumer-named loopback endpoint.
+///
+/// Shared by the profile-level validation (fail at launch) and the
+/// Seatbelt profile generator (fail at emission): the generator is
+/// reachable with directly constructed data, so the rule cannot live
+/// in only one of the two.
+///
+/// Only the exact spellings the Seatbelt `localhost` matcher can
+/// address are accepted — 127.0.0.1 and ::1. Other 127.0.0.0/8
+/// addresses are rejected rather than granted as their .1 twin:
+/// the matcher cannot distinguish them, so accepting one would
+/// silently change what the caller granted.
+pub(crate) fn validate_loopback_endpoint(ip: std::net::IpAddr, port: u16) -> crate::Result<()> {
+    if port == 0 {
+        return Err(crate::Error::Validation(
+            "loopback endpoint port must be non-zero".into(),
+        ));
+    }
+    if ip != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        && ip != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    {
+        return Err(crate::Error::Validation(format!(
+            "loopback endpoint {ip} must be 127.0.0.1 or ::1 \
+             (the localhost matcher cannot address other spellings)"
+        )));
+    }
+    Ok(())
+}
+
 /// Filesystem and resource restrictions for a sandboxed process.
 #[derive(Debug, Clone, Default)]
 pub struct Profile {
@@ -396,6 +425,30 @@ pub struct Profile {
     /// the invoking user can. Enable only for trusted tools that need
     /// Keychain-backed credentials.
     pub allow_keychain: bool,
+    /// Consumer-named loopback TCP endpoints the sandboxed process
+    /// must be able to connect to (macOS only; ignored elsewhere).
+    ///
+    /// Default empty. Each entry names one `(IP, port)` the payload
+    /// may reach over TCP; in the strict Seatbelt shape these are the
+    /// only outbound TCP allows unless `allow_network_listeners`
+    /// re-opens loopback (its broader allow lands later in the
+    /// profile), and in the baseline network shape they are carved
+    /// out of the loopback deny alongside the launcher's proxy
+    /// endpoints.
+    ///
+    /// Trust model: the caller vouches for the service listening on
+    /// the endpoint. The grant is scoped by the Seatbelt `localhost`
+    /// host matcher, which covers 127.0.0.1, ::1, and (observed on
+    /// current macOS) the host's own interface addresses, so an
+    /// entry lets the payload reach EVERY service listening on that
+    /// port — not just the one the caller had in mind. On macOS there
+    /// is no network namespace, so loopback inside the sandbox is the
+    /// host's loopback: granting a port that a privileged service
+    /// also listens on exposes that service to the payload.
+    ///
+    /// Validation accepts only 127.0.0.1 and ::1 — the spellings the
+    /// matcher can actually address — and rejects port 0.
+    pub allowed_loopback_endpoints: Vec<(std::net::IpAddr, u16)>,
     /// Additional exact macOS Mach service names allowed for XPC lookup.
     ///
     /// Empty by default. Each entry grants only `mach-lookup` for that exact
@@ -582,6 +635,22 @@ impl Profile {
                  --proxy-socket) and with --pid namespaces"
                     .into(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Validate the consumer-named loopback endpoints.
+    ///
+    /// See [`Profile::allowed_loopback_endpoints`] for the trust
+    /// model. Entries must name 127.0.0.1 or ::1 — the spellings the
+    /// Seatbelt localhost matcher can address — and a non-zero port;
+    /// anything else is rejected rather than silently narrowed or
+    /// dropped, because a security grant that changes shape on the
+    /// way into the profile would make the sandbox stricter or
+    /// looser than the caller configured.
+    pub fn validate_allowed_loopback_endpoints(&self) -> crate::Result<()> {
+        for (ip, port) in &self.allowed_loopback_endpoints {
+            validate_loopback_endpoint(*ip, *port)?;
         }
         Ok(())
     }
@@ -869,6 +938,55 @@ mod unix_policy_tests {
         );
         // The plain default has no explicit security configuration.
         assert!(!crate::Profile::default().unix_socket_connect_policy_explicit());
+    }
+
+    #[test]
+    fn allowed_loopback_endpoints_validate_loopback_only() {
+        let ok = |ip: &str| crate::Profile {
+            allowed_loopback_endpoints: vec![(ip.parse().unwrap(), 8118)],
+            ..Default::default()
+        };
+        assert!(
+            ok("127.0.0.1")
+                .validate_allowed_loopback_endpoints()
+                .is_ok()
+        );
+        assert!(ok("::1").validate_allowed_loopback_endpoints().is_ok());
+        // The default is valid (empty list).
+        assert!(
+            crate::Profile::default()
+                .validate_allowed_loopback_endpoints()
+                .is_ok()
+        );
+
+        // Anything the localhost matcher cannot address is rejected,
+        // not narrowed to a matcher: the caller must name a spelling
+        // the grant actually honors. Other 127.0.0.0/8 addresses
+        // would silently become 127.0.0.1 grants.
+        for bad in [
+            "127.255.0.5",
+            "192.168.3.100",
+            "0.0.0.0",
+            "::",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            let profile = ok(bad);
+            let err = profile
+                .validate_allowed_loopback_endpoints()
+                .expect_err("non-loopback endpoint must fail validation");
+            assert!(err.to_string().contains("loopback"), "got: {err}");
+        }
+
+        // Port 0 is rejected.
+        let profile = crate::Profile {
+            allowed_loopback_endpoints: vec![("127.0.0.1".parse().unwrap(), 0)],
+            ..Default::default()
+        };
+        let err = profile
+            .validate_allowed_loopback_endpoints()
+            .expect_err("port 0 must fail validation");
+        assert!(err.to_string().contains("non-zero"), "got: {err}");
     }
 
     #[test]

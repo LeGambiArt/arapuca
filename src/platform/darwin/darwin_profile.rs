@@ -62,6 +62,14 @@ pub struct ProfileData {
     /// literals and `localhost` only; credentials in the URL never
     /// reach this list.
     pub proxy_endpoints: Vec<(std::net::IpAddr, u16)>,
+    /// Consumer-named loopback TCP endpoints
+    /// ([`crate::Profile::allowed_loopback_endpoints`]). In the strict
+    /// shape they are the only outbound TCP allows unless
+    /// `allow_network_listeners` re-opens loopback; in the baseline
+    /// shape they join the proxy carve-out above. Validated at
+    /// generation: only 127.0.0.1 and ::1 (the spellings the
+    /// localhost matcher addresses), non-zero ports.
+    pub allowed_loopback_endpoints: Vec<(std::net::IpAddr, u16)>,
     /// Allow ioctl on PTY slave devices.
     ///
     /// When true, the profile grants `file-ioctl` scoped to `/dev/ttys*`
@@ -154,6 +162,13 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
     }
     if let Some(ref s) = data.llm_socket {
         validate_profile_path(s)?;
+    }
+    // Loopback endpoints are validated here as well as at launch:
+    // ProfileData is directly constructible, and a non-loopback
+    // address must never silently widen into a `*:port` allow in the
+    // baseline carve below.
+    for (ip, port) in &data.allowed_loopback_endpoints {
+        crate::profile::validate_loopback_endpoint(*ip, *port)?;
     }
 
     let mut profile = String::with_capacity(4096);
@@ -376,7 +391,11 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
             // adds is exactly the host's own addresses, which the
             // deny also matches on current macOS.
             let mut seen = std::collections::HashSet::new();
-            for (ip, port) in &data.proxy_endpoints {
+            for (ip, port) in data
+                .proxy_endpoints
+                .iter()
+                .chain(&data.allowed_loopback_endpoints)
+            {
                 let target = if crate::proxy::is_loopback(*ip) {
                     format!("localhost:{port}")
                 } else {
@@ -452,6 +471,41 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
             .unwrap();
             writeln!(profile, "(allow file-read* (literal \"{s}\"))").unwrap();
             writeln!(profile, "(allow file-write* (literal \"{s}\"))").unwrap();
+        }
+        writeln!(profile).unwrap();
+    }
+
+    // Consumer-named loopback TCP endpoints: in the strict shape
+    // (no baseline TCP allow) these are the only outbound TCP rules
+    // in the profile unless allow_network_listeners re-opens
+    // loopback below — its broader allow lands later in the profile
+    // and last-match-wins makes it the effective rule. Each entry
+    // becomes a `localhost:<port>` allow — the same matcher
+    // convention the baseline loopback deny and its carve-out use.
+    // That matcher covers more than loopback: on current macOS it
+    // also matches the host's own interface addresses, so the grant
+    // lets the payload reach every listener on that port, not just
+    // loopback ones. TCP only: the strict shape grants no UDP and
+    // this must not add one. No mDNSResponder grant is needed:
+    // endpoints are IP literals, never resolved names. Entries are
+    // validated above (loopback only), so every emitted rule uses
+    // the `localhost` matcher; duplicates on the same port collapse
+    // to one rule.
+    if !data.allow_network && !data.allowed_loopback_endpoints.is_empty() {
+        writeln!(
+            profile,
+            "; Loopback TCP endpoints (consumer-named trust grant)"
+        )
+        .unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for (_, port) in &data.allowed_loopback_endpoints {
+            if seen.insert(*port) {
+                writeln!(
+                    profile,
+                    "(allow network-outbound (remote tcp \"localhost:{port}\"))"
+                )
+                .unwrap();
+            }
         }
         writeln!(profile).unwrap();
     }
@@ -738,6 +792,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
 
@@ -864,6 +919,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
         let off = std::fs::read_to_string(generate_profile(&off_dir, &base).unwrap()).unwrap();
@@ -899,6 +955,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: true,
         };
 
@@ -929,6 +986,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
         let base_path = generate_profile(&base_dir, &base).unwrap();
@@ -940,6 +998,7 @@ mod tests {
         let listeners = ProfileData {
             allow_network_listeners: true,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             ..base
         };
         let listeners_path = generate_profile(&listeners_dir, &listeners).unwrap();
@@ -969,6 +1028,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
         let path = generate_profile(&dir, &data).unwrap();
@@ -1019,6 +1079,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
         let path = generate_profile(&dir, &data).unwrap();
@@ -1057,6 +1118,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
 
@@ -1084,6 +1146,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
 
@@ -1168,6 +1231,10 @@ mod tests {
                 ("192.168.3.100".parse().unwrap(), 8123),
                 ("fe80::1".parse().unwrap(), 9999),
             ],
+            allowed_loopback_endpoints: vec![
+                ("127.0.0.1".parse().unwrap(), 8118),
+                ("127.0.0.1".parse().unwrap(), 8119),
+            ],
             tty: false,
         };
 
@@ -1185,6 +1252,7 @@ mod tests {
             .expect("loopback deny");
         for needle in [
             "(allow network-outbound (remote tcp \"localhost:8118\"))",
+            "(allow network-outbound (remote tcp \"localhost:8119\"))",
             "(allow network-outbound (remote tcp \"*:8123\"))",
             "(allow network-outbound (remote tcp \"*:9999\"))",
         ] {
@@ -1196,15 +1264,22 @@ mod tests {
                 None => panic!("missing carve-out: {needle}"),
             }
         }
-        // Dedup: 127.0.0.1:8118 and ::1:8118 collapse to one shared
-        // "localhost" rule, so three endpoints leave three rules.
+        // Dedup: 127.0.0.1:8118, ::1:8118, and the allowed-loopback
+        // entry on the same port collapse to one shared "localhost"
+        // rule; the second allowed-loopback port adds its own, so the
+        // two lists together leave four rules.
         assert_eq!(
             content
                 .matches("(allow network-outbound (remote tcp \"")
                 .count(),
-            3,
+            4,
             "carve-out rules must be deduplicated"
         );
+        // A validated entry must always take the localhost matcher
+        // branch, never the wider `*:` form: the formatting predicate
+        // (proxy::is_loopback) is a superset of the validation rule,
+        // and this pins that it stays one.
+        assert!(!content.contains("\"*:8118\""));
 
         // The listeners opt-in drops the deny, so no carve-out is
         // needed and none is emitted.
@@ -1213,6 +1288,134 @@ mod tests {
         let path = generate_profile(&dir, &data).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
         assert!(!content.contains("localhost:8118"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generate_profile_strict_loopback_endpoints() {
+        let dir = std::env::temp_dir().join("arapuca-test-profile-loopback-strict");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Proxy-mode shape: strict network (no baseline TCP allow) with
+        // a proxy socket present, plus consumer-named loopback endpoints.
+        let base = || ProfileData {
+            read_paths: vec![],
+            write_paths: vec![],
+            exec_paths: vec![],
+            control_socket: None,
+            llm_socket: Some("/tmp/sock/llm.sock".into()),
+            allow_network: false,
+            allow_keychain: false,
+            allow_exec: true,
+            mach_lookup_services: vec![],
+            allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: vec![
+                ("127.0.0.1".parse().unwrap(), 49152),
+                ("::1".parse().unwrap(), 49152),
+                ("127.0.0.1".parse().unwrap(), 49153),
+            ],
+            tty: false,
+        };
+        let data = base();
+
+        let path = generate_profile(&dir, &data).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+
+        // The endpoint allows are the ONLY TCP rules in the strict
+        // shape, and the loopback spellings of one port collapse to a
+        // single shared localhost rule.
+        assert!(content.contains("(allow network-outbound (remote tcp \"localhost:49152\"))"));
+        assert!(content.contains("(allow network-outbound (remote tcp \"localhost:49153\"))"));
+        assert_eq!(
+            content
+                .matches("(allow network-outbound (remote tcp")
+                .count(),
+            2,
+            "loopback endpoint rules must be deduplicated by port"
+        );
+        // No blanket TCP allow and no DNS/network machinery leaked in.
+        assert!(!content.contains("(allow network-outbound (remote tcp))"));
+        assert!(!content.contains("mDNSResponder"));
+        // The strict unix-socket allows are untouched.
+        assert!(content.contains(
+            "(allow network-outbound (remote unix-socket (path-literal \"/tmp/sock/llm.sock\")))"
+        ));
+
+        // Without endpoints the strict profile emits no TCP rules at
+        // all — the deny-default shape is unchanged.
+        let off = ProfileData {
+            llm_socket: Some("/tmp/sock/llm.sock".into()),
+            allowed_loopback_endpoints: Vec::new(),
+            ..base()
+        };
+        let _ = std::fs::remove_file(&path);
+        let content = std::fs::read_to_string(generate_profile(&dir, &off).unwrap()).unwrap();
+        assert!(!content.contains("(allow network-outbound (remote tcp"));
+
+        // With the listeners opt-in the broader localhost allow must
+        // land after the endpoint rules — last-match-wins makes it
+        // the effective rule, and a reordering would resurrect the
+        // per-port grants over the documented blanket.
+        let listeners = ProfileData {
+            allow_network_listeners: true,
+            llm_socket: Some("/tmp/sock/llm.sock".into()),
+            ..base()
+        };
+        let _ = std::fs::remove_file(&path);
+        let content = std::fs::read_to_string(generate_profile(&dir, &listeners).unwrap()).unwrap();
+        let endpoint_at = content
+            .find("(allow network-outbound (remote tcp \"localhost:49152\"))")
+            .expect("endpoint rule present alongside listeners");
+        let listeners_at = content
+            .find("(allow network-outbound (remote ip \"localhost:*\"))")
+            .expect("listeners allow present");
+        assert!(
+            endpoint_at < listeners_at,
+            "listeners allow must come after the endpoint rules"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generate_profile_rejects_invalid_loopback_endpoints() {
+        let dir = std::env::temp_dir().join("arapuca-test-profile-loopback-invalid");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let base = || ProfileData {
+            read_paths: vec![],
+            write_paths: vec![],
+            exec_paths: vec![],
+            control_socket: None,
+            llm_socket: None,
+            allow_network: false,
+            allow_keychain: false,
+            allow_exec: true,
+            mach_lookup_services: vec![],
+            allow_network_listeners: false,
+            proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
+            tty: false,
+        };
+
+        for (ip, port) in [
+            ("192.168.3.100".parse().unwrap(), 8118u16),
+            ("fe80::1".parse().unwrap(), 8118),
+            ("127.255.0.5".parse().unwrap(), 8118),
+            ("127.0.0.1".parse().unwrap(), 0),
+        ] {
+            let mut data = base();
+            data.allowed_loopback_endpoints = vec![(ip, port)];
+            let result = generate_profile(&dir, &data);
+            assert!(result.is_err(), "endpoint {ip}:{port} must be rejected");
+            // No partial profile may be left behind from a rejected
+            // generation.
+            assert!(!dir.join("profile.sb").exists());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1237,6 +1440,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
         let content_off =
@@ -1279,6 +1483,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
         let content_both =
@@ -1315,6 +1520,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
 
@@ -1367,6 +1573,7 @@ mod tests {
             mach_lookup_services: vec![],
             allow_network_listeners: false,
             proxy_endpoints: Vec::new(),
+            allowed_loopback_endpoints: Vec::new(),
             tty: false,
         };
         let path = generate_profile(&dir, &data).unwrap();

@@ -1615,6 +1615,64 @@ pub unsafe extern "C" fn arapuca_profile_add_mach_lookup_service(
         .push(service.unwrap_or("").to_string());
 }
 
+/// Add a loopback TCP endpoint the sandboxed process may connect to
+/// (macOS only; on other platforms the entry is inert).
+///
+/// The caller names the exact `(ip, port)` the payload must reach —
+/// the trust grant is the caller's, and it covers every service
+/// listening on that port (see the `allowed_loopback_endpoints`
+/// field docs). `ip` must be 127.0.0.1 or ::1 — the spellings the
+/// Seatbelt localhost matcher can address — and `port` must be
+/// non-zero; other values are rejected here, at configuration time,
+/// so a mis-set profile fails before the target is spawned.
+///
+/// Returns 0 on success, -1 on error (last error via
+/// `arapuca_last_error`).
+///
+/// # Safety
+/// `profile` must be a valid pointer; `ip` must be a valid
+/// NUL-terminated C string.
+///
+/// Unlike the void `add_*` setters, this one validates eagerly and
+/// reports: the arguments have a fixed shape that is cheap to check
+/// here, so a bad entry fails now instead of at launch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arapuca_profile_add_loopback_endpoint(
+    profile: *mut ArapucaProfile,
+    ip: *const c_char,
+    port: u16,
+) -> i32 {
+    clear_error();
+    let Some(profile) = (unsafe { profile.as_mut() }) else {
+        set_error("null profile pointer");
+        return -1;
+    };
+    let Some(inner) = profile.inner.as_mut() else {
+        set_error("profile already freed");
+        return -1;
+    };
+    let ip_str = match unsafe { validate_cstr(ip) } {
+        Ok(s) => s,
+        Err(msg) => {
+            set_error(&msg);
+            return -1;
+        }
+    };
+    let ip: std::net::IpAddr = match ip_str.parse() {
+        Ok(ip) => ip,
+        Err(e) => {
+            set_error(&format!("invalid IP address {ip_str:?}: {e}"));
+            return -1;
+        }
+    };
+    if let Err(e) = crate::profile::validate_loopback_endpoint(ip, port) {
+        set_error(&e.to_string());
+        return -1;
+    }
+    inner.allowed_loopback_endpoints.push((ip, port));
+    0
+}
+
 /// Apply sandbox restrictions to the current process. Fail-closed.
 /// Returns 0 on success, -1 on error.
 ///
@@ -2370,6 +2428,69 @@ mod tests {
                 .expect("a well-formed service name must pass");
             arapuca_profile_free(p);
         }
+    }
+
+    #[test]
+    fn profile_add_loopback_endpoint_validates_at_config_time() {
+        let p = arapuca_profile_new();
+        assert!(!p.is_null());
+        unsafe {
+            // A valid loopback endpoint round-trips.
+            let ip = std::ffi::CString::new("127.0.0.1").unwrap();
+            assert_eq!(
+                arapuca_profile_add_loopback_endpoint(p, ip.as_ptr(), 8118),
+                0
+            );
+            assert_eq!(
+                (*p).inner.as_ref().unwrap().allowed_loopback_endpoints,
+                vec![("127.0.0.1".parse().unwrap(), 8118)]
+            );
+
+            // Unparseable, non-addressable, and port-0 entries are
+            // rejected here, not at launch, and do not stick.
+            let bad_ip = std::ffi::CString::new("not-an-ip").unwrap();
+            assert_eq!(
+                arapuca_profile_add_loopback_endpoint(p, bad_ip.as_ptr(), 8118),
+                -1
+            );
+            let lan_ip = std::ffi::CString::new("192.168.3.100").unwrap();
+            assert_eq!(
+                arapuca_profile_add_loopback_endpoint(p, lan_ip.as_ptr(), 8118),
+                -1
+            );
+            // A 127.0.0.0/8 spelling the localhost matcher cannot
+            // address is rejected, not silently granted as its .1
+            // twin.
+            let lan127 = std::ffi::CString::new("127.255.0.5").unwrap();
+            assert_eq!(
+                arapuca_profile_add_loopback_endpoint(p, lan127.as_ptr(), 8118),
+                -1
+            );
+            assert_eq!(arapuca_profile_add_loopback_endpoint(p, ip.as_ptr(), 0), -1);
+            assert_eq!(
+                arapuca_profile_add_loopback_endpoint(p, std::ptr::null(), 8118),
+                -1
+            );
+            assert_eq!(
+                (*p).inner
+                    .as_ref()
+                    .unwrap()
+                    .allowed_loopback_endpoints
+                    .len(),
+                1
+            );
+
+            arapuca_profile_free(p);
+        }
+
+        // A NULL profile pointer is an error, not a crash.
+        let ip = std::ffi::CString::new("127.0.0.1").unwrap();
+        assert_eq!(
+            unsafe {
+                arapuca_profile_add_loopback_endpoint(std::ptr::null_mut(), ip.as_ptr(), 8118)
+            },
+            -1
+        );
     }
 
     #[cfg(unix)]
