@@ -114,6 +114,17 @@ fn run_selfexec_entry(argc: libc::c_int, argv: *const *const libc::c_char) -> ! 
         unsafe { libc::_exit(1) };
     }
 
+    // ── Internal-role dispatch ──────────────────────────────
+    // The bridge and connect-proxy children exec this image with
+    // argv [exe, --, --internal-<role>, ...] plus a sentinel env.
+    // Conjunctive gate: the marker without the sentinel falls
+    // through, so a target literally named "--internal-bridge"
+    // still runs; the roles never see ARAPUCA_SUPERVISOR, so the
+    // ordering against the supervisor check is a specificity
+    // preference only.
+    #[cfg(target_os = "linux")]
+    crate::bridge::run_internal_role_if_requested(&args);
+
     // ── Supervisor-role dispatch ──────────────────────────────
     // The launcher execs the same binary for the supervisor role:
     // argv ["--", cmd, ...] plus ARAPUCA_SUPERVISOR=1 on top of the

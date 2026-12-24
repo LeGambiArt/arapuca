@@ -450,3 +450,216 @@ fn supervisor_marker_is_not_a_user_subcommand() {
         "must read as an unknown subcommand: {stderr}"
     );
 }
+
+// ─── Internal roles (bridge / connect proxy) ─────────────────────
+//
+// The internal-role markers sit at a CALLER-CHOSEN argv position
+// (right after "--"), so the gate is conjunctive: marker AND env
+// sentinel. These tests pin both directions of the conjunction plus
+// the fail-closed fd contract.
+
+#[cfg(target_os = "linux")]
+fn pass_fd(cmd: &mut Command, fd: std::os::fd::RawFd, name: &str) {
+    // The descriptor must survive the exec with its number intact.
+    cmd.env(name, fd.to_string());
+    // SAFETY: pre_exec runs between fork and exec; fcntl on a valid
+    // descriptor is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn internal_bridge_marker_without_sentinel_runs_the_wrapper_path() {
+    // The marker without the sentinel is a TARGET named
+    // "--internal-bridge": the wrapper path owns it. The observable
+    // discriminator is which contract error appears -- the wrapper's
+    // launcher-contract error, never the role's.
+    let output = Command::new(arapuca_bin())
+        .args(["--", "--internal-bridge"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("bridge role:"),
+        "the role must not run without the sentinel: {stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn internal_bridge_sentinel_without_marker_is_inert() {
+    // The launcher never sets the sentinels for a target launch, but
+    // an embedder's environment might carry one: the sentinel alone
+    // must not change a normal wrapper invocation's behavior.
+    let plain = Command::new(arapuca_bin())
+        .args(["--", "/nonexistent-target-xyz"])
+        .output()
+        .unwrap();
+    let with_sentinel = Command::new(arapuca_bin())
+        .env("ARAPUCA_INTERNAL_BRIDGE", "1")
+        .env("ARAPUCA_INTERNAL_CONNECT_PROXY", "1")
+        .args(["--", "/nonexistent-target-xyz"])
+        .output()
+        .unwrap();
+    assert_eq!(plain.status.code(), with_sentinel.status.code());
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stderr),
+        String::from_utf8_lossy(&with_sentinel.stderr),
+        "the sentinel must be inert without the marker"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn internal_bridge_with_sentinel_missing_contract_fails_closed() {
+    // Sentinel + marker dispatches the role; a missing descriptor
+    // contract must fail closed with the variable named, never fall
+    // through to running a target.
+    let output = Command::new(arapuca_bin())
+        .env("ARAPUCA_INTERNAL_BRIDGE", "1")
+        .env(
+            "ARAPUCA_INTERNAL_PARENT_PID",
+            std::process::id().to_string(),
+        )
+        .args(["--", "--internal-bridge", "/nonexistent-uds"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ARAPUCA_INTERNAL_READY_FD"),
+        "the missing contract variable must be named: {stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn internal_bridge_without_parent_pid_fails_closed() {
+    // The parent-pid variable is mandatory: without it the role
+    // cannot even express the orphan check.
+    let output = Command::new(arapuca_bin())
+        .env("ARAPUCA_INTERNAL_BRIDGE", "1")
+        .args(["--", "--internal-bridge", "/nonexistent-uds"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn internal_connect_proxy_with_sentinel_rejects_bad_host_payload() {
+    // The host payload is same-uid forgeable; the strict re-parse
+    // must reject what the entry points would have rejected.
+    let output = Command::new(arapuca_bin())
+        .env("ARAPUCA_INTERNAL_CONNECT_PROXY", "1")
+        .env(
+            "ARAPUCA_INTERNAL_PARENT_PID",
+            std::process::id().to_string(),
+        )
+        .args(["--", "--internal-connect-proxy", "bad host name:443"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("allowed-host") || stderr.contains("invalid"),
+        "the bad host must be named: {stderr}"
+    );
+}
+
+#[cfg(all(target_os = "linux", seccomp_supported))]
+#[test]
+fn internal_bridge_role_relays_end_to_end() {
+    // Full-contract smoke: a real bound TCP listener and UDS echo
+    // server handed through the dispatch must produce a working
+    // relay -- the same body the exec'ing fork children will use.
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uds_path = dir.path().join("echo.sock");
+    let uds = UnixListener::bind(&uds_path).unwrap();
+    let echo = std::thread::spawn(move || {
+        for conn in uds.incoming() {
+            let Ok(mut conn) = conn else { break };
+            let mut buf = [0u8; 512];
+            loop {
+                match conn.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if conn.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut ready_fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(ready_fds.as_mut_ptr()) }, 0);
+
+    let mut cmd = Command::new(arapuca_bin());
+    cmd.env("ARAPUCA_INTERNAL_BRIDGE", "1")
+        .env(
+            "ARAPUCA_INTERNAL_PARENT_PID",
+            std::process::id().to_string(),
+        )
+        .args(["--", "--internal-bridge"])
+        .arg(&uds_path);
+    pass_fd(&mut cmd, ready_fds[1], "ARAPUCA_INTERNAL_READY_FD");
+    pass_fd(
+        &mut cmd,
+        listener.as_raw_fd(),
+        "ARAPUCA_INTERNAL_LISTENER_FD",
+    );
+    let mut child = cmd.spawn().unwrap();
+
+    // Close the parent's write end BEFORE reading: the child holds
+    // its own copy, so this end is dead weight, and keeping it open
+    // would defeat EOF -- a child that dies or wedges before writing
+    // readiness would block read_exact forever (a multi-hour CI
+    // stall instead of a failure).
+    // SAFETY: the descriptor is the parent's own pipe end.
+    unsafe { libc::close(ready_fds[1]) };
+
+    // Readiness byte first, then the relay round-trip. A pre-
+    // readiness child exit surfaces here as an EOF error from
+    // read_exact, failing the test.
+    let mut byte = [0u8; 1];
+    {
+        use std::io::Read as _;
+        let mut ready = unsafe { std::fs::File::from_raw_fd(ready_fds[0]) };
+        ready.read_exact(&mut byte).expect("readiness byte");
+        if byte[0] != 1 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("unexpected readiness byte: {}", byte[0]);
+        }
+    }
+
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client.write_all(b"hello internal role").unwrap();
+    let mut echoed = [0u8; 32];
+    let n = client.read(&mut echoed).unwrap_or(0);
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(listener);
+    // The echo thread loops on incoming() until the process exits;
+    // tests/bridge.rs leaks its helper the same way.
+    drop(echo);
+    assert_eq!(&echoed[..n], b"hello internal role");
+}

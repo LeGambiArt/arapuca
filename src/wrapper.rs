@@ -174,6 +174,13 @@ pub enum EnvFdRole {
     SocketPair,
     /// A regular file pinned for `execve`: the wrapper binary.
     RegularFile,
+    /// A pre-bound stream socket: the bridge's TCP listener or the
+    /// connect proxy's Unix listener, bound by the parent and handed
+    /// across the exec by number.
+    StreamSocket,
+    /// A pre-bound datagram socket: the bridge's DNS-capture UDP
+    /// socket.
+    DatagramSocket,
 }
 
 /// Read and validate a descriptor number from the environment.
@@ -195,6 +202,40 @@ pub fn env_fd(name: &str, role: EnvFdRole) -> crate::Result<Option<i32>> {
             "{name} is not valid UTF-8"
         ))),
     }
+}
+
+/// Read a MANDATORY descriptor variable: unset fails closed too.
+///
+/// For the exec'd internal roles the descriptor IS the feature -- a
+/// missing variable is not "feature not configured" but a broken
+/// launcher/child contract, and the only safe response is to refuse.
+#[cfg(unix)]
+pub fn env_fd_required(name: &str, role: EnvFdRole) -> crate::Result<i32> {
+    match env_fd(name, role)? {
+        Some(fd) => Ok(fd),
+        None => Err(crate::Error::Validation(format!("{name} not set"))),
+    }
+}
+
+/// The socket type a descriptor was created with, via `SO_TYPE`.
+/// Used by the socket-role validation -- `S_ISSOCK` alone cannot tell
+/// a stream listener from a datagram socket, and confusing the two
+/// surfaces much later as accept()/recvfrom() failures.
+#[cfg(unix)]
+fn sock_type(fd: i32) -> Option<libc::c_int> {
+    let mut ty: libc::c_int = 0;
+    let mut tlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: getsockopt with live, correctly sized outputs.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            &mut ty as *mut _ as *mut libc::c_void,
+            &mut tlen,
+        )
+    };
+    if ret == 0 { Some(ty) } else { None }
 }
 
 /// The value-level half of [`env_fd`]: validate a raw variable value
@@ -224,6 +265,13 @@ fn validate_fd_value(name: &str, raw: &str, role: EnvFdRole) -> crate::Result<i3
         EnvFdRole::Pipe => (st.st_mode & libc::S_IFMT) == libc::S_IFIFO,
         EnvFdRole::RegularFile => (st.st_mode & libc::S_IFMT) == libc::S_IFREG,
         EnvFdRole::SocketPair => is_socketpair_end(fd),
+        EnvFdRole::StreamSocket => {
+            (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+                && sock_type(fd) == Some(libc::SOCK_STREAM)
+        }
+        EnvFdRole::DatagramSocket => {
+            (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK && sock_type(fd) == Some(libc::SOCK_DGRAM)
+        }
     };
     if !matches {
         return Err(crate::Error::Validation(format!(

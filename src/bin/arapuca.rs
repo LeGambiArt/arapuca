@@ -109,6 +109,16 @@ fn main() {
         }
     }
 
+    // ── Internal roles ────────────────────────────────────────
+    // The exec'd bridge and connect-proxy children re-enter the
+    // binary through this argv shape. The gate is conjunctive (argv
+    // marker AND env sentinel): a target literally named
+    // "--internal-bridge" -- the marker sits at a caller-chosen
+    // position -- must still fall through to the wrapper path, and
+    // the launcher never sets the sentinels for a target launch.
+    #[cfg(target_os = "linux")]
+    arapuca::bridge::run_internal_role_if_requested(&args);
+
     // ── Internal wrapper path ─────────────────────────────────
     // Only reachable when args[1] == "--". Used by the library
     // (Linux::launch, Darwin::launch) to apply Landlock, seccomp,

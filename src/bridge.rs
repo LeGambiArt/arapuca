@@ -2198,6 +2198,439 @@ pub fn fork_connect_proxy(
     Ok((uds_path, child_pid, proxy_pidfd))
 }
 
+// ─── Internal roles ─────────────────────────────────────────────
+//
+// The bridge and connect-proxy children used to fork and run their
+// whole relay bodies inside the launcher or wrapper process,
+// allocating and spawning threads in a fork child -- unsafe when the
+// parent is multithreaded (an FFI embedder's runtime threads, or the
+// consumer constructors that re-run under selfexec), because a lock
+// held at the fork instant deadlocks the child into the readiness
+// timeout. They now exec a fresh image in an internal role and do
+// all heavy work post-exec, where the heap is fresh and no inherited
+// locks exist. The pre-exec fork child shrinks to close, fcntl and
+// execve.
+//
+// Invocation contract (identical argv shape for the CLI and the
+// selfexec trampoline, so the parent builds one argv for both):
+//
+//   argv:  [exe, --, --internal-bridge, <uds_path> | -]
+//          [exe, --, --internal-connect-proxy, <host:port>...]
+//   env:   ARAPUCA_INTERNAL_BRIDGE=1 | ARAPUCA_INTERNAL_CONNECT_PROXY=1
+//          ARAPUCA_INTERNAL_PARENT_PID=<pid>   mandatory
+//          ARAPUCA_INTERNAL_READY_FD=<fd>      mandatory, pipe
+//          ARAPUCA_INTERNAL_LISTENER_FD=<fd>   stream socket, relay and
+//                                              proxy modes
+//          ARAPUCA_INTERNAL_DNS_UDP_FD=<fd>    datagram socket, DNS
+//                                              capture
+//          ARAPUCA_DNS_AUDIT_FD=<fd>           pipe, optional
+//          ARAPUCA_SECCOMP_DEBUG=1             optional
+//
+// The gate is CONJUNCTIVE everywhere the marker can appear at a
+// caller-chosen position (right after "--"): argv marker AND env
+// sentinel. A target literally named "--internal-bridge" (marker
+// without sentinel) must still run as an ordinary target, and the
+// launcher never sets the sentinels for a target launch, so the
+// conjunction cannot misfire in either direction.
+//
+// Forged invocations gain nothing over the forger: the roles drop
+// capabilities, set NO_NEW_PRIVS and PR_SET_DUMPABLE=0, and operate
+// only on descriptors their spawner chose. The prctl(PDEATHSIG)
+// gate also fails under a sandbox's seccomp (EPERM), killing
+// in-sandbox forgeries. The parent-pid check is an orphan detector,
+// not an authenticator.
+
+/// Dispatch an internal-role invocation, if this argv and environment
+/// form one. Returns normally otherwise, so the call sites fall
+/// through to the wrapper path.
+#[cfg(target_os = "linux")]
+pub fn run_internal_role_if_requested(args: &[String]) {
+    if args.len() < 3 || args[1] != "--" {
+        return;
+    }
+    let sentinel = |name: &str| std::env::var(name).as_deref() == Ok("1");
+    match args[2].as_str() {
+        "--internal-bridge" if sentinel("ARAPUCA_INTERNAL_BRIDGE") => {
+            run_internal_bridge_role(&args[3..]);
+        }
+        "--internal-connect-proxy" if sentinel("ARAPUCA_INTERNAL_CONNECT_PROXY") => {
+            run_internal_connect_proxy_role(&args[3..]);
+        }
+        _ => {}
+    }
+}
+
+/// Read the mandatory expected-parent pid for a role runner.
+#[cfg(target_os = "linux")]
+fn internal_parent_pid() -> i32 {
+    match std::env::var("ARAPUCA_INTERNAL_PARENT_PID") {
+        Ok(v) => v.trim().parse().unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+
+/// The exec'd bridge child: TCP-to-UDS relay or DNS capture. Never
+/// returns.
+#[cfg(target_os = "linux")]
+fn run_internal_bridge_role(payload: &[String]) -> ! {
+    use std::os::fd::FromRawFd;
+
+    // SIGPIPE first, before anything else can write: the exec'd image
+    // inherits SIG_DFL for SIGPIPE under selfexec (a caught handler
+    // resets across execve; only SIG_IGN survives), and the first
+    // broken-pipe write on the audit pipe or a disconnecting client
+    // would kill the bridge. A Rust image re-ignores it in std init;
+    // this re-arm covers every image.
+    // SAFETY: signal disposition change on self.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+
+    let fail = |msg: String| -> ! {
+        child_stderr(&format!("bridge role: {msg}\n"));
+        // SAFETY: terminal exit of a role runner.
+        unsafe { libc::_exit(1) };
+    };
+
+    // Bind to the parent and catch the orphan race in one adjacent
+    // pair: the arm fails under a sandbox's seccomp (EPERM), killing
+    // forged in-sandbox invocations, and the ppid check catches a
+    // parent that died between the fork and this arm.
+    let parent_pid = internal_parent_pid();
+    // SAFETY: prctl with scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+        fail("PR_SET_PDEATHSIG failed".into());
+    }
+    // SAFETY: getppid is always safe.
+    if parent_pid <= 0 || unsafe { libc::getppid() } != parent_pid {
+        // SAFETY: terminal exit of an orphaned role runner.
+        unsafe { libc::_exit(1) };
+    }
+    // execve recomputes dumpability from the credentials; re-arm.
+    // SAFETY: prctl with scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+        fail("PR_SET_DUMPABLE failed".into());
+    }
+    // SAFETY: prctl with scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } != 0 {
+        fail("PR_SET_NO_NEW_PRIVS failed".into());
+    }
+
+    // Contract descriptors. Roles are reached only through the
+    // launcher-built environment; a missing or mistyped variable is
+    // a broken contract and fails closed.
+    let ready_fd = crate::wrapper::env_fd_required(
+        "ARAPUCA_INTERNAL_READY_FD",
+        crate::wrapper::EnvFdRole::Pipe,
+    )
+    .unwrap_or_else(|e| fail(e.to_string()));
+    let dns_audit_fd =
+        crate::wrapper::env_fd("ARAPUCA_DNS_AUDIT_FD", crate::wrapper::EnvFdRole::Pipe)
+            .unwrap_or_else(|e| fail(e.to_string()));
+    let dns_udp = crate::wrapper::env_fd(
+        "ARAPUCA_INTERNAL_DNS_UDP_FD",
+        crate::wrapper::EnvFdRole::DatagramSocket,
+    )
+    .unwrap_or_else(|e| fail(e.to_string()));
+
+    // Payload: the UDS path to relay to, or "-" for DNS-only mode.
+    let Some(target) = payload.first() else {
+        fail("missing uds-path payload".into());
+    };
+    let (uds_path, listener_fd) = if target == "-" {
+        // DNS-only: the pair is the feature, and a stray listener
+        // variable is a mismatch.
+        if crate::wrapper::env_fd(
+            "ARAPUCA_INTERNAL_LISTENER_FD",
+            crate::wrapper::EnvFdRole::StreamSocket,
+        )
+        .unwrap_or_else(|e| fail(e.to_string()))
+        .is_some()
+        {
+            fail("listener set in dns-only mode".into());
+        }
+        let (Some(udp), Some(audit)) = (dns_udp, dns_audit_fd) else {
+            fail("dns-only mode requires the udp and audit pair".into());
+        };
+        let _ = (udp, audit);
+        (None, -1)
+    } else {
+        // Relay: a listener is mandatory; the DNS pair runs only as a
+        // pair, mirroring the parent's construction.
+        let listener = crate::wrapper::env_fd_required(
+            "ARAPUCA_INTERNAL_LISTENER_FD",
+            crate::wrapper::EnvFdRole::StreamSocket,
+        )
+        .unwrap_or_else(|e| fail(e.to_string()));
+        match (dns_udp, dns_audit_fd) {
+            (Some(_), None) | (None, Some(_)) => {
+                fail("dns capture requires the udp and audit pair".into());
+            }
+            _ => {}
+        }
+        (Some(target.as_str()), listener)
+    };
+
+    // Sweep the inherited table down to the contract. The bridge
+    // never execs again, so an incomplete sweep aborts: the parent
+    // observes it through the readiness timeout and cleanup guard.
+    let mut keep = vec![ready_fd];
+    if listener_fd >= 0 {
+        keep.push(listener_fd);
+    }
+    if let Some(fd) = dns_udp {
+        keep.push(fd);
+    }
+    if let Some(fd) = dns_audit_fd {
+        keep.push(fd);
+    }
+    // SAFETY: keep holds validated descriptors; inside an unsafe
+    // block because close_fds_except is unsafe.
+    if unsafe { close_fds_except(&keep) }.is_err() {
+        // SAFETY: terminal exit of a role runner whose sweep failed.
+        unsafe { libc::_exit(1) };
+    }
+
+    // The audit pipe is non-blocking: a full pipe drops events
+    // instead of stalling the bridge.
+    if let Some(fd) = dns_audit_fd {
+        // SAFETY: fcntl on a validated descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            // SAFETY: fcntl on a validated descriptor.
+            unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
+    }
+
+    // The bridge never execs and needs no capabilities; drop them so
+    // a cap-bearing helper cannot be pivoted through /proc/<pid>/mem
+    // (capabilities bypass dumpability).
+    if let Err(e) = crate::wrapper::drop_capabilities() {
+        fail(format!("cap drop: {e}"));
+    }
+
+    let seccomp_debug = std::env::var("ARAPUCA_SECCOMP_DEBUG").as_deref() == Ok("1");
+    #[cfg(seccomp_supported)]
+    if let Err(e) = apply_bridge_seccomp(seccomp_debug) {
+        fail(format!("seccomp: {e}"));
+    }
+    #[cfg(not(seccomp_supported))]
+    child_stderr("bridge role: seccomp not available\n");
+
+    // DNS capture thread.
+    if let (Some(udp), Some(audit_fd)) = (dns_udp, dns_audit_fd) {
+        // SAFETY: the fd was validated as a datagram socket and the
+        // sweep kept it open; ownership moves into the UdpSocket.
+        let udp = unsafe { std::net::UdpSocket::from_raw_fd(udp) };
+        std::thread::spawn(move || dns_serve(udp, audit_fd));
+    }
+
+    match (uds_path, listener_fd) {
+        (Some(path), fd) => {
+            // SAFETY: the fd was validated as a stream socket and the
+            // sweep kept it open; ownership moves into the listener.
+            let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+            if let Err(e) = listen_and_relay(listener, std::path::Path::new(path), ready_fd) {
+                child_stderr(&format!("bridge role: relay: {e}\n"));
+            }
+        }
+        (None, _) => {
+            // DNS-only: signal readiness and block. A failed readiness
+            // write must not degrade into an opaque parent-side
+            // timeout -- report and exit so the parent sees the cause.
+            // SAFETY: one-byte write on the contract pipe.
+            let written = unsafe { libc::write(ready_fd, [1u8].as_ptr().cast(), 1) };
+            if written < 0 {
+                fail("dns-only readiness write failed".into());
+            }
+            // SAFETY: the readiness pipe is spent.
+            unsafe { libc::close(ready_fd) };
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+    // SAFETY: terminal exit of a role runner.
+    unsafe { libc::_exit(0) };
+}
+
+/// The exec'd connect-proxy child: a CONNECT-tunneling proxy for the
+/// allowed hosts. Never returns.
+#[cfg(target_os = "linux")]
+fn run_internal_connect_proxy_role(payload: &[String]) -> ! {
+    use std::net::ToSocketAddrs;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixListener;
+
+    // See the bridge role for the SIGPIPE/PDEATHSIG reasoning.
+    // SAFETY: signal disposition change on self.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+
+    let fail = |msg: String| -> ! {
+        crate::wrapper::write_stderr(&format!("connect proxy role: {msg}\n"));
+        // SAFETY: terminal exit of a role runner.
+        unsafe { libc::_exit(1) };
+    };
+
+    let parent_pid = internal_parent_pid();
+    // SAFETY: prctl with scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+        fail("PR_SET_PDEATHSIG failed".into());
+    }
+    // SAFETY: getppid is always safe.
+    if parent_pid <= 0 || unsafe { libc::getppid() } != parent_pid {
+        // SAFETY: terminal exit of an orphaned role runner.
+        unsafe { libc::_exit(1) };
+    }
+    // SAFETY: prctl with scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } != 0 {
+        fail("PR_SET_NO_NEW_PRIVS failed".into());
+    }
+    // SAFETY: prctl with scalar arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+        fail("PR_SET_DUMPABLE failed".into());
+    }
+    // Detach from the terminal session. setsid does NOT clear the
+    // parent-death signal (only fork and a secure exec do), so this
+    // position after the arm/check pair is a pinned style choice,
+    // not a semantic requirement. Tolerate EPERM (already a session
+    // leader).
+    // SAFETY: setsid on self.
+    if unsafe { libc::setsid() } == -1
+        && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+    {
+        fail("setsid failed".into());
+    }
+
+    // Hosts are re-validated here, strict: the argv payload is
+    // same-uid forgeable, and every rule the entry points apply
+    // applies again at this boundary. Port 0 is rejected per the
+    // AllowedHost contract (1..=65535). Parsed before the descriptor
+    // contract so a malformed payload is named before any fd
+    // plumbing is touched.
+    if payload.is_empty() {
+        fail("no allowed hosts in payload".into());
+    }
+    let mut hosts: Vec<AllowedHost> = Vec::with_capacity(payload.len());
+    for spec in payload {
+        let Some((host, port_raw)) = spec.rsplit_once(':') else {
+            fail(format!("invalid allowed-host entry {spec:?}"));
+        };
+        let port: u16 = match port_raw.parse() {
+            Ok(p) if p != 0 => p,
+            _ => fail(format!("invalid allowed-host port in {spec:?}")),
+        };
+        if let Err(e) = validate_hostname(host) {
+            fail(e);
+        }
+        hosts.push(AllowedHost::new(host.to_string(), port));
+    }
+
+    let ready_fd = crate::wrapper::env_fd_required(
+        "ARAPUCA_INTERNAL_READY_FD",
+        crate::wrapper::EnvFdRole::Pipe,
+    )
+    .unwrap_or_else(|e| fail(e.to_string()));
+    let listener_fd = crate::wrapper::env_fd_required(
+        "ARAPUCA_INTERNAL_LISTENER_FD",
+        crate::wrapper::EnvFdRole::StreamSocket,
+    )
+    .unwrap_or_else(|e| fail(e.to_string()));
+
+    // The proxy never execs again; an incomplete sweep aborts.
+    // SAFETY: keep holds validated descriptors; close_fds_except is
+    // unsafe.
+    if unsafe { close_fds_except(&[ready_fd, listener_fd]) }.is_err() {
+        // SAFETY: terminal exit of a role runner whose sweep failed.
+        unsafe { libc::_exit(1) };
+    }
+
+    // The proxy never execs and needs no capabilities; drop them so
+    // a cap-bearing helper cannot be pivoted through /proc/<pid>/mem
+    // (capabilities bypass dumpability).
+    if let Err(e) = crate::wrapper::drop_capabilities() {
+        fail(format!("cap drop: {e}"));
+    }
+
+    // Apply Landlock with minimal NSS paths. The proxy needs to read
+    // resolver config and load NSS modules, but nothing else.
+    {
+        let proxy_read_paths: Vec<std::path::PathBuf> = [
+            "/etc/hosts",
+            "/etc/nsswitch.conf",
+            "/etc/resolv.conf",
+            "/etc/gai.conf",
+            "/etc/ld.so.cache",
+            "/etc/ld.so.conf",
+            "/etc/ld.so.conf.d",
+            "/etc/services",
+            "/etc/ssl",
+            "/etc/pki",
+            "/etc/ca-certificates",
+            "/run/systemd/resolve",
+            "/run/nscd",
+            "/lib",
+            "/lib64",
+            "/usr/lib",
+            "/usr/lib64",
+        ]
+        .iter()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+
+        if !proxy_read_paths.is_empty() {
+            let proxy_profile = crate::Profile {
+                read_paths: proxy_read_paths,
+                ..Default::default()
+            };
+            match crate::landlock::apply(&proxy_profile, None, false) {
+                // No signal scoping for the proxy: it is a trusted
+                // helper, and scoping it buys nothing.
+                Err(e) => {
+                    fail(format!("landlock: {e}"));
+                }
+                Ok(crate::landlock::RulesetStatus::PartiallyEnforced) => {
+                    // Weaker than intended (old kernel ABI) but still
+                    // confining; say so instead of reading as fully
+                    // enforced.
+                    crate::wrapper::write_stderr(
+                        "connect proxy role: landlock partially enforced\n",
+                    );
+                }
+                Ok(_) => {}
+            }
+        } else {
+            fail("no system paths found for landlock".into());
+        }
+    }
+
+    // RES_OPTIONS travels in the environment the parent built (no
+    // set_var needed): the resolver reads it once at its first
+    // initialization, which the pre-init lookup below triggers, so a
+    // slow lookup cannot hold every relay slot for the system default
+    // timeout.
+
+    // Pre-initialize NSS before seccomp -- forces dlopen of all NSS
+    // modules. Using an unresolvable FQDN traverses the entire
+    // nsswitch hosts chain. Must happen before seccomp because
+    // mprotect(PROT_EXEC) for dlopen is denied after.
+    let _ = ("_arapuca-nss-init.invalid.", 0u16).to_socket_addrs();
+
+    let seccomp_debug = std::env::var("ARAPUCA_SECCOMP_DEBUG").as_deref() == Ok("1");
+    #[cfg(seccomp_supported)]
+    if let Err(e) = apply_connect_proxy_seccomp(seccomp_debug) {
+        fail(format!("seccomp: {e}"));
+    }
+
+    // SAFETY: the fd was validated as a stream socket and the sweep
+    // kept it open; ownership moves into the listener.
+    let listener = unsafe { UnixListener::from_raw_fd(listener_fd) };
+    if let Err(e) = connect_proxy_listen(listener, &hosts, ready_fd) {
+        crate::wrapper::write_stderr(&format!("connect proxy role: {e}\n"));
+    }
+    // SAFETY: terminal exit of a role runner.
+    unsafe { libc::_exit(0) };
+}
+
 /// Reap a killed child with a deadline instead of an unbounded
 /// blocking wait. A SIGKILLed child normally dies within milliseconds,
 /// but a child stuck in a non-killable (uninterruptible) sleep — a hung
