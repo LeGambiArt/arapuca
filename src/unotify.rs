@@ -314,14 +314,17 @@ pub fn target_syscalls(
 
 // ─── Filter installation ──────────────────────────────────────────
 
-/// Install a USER_NOTIF BPF filter and return the listener FD.
+/// The allocation-free core of [`install_unotify_filter`]: installs a
+/// pre-built USER_NOTIF filter, returns the listener fd or -1 with the
+/// errno in `errno_out`.
 ///
-/// Uses `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER)`
-/// directly (seccompiler doesn't support USER_NOTIF).
-///
-/// The caller must have `PR_SET_NO_NEW_PRIVS` set before calling this.
-/// The returned FD has `FD_CLOEXEC` set immediately.
-pub fn install_unotify_filter(bpf: &[libc::sock_filter]) -> crate::Result<RawFd> {
+/// Exists for the probe fork children, which must touch nothing but
+/// raw syscalls between their fork and `_exit` -- the launcher may be a
+/// threaded embedder, and the formatted-error path of the
+/// wrapper-facing wrapper function would allocate in the child.
+/// The fd is returned WITHOUT FD_CLOEXEC; the raw callers either
+/// close it directly or never exec.
+pub(crate) fn install_unotify_filter_raw(bpf: &[libc::sock_filter], errno_out: &mut i32) -> RawFd {
     let prog = libc::sock_fprog {
         len: bpf.len() as u16,
         filter: bpf.as_ptr() as *mut libc::sock_filter,
@@ -337,11 +340,26 @@ pub fn install_unotify_filter(bpf: &[libc::sock_filter]) -> crate::Result<RawFd>
             &prog as *const libc::sock_fprog,
         )
     } as i32;
+    if fd < 0 {
+        *errno_out = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    }
+    fd
+}
 
+/// Install a USER_NOTIF BPF filter and return the listener FD.
+///
+/// Uses `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER)`
+/// directly (seccompiler doesn't support USER_NOTIF).
+///
+/// The caller must have `PR_SET_NO_NEW_PRIVS` set before calling this.
+/// The returned FD has `FD_CLOEXEC` set immediately.
+pub fn install_unotify_filter(bpf: &[libc::sock_filter]) -> crate::Result<RawFd> {
+    let mut errno = 0;
+    let fd = install_unotify_filter_raw(bpf, &mut errno);
     if fd < 0 {
         return Err(Error::Seccomp(format!(
             "seccomp USER_NOTIF filter installation failed: {}",
-            std::io::Error::last_os_error()
+            std::io::Error::from_raw_os_error(errno)
         )));
     }
 
@@ -2565,34 +2583,42 @@ fn probe_addfd_support() -> bool {
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } != 0 {
             unsafe { libc::_exit(1) };
         }
-        match install_unotify_filter(&bpf) {
-            Ok(fd) => {
-                let addfd = SeccompNotifAddfd {
-                    // Stale id: can never match a live notification.
-                    id: u64::MAX,
-                    flags: 0,
-                    srcfd: fd as u32,
-                    newfd: 0,
-                    newfd_flags: 0,
-                };
-                // SAFETY: ioctl on the listener fd returned above.
-                let ret = unsafe { libc::ioctl(fd, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) };
-                let errno = std::io::Error::last_os_error().raw_os_error();
-                // "Supported" is the stale-id answer (ENOENT): the
-                // ioctl exists and processed the request. ENOTTY is
-                // the pre-5.9 unknown-ioctl answer, but seccomp's
-                // ioctl dispatcher returns EINVAL for unknown
-                // commands there too (measured on 6.18; the
-                // dispatcher's default case), so EINVAL is also
-                // "unsupported" — treating it as support would pass
-                // the launch-time check and then fail every connect
-                // at run time.
-                let supported = ret < 0 && errno == Some(libc::ENOENT);
-                // SAFETY: fd is a valid listener descriptor.
-                unsafe { libc::close(fd) };
-                unsafe { libc::_exit(if supported { 0 } else { 1 }) };
-            }
-            Err(_) => unsafe { libc::_exit(1) },
+        // SAFETY: the raw installer allocates nothing; the fork child
+        // of a possibly-threaded launcher must touch only raw syscalls
+        // (a failure is reported through the exit code, not a
+        // formatted message).
+        let mut errno = 0;
+        let fd = install_unotify_filter_raw(&bpf, &mut errno);
+        if fd < 0 {
+            // SAFETY: terminal exit of the probe child.
+            unsafe { libc::_exit(1) };
+        }
+        {
+            let addfd = SeccompNotifAddfd {
+                // Stale id: can never match a live notification.
+                id: u64::MAX,
+                flags: 0,
+                srcfd: fd as u32,
+                newfd: 0,
+                newfd_flags: 0,
+            };
+            // SAFETY: ioctl on the listener fd returned above.
+            let ret = unsafe { libc::ioctl(fd, SECCOMP_IOCTL_NOTIF_ADDFD, &addfd) };
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            // "Supported" is the stale-id answer (ENOENT): the
+            // ioctl exists and processed the request. ENOTTY is
+            // the pre-5.9 unknown-ioctl answer, but seccomp's
+            // ioctl dispatcher returns EINVAL for unknown
+            // commands there too (measured on 6.18; the
+            // dispatcher's default case), so EINVAL is also
+            // "unsupported" -- treating it as support would pass
+            // the launch-time check and then fail every connect
+            // at run time.
+            let supported = ret < 0 && errno == Some(libc::ENOENT);
+            // SAFETY: fd is a valid listener descriptor.
+            unsafe { libc::close(fd) };
+            // SAFETY: terminal exit of the probe child.
+            unsafe { libc::_exit(if supported { 0 } else { 1 }) };
         }
     }
     let mut status: libc::c_int = 0;
@@ -2639,7 +2665,14 @@ fn probe_proc_mem_access_parent_to_child() -> bool {
     // The supervisor (parent) reads its child's /proc/<pid>/mem —
     // permitted by Yama ptrace_scope 0 and 1 (descendant ptrace),
     // denied at 2 without caps and at 3 unconditionally.
-    // SAFETY: single-threaded at probe time (called during launch).
+    // SAFETY: the launcher may be a threaded embedder process, so
+    // the fork child may only run async-signal-safe operations until
+    // its exit. This child performs only nanosleep and _exit: both
+    // raw syscalls with no locks and no allocation (nanosleep is
+    // absent from the POSIX async-signal-safe list, but it allocates
+    // nothing and touches no userspace state). The allocating work --
+    // building the /proc path and opening the descriptor -- is
+    // parent-side, where allocation is unrestricted.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return false;
@@ -2692,19 +2725,22 @@ fn probe_seccomp_unotify() -> bool {
             }
         }
 
-        match install_unotify_filter(&bpf) {
-            Ok(fd) => {
-                unsafe { libc::close(fd) };
-                // If we got here, USER_NOTIF is supported.
-                // We can't easily test CONTINUE without a second thread,
-                // but the fd creation confirms kernel >= 5.0 and the
-                // SECCOMP_FILTER_FLAG_NEW_LISTENER flag. CONTINUE was
-                // added in 5.5 — checking that the listener FD was
-                // created is a strong signal (5.0 is very rare without 5.5).
-                unsafe { libc::_exit(0) };
-            }
-            Err(_) => unsafe { libc::_exit(1) },
+        // SAFETY: the raw installer allocates nothing; the fork child
+        // of a possibly-threaded launcher must touch only raw syscalls.
+        let mut errno = 0;
+        let fd = install_unotify_filter_raw(&bpf, &mut errno);
+        if fd < 0 {
+            // SAFETY: terminal exit of the probe child.
+            unsafe { libc::_exit(1) };
         }
+        // SAFETY: fd is a valid listener descriptor.
+        unsafe { libc::close(fd) };
+        // If we got here, USER_NOTIF is supported. The fd creation
+        // confirms kernel >= 5.0 and the NEW_LISTENER flag; CONTINUE
+        // was added in 5.5, and 5.0 without 5.5 is very rare, so the
+        // listener existing is a strong support signal.
+        // SAFETY: terminal exit of the probe child.
+        unsafe { libc::_exit(0) };
     }
 
     // Parent: wait for child and check exit code.
