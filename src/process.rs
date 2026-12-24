@@ -2196,6 +2196,182 @@ mod tests {
         }
     }
 
+    // ── Capture lifecycle oracles (macOS) ─────────────────────────
+    //
+    // The drain-test family above feeds the pure drain function a
+    // synthetic channel; these tests drive the real lifecycle
+    // (spawn, publish, shutdown, reap, Drop) because a defect in
+    // any of them keeps the default suite green.
+
+    #[cfg(target_os = "macos")]
+    struct NoopSink;
+
+    #[cfg(target_os = "macos")]
+    impl crate::audit::AuditSink for NoopSink {
+        fn emit(&self, _event: crate::audit::AuditEvent) {}
+    }
+
+    /// shutdown() reaps the stream child: an unreaped kill leaves a
+    /// zombie that counts toward the per-uid process limit, so a
+    /// long-lived embedder trends toward hard launch failures.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_shutdown_reaps_the_stream_child() {
+        let Some(mut capture) = spawn_seatbelt_capture(true, true) else {
+            panic!("capture spawn failed");
+        };
+        capture.publish_pid(1);
+        let stream_pid = capture.stream.id() as libc::pid_t;
+        capture.shutdown();
+        // Reaped by the shutdown: the pid is no longer a child of
+        // this process. An unreaped kill would leave a zombie that
+        // waitpid reports here.
+        let mut status: libc::c_int = 0;
+        let ret = unsafe { libc::waitpid(stream_pid, &mut status, libc::WNOHANG) };
+        assert_eq!(ret, -1, "the stream child must be reaped by shutdown");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    /// Drop of a never-waited Process kills and reaps the capture:
+    /// the stream must not outlive its owner, and must not linger
+    /// as a zombie either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_drop_kills_and_reaps_the_stream_child() {
+        let Some(capture) = spawn_seatbelt_capture(true, true) else {
+            panic!("capture spawn failed");
+        };
+        let stream_pid = capture.stream.id() as libc::pid_t;
+
+        let child = std::process::Command::new("true")
+            .spawn()
+            .expect("failed to spawn true");
+        let process = Process {
+            child: ChildHandle::Managed(child),
+            tmp_dir: crate::env::make_tmp_dir("seatbelt-drop").unwrap(),
+            waited: false,
+            seatbelt_capture: Some(capture),
+            monitor_cancel: None,
+            monitor_handle: None,
+            pty_master: None,
+            audit_ctx: None,
+            final_stats: None,
+        };
+        drop(process);
+        // Killed: the pid no longer exists. A live stream child
+        // would answer kill(pid, 0) with 0.
+        let alive = unsafe { libc::kill(stream_pid, 0) };
+        assert_eq!(alive, -1, "the stream child must be dead after Drop");
+        // Reaped: no zombie remains for the embedder.
+        let mut status: libc::c_int = 0;
+        let ret = unsafe { libc::waitpid(stream_pid, &mut status, libc::WNOHANG) };
+        assert_eq!(ret, -1, "the stream child must be reaped by Drop");
+    }
+
+    /// The drain pays the grace after the reap (measured tail
+    /// latency is under 100ms, the bound is 500ms) and survives a
+    /// reader that already exited: killing the stream mid-run is
+    /// the logd-restart shape, and the drain must warn rather than
+    /// hang or panic.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_drain_pays_the_grace_and_survives_a_dead_reader() {
+        let Some(mut capture) = spawn_seatbelt_capture(true, true) else {
+            panic!("capture spawn failed");
+        };
+        capture.publish_pid(1);
+        // Kill the stream without going through shutdown: the
+        // reader hits EOF and exits before the drain runs.
+        let _ = capture.stream.kill();
+        let _ = capture.stream.wait();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let ctx = crate::audit::AuditContext::new(
+            std::sync::Arc::new(NoopSink),
+            crate::audit::AuditVerbosity::Standard,
+        );
+        let child = std::process::Command::new("true")
+            .spawn()
+            .expect("failed to spawn true");
+        let mut process = Process {
+            child: ChildHandle::Managed(child),
+            tmp_dir: crate::env::make_tmp_dir("seatbelt-grace").unwrap(),
+            waited: false,
+            seatbelt_capture: Some(capture),
+            monitor_cancel: None,
+            monitor_handle: None,
+            pty_master: None,
+            audit_ctx: Some(ctx),
+            final_stats: None,
+        };
+        let start = std::time::Instant::now();
+        process.read_seatbelt_denials(1);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(400),
+            "the drain must pay the grace, took {elapsed:?}"
+        );
+        drop(process);
+    }
+
+    /// A full buffer reports its own incompleteness: the drain
+    /// emits DenialsDropped carrying the count.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_drain_reports_a_full_buffer() {
+        use std::sync::{Arc, Mutex};
+
+        struct VecSink(Mutex<Vec<crate::audit::AuditEvent>>);
+        impl crate::audit::AuditSink for VecSink {
+            fn emit(&self, event: crate::audit::AuditEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let ctx = crate::audit::AuditContext::new(
+            Arc::clone(&vec_sink) as Arc<dyn crate::audit::AuditSink>,
+            crate::audit::AuditVerbosity::Standard,
+        );
+
+        let Some(capture) = spawn_seatbelt_capture(true, true) else {
+            panic!("capture spawn failed");
+        };
+        capture.publish_pid(1);
+        capture
+            .dropped
+            .store(7, std::sync::atomic::Ordering::Release);
+
+        let child = std::process::Command::new("true")
+            .spawn()
+            .expect("failed to spawn true");
+        let mut process = Process {
+            child: ChildHandle::Managed(child),
+            tmp_dir: crate::env::make_tmp_dir("seatbelt-dropped").unwrap(),
+            waited: false,
+            seatbelt_capture: Some(capture),
+            monitor_cancel: None,
+            monitor_handle: None,
+            pty_master: None,
+            audit_ctx: Some(ctx),
+            final_stats: None,
+        };
+        process.read_seatbelt_denials(1);
+        let events = vec_sink.0.lock().unwrap();
+        let dropped: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::DenialsDropped { count, .. } if *count == 7))
+            .collect();
+        assert_eq!(
+            dropped.len(),
+            1,
+            "one DenialsDropped with count 7, got {events:?}"
+        );
+        drop(process);
+    }
+
     #[test]
     fn seatbelt_event_message_unescapes() {
         let line =
