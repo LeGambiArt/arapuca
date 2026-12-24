@@ -271,6 +271,7 @@ arapuca run \
 | `--unix-socket-deny-root PATH` | Add a deny root for the unix socket policy (Linux) |
 | `--allow-unix-socket-connect` | Disable the unix socket connect policy entirely |
 | `--allow-network-listeners` | Allow TCP bind/inbound; on Linux confines listeners to an isolated network namespace. On macOS, Seatbelt cannot reliably confine listeners to loopback, so use only with trusted programs. |
+| `--allow-loopback-endpoint IP:PORT` | Let the payload connect to one local TCP endpoint; repeatable (macOS). A trust grant: the payload can reach whatever listens on that port -- the Seatbelt `localhost` matcher also matches the host's own interface addresses. |
 | `--allow-proxy-env` | Forward HTTP(S)_PROXY/ALL_PROXY/NO_PROXY from the caller's env. A loopback or host-address proxy endpoint is a trust grant: the payload can reach whatever listens there (both platforms carve it out of the baseline loopback deny). |
 | `--seccomp MODE` | Seccomp profile: `strict` (default) or `baseline` |
 | `--audit-files` | Emit file access and process spawn audit events (Linux) |

@@ -164,6 +164,21 @@ preserved.
     general outbound access; outbound policy remains controlled separately.
     Cannot be combined with **--deny-network**.
 
+**-\-allow-loopback-endpoint** *IP:PORT*
+:   Let the sandboxed process connect to one local TCP endpoint. Repeatable;
+    each occurrence grants one port. The address must be 127.0.0.1 or `::1`
+    (bracketed as `[::1]:port`; these are the spellings the Seatbelt `localhost`
+    matcher addresses) with a non-zero port; anything else is a configuration
+    error. In the strict Seatbelt shape these grants are the only outbound
+    TCP allows (unless **--allow-network-listeners** re-opens loopback). In
+    the baseline shape they join the proxy carve-out. The grant widens the
+    sandbox: the Seatbelt `localhost` matcher also matches the host's own
+    interface addresses on current macOS, and there is no network namespace,
+    so the entry lets the payload reach every service listening on that port.
+    Grant a port only when the payload may talk to whatever listens there.
+    Cannot be combined with **--deny-network**. macOS only; on other platforms
+    the flag does nothing (with a warning).
+
 **-\-i-know-its-unsupported**
 :   Accept zero confinement on platforms without an OS-level sandbox
     (anything but Linux, macOS, and Windows). Without this flag

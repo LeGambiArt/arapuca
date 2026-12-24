@@ -185,6 +185,7 @@ fn run_subcommand(args: &[String]) {
     let mut allow_keychain = false;
     let mut mach_lookup_services: Vec<String> = Vec::new();
     let mut allow_network_listeners = false;
+    let mut allowed_loopback_endpoints: Vec<(std::net::IpAddr, u16)> = Vec::new();
     let mut lpac = false;
     let mut i_know_its_unsupported = false;
 
@@ -260,6 +261,11 @@ fn run_subcommand(args: &[String]) {
             eprintln!(
                 "  --allow-network-listeners  allow TCP bind/inbound (macOS Seatbelt cannot \
                  strictly confine listeners to loopback)"
+            );
+            eprintln!(
+                "  --allow-loopback-endpoint IP:PORT  let the payload reach one local \
+                 TCP endpoint; repeatable (macOS only; the grant covers every \
+                 listener on that port)"
             );
             eprintln!("  -t, --tty          allocate a PTY for interactive programs");
             if sep_pos.is_none() && !args.is_empty() {
@@ -554,6 +560,16 @@ fn run_subcommand(args: &[String]) {
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 eprintln!("arapuca run: --allow-network-listeners has no effect on this platform");
             }
+            "--allow-loopback-endpoint" => {
+                let spec = flag_value(flag_args, &mut i, "--allow-loopback-endpoint", false);
+                let (ip, port) = parse_loopback_endpoint(&spec);
+                allowed_loopback_endpoints.push((ip, port));
+                #[cfg(not(target_os = "macos"))]
+                eprintln!(
+                    "arapuca run: --allow-loopback-endpoint has no effect on this \
+                     platform (macOS Seatbelt only)"
+                );
+            }
             "--audit-network" => {
                 audit_network = true;
             }
@@ -644,6 +660,12 @@ fn run_subcommand(args: &[String]) {
     if deny_network && allow_network_listeners {
         eprintln!(
             "arapuca run: --deny-network and --allow-network-listeners are mutually exclusive"
+        );
+        std::process::exit(125);
+    }
+    if deny_network && !allowed_loopback_endpoints.is_empty() {
+        eprintln!(
+            "arapuca run: --deny-network and --allow-loopback-endpoint are mutually exclusive"
         );
         std::process::exit(125);
     }
@@ -766,6 +788,7 @@ fn run_subcommand(args: &[String]) {
         allow_keychain,
         mach_lookup_services,
         allow_network_listeners,
+        allowed_loopback_endpoints,
         allow_unsupported_platform: i_know_its_unsupported,
         ..Default::default()
     };
@@ -1423,6 +1446,72 @@ fn parse_allow_host(spec: &str) -> (String, u16) {
     };
 
     (host, port)
+}
+
+/// Parse an `--allow-loopback-endpoint` value: `IP:PORT`, or
+/// `[IPv6]:PORT` for IPv6 (bare IPv6 literals are ambiguous with
+/// the port separator, so brackets are required). The address must
+/// be 127.0.0.1 or ::1 — the spellings the Seatbelt localhost
+/// matcher can address; this rule mirrors the library's
+/// `validate_loopback_endpoint` and must not drift from it — and the
+/// port non-zero. The flag is the caller's trust grant, so anything
+/// else is a configuration error, not a narrowed grant.
+fn parse_loopback_endpoint(spec: &str) -> (std::net::IpAddr, u16) {
+    let (ip_str, port_str) = if let Some(rest) = spec.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ip, port)) if port.starts_with(':') && port.len() > 1 => (ip, &port[1..]),
+            _ => {
+                eprintln!(
+                    "arapuca run: invalid --allow-loopback-endpoint: {spec} \
+                     (expected [IPv6]:port)"
+                );
+                std::process::exit(125);
+            }
+        }
+    } else {
+        if spec.matches(':').count() > 1 {
+            eprintln!(
+                "arapuca run: invalid --allow-loopback-endpoint: {spec} \
+                 (bare IPv6 is ambiguous with the port; use [IPv6]:port)"
+            );
+            std::process::exit(125);
+        }
+        match spec.rsplit_once(':') {
+            Some((ip, port)) if !ip.is_empty() && !port.is_empty() => (ip, port),
+            _ => {
+                eprintln!(
+                    "arapuca run: invalid --allow-loopback-endpoint: {spec} \
+                     (expected IP:port; use [::1]:port for IPv6)"
+                );
+                std::process::exit(125);
+            }
+        }
+    };
+    let ip: std::net::IpAddr = match ip_str.parse() {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("arapuca run: invalid IP in --allow-loopback-endpoint: {ip_str} ({e})");
+            std::process::exit(125);
+        }
+    };
+    if ip != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        && ip != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+    {
+        eprintln!(
+            "arapuca run: --allow-loopback-endpoint address {ip} must be \
+             127.0.0.1 or ::1 (the localhost matcher cannot address other \
+             spellings)"
+        );
+        std::process::exit(125);
+    }
+    let port: u16 = match port_str.parse() {
+        Ok(p) if p != 0 => p,
+        _ => {
+            eprintln!("arapuca run: --allow-loopback-endpoint port must be 1-65535: {port_str}");
+            std::process::exit(125);
+        }
+    };
+    (ip, port)
 }
 
 #[cfg(target_os = "linux")]
