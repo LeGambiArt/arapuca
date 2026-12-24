@@ -7,6 +7,7 @@
 mod linux {
     use std::io::{self, Read as _, Write as _};
     use std::net::{Shutdown, TcpStream};
+    use std::os::fd::AsRawFd as _;
     use std::process::Command;
     use std::time::Duration;
 
@@ -53,6 +54,17 @@ mod linux {
 
     fn in_netns() -> bool {
         std::env::var("ARAPUCA_TEST_IN_NETNS").is_ok()
+    }
+
+    /// Open the arapuca binary as the internal-role exec target for
+    /// direct fork_bridge calls: production callers pass /proc/self/exe
+    /// (the wrapper image); tests cannot exec the test binary (it has no
+    /// role dispatch), so they exec the real CLI and exercise the same
+    /// dispatch the wrapper path uses.
+    fn role_exec_fd() -> (std::fs::File, String) {
+        let path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_arapuca"));
+        let file = std::fs::File::open(&path).unwrap();
+        (file, path.to_string_lossy().into_owned())
     }
 
     fn build_dns_query(domain: &str, qtype: u16) -> Vec<u8> {
@@ -141,7 +153,9 @@ mod linux {
 
         let _echo = spawn_uds_echo(&uds_path);
 
-        let port = arapuca::bridge::fork_bridge(0, Some(&uds_path), None, false).unwrap();
+        let (exec, argv0) = role_exec_fd();
+        let port = arapuca::bridge::fork_bridge(0, Some(&uds_path), None, exec.as_raw_fd(), &argv0)
+            .unwrap();
         assert!(port > 0, "fork_bridge should return a valid port");
 
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -188,7 +202,14 @@ mod linux {
         if child_pid == 0 {
             // Child: call fork_bridge, report port, then sleep.
             unsafe { libc::close(pipe_read) };
-            let port = match arapuca::bridge::fork_bridge(0, Some(&uds_for_child), None, false) {
+            let (exec, argv0) = role_exec_fd();
+            let port = match arapuca::bridge::fork_bridge(
+                0,
+                Some(&uds_for_child),
+                None,
+                exec.as_raw_fd(),
+                &argv0,
+            ) {
                 Ok(p) => p,
                 Err(_) => unsafe { libc::_exit(2) },
             };
@@ -265,7 +286,10 @@ mod linux {
         let pipe_read = pipe_fds[0];
         let pipe_write = pipe_fds[1];
 
-        let port = arapuca::bridge::fork_bridge(0, None, Some(pipe_write), false).unwrap();
+        let (exec, argv0) = role_exec_fd();
+        let port =
+            arapuca::bridge::fork_bridge(0, None, Some(pipe_write), exec.as_raw_fd(), &argv0)
+                .unwrap();
         assert_eq!(port, 0, "DNS-only mode should return port 0");
 
         unsafe { libc::close(pipe_write) };
@@ -335,8 +359,15 @@ mod linux {
         let pipe_read = pipe_fds[0];
         let pipe_write = pipe_fds[1];
 
-        let port =
-            arapuca::bridge::fork_bridge(0, Some(&uds_path), Some(pipe_write), false).unwrap();
+        let (exec, argv0) = role_exec_fd();
+        let port = arapuca::bridge::fork_bridge(
+            0,
+            Some(&uds_path),
+            Some(pipe_write),
+            exec.as_raw_fd(),
+            &argv0,
+        )
+        .unwrap();
         assert!(port > 0, "relay mode should return a valid port");
 
         unsafe { libc::close(pipe_write) };

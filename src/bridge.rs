@@ -399,6 +399,24 @@ pub unsafe fn close_fds_except(keep: &[i32]) -> Result<(), SweepGap> {
     Ok(())
 }
 
+/// Fork a bridge child that is immediately exec'd into the
+/// `--internal-bridge` role and never runs relay code in this
+/// process.
+///
+/// `exec_fd` names this process's own executable (the wrapper opens
+/// `/proc/self/exe`; tests open the `arapuca` binary), kept open by
+/// the caller across this call so the fork child can exec
+/// `/proc/self/fd/<exec_fd>`. `argv0` becomes the exec'd image's
+/// argv[0] (cosmetic only -- dispatch keys on argv[1] and argv[2]).
+///
+/// The fork child performs only async-signal-safe work (close,
+/// fcntl, prctl, execve): the parent may be constructor-threaded
+/// under selfexec, and the pre-fork section builds every argv/envp
+/// array the child needs.
+///
+/// The parent-side protocol is unchanged from the pre-exec era:
+/// readiness pipe with a bounded poll, the pre-bound listener handed
+/// across by number, and the bridge port reported on success.
 ///
 /// Returns an error if loopback cannot be brought up, the listener
 /// cannot be bound, fork fails, or the bridge child fails to signal
@@ -407,7 +425,8 @@ pub fn fork_bridge(
     port: u16,
     uds_path: Option<&Path>,
     dns_audit_fd: Option<RawFd>,
-    seccomp_debug: bool,
+    exec_fd: RawFd,
+    argv0: &str,
 ) -> crate::Result<u16> {
     #[cfg(seccomp_supported)]
     {
@@ -457,127 +476,157 @@ pub fn fork_bridge(
     // SAFETY: getpid is always safe.
     let parent_pid = unsafe { libc::getpid() };
 
-    // SAFETY: fork — under selfexec this image re-runs the consumer's
-    // constructors, which may have spawned threads, and the child
-    // below allocates (the keep-set vec, the fd sweep): not
-    // async-signal-safe in a multithreaded parent. Pre-forking the
-    // child's setup is tracked follow-up work.
+    // Readiness budget: the exec adds loader and (under selfexec)
+    // consumer-constructor latency in front of the child's setup.
+    // Default 5s; overridable for slow-consumer images, floored at
+    // 5s so a caller cannot shrink the wedge-detection window to
+    // nothing. A set-but-invalid value falls back to the default:
+    // this is a tuning knob, not a security contract.
+    let readiness_timeout_ms: i32 = std::env::var("ARAPUCA_READINESS_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map(|v| v.max(5000))
+        .unwrap_or(5000);
+
+    // ── Pre-fork construction ─────────────────────────────────
+    // Everything the child's execve consumes is built here, on the
+    // parent side of the fork (see the function doc). The payload
+    // element names the UDS path to relay to, or "-" for DNS-only
+    // mode; the contract descriptors cross the exec by number.
+    let argv_payload = match uds_path {
+        Some(p) => p.to_string_lossy().into_owned(),
+        None => "-".to_string(),
+    };
+    let cstr = |s: &str| -> crate::Result<std::ffi::CString> {
+        std::ffi::CString::new(s).map_err(|_| {
+            crate::Error::Validation(format!("interior NUL byte in bridge argv: {s:?}"))
+        })
+    };
+    // The pre-fork construction below can fail; every one of those
+    // paths releases the readiness pipe before returning, matching
+    // the fork-failure path (the owned listener and udp socket drop
+    // on return by themselves).
+    let close_pipe = |e: crate::Error| -> crate::Error {
+        // SAFETY: both descriptors are open and owned by this scope.
+        unsafe {
+            libc::close(pipe_read);
+            libc::close(pipe_write);
+        }
+        e
+    };
+    let argv: Vec<std::ffi::CString> = vec![
+        cstr(argv0).map_err(close_pipe)?,
+        cstr("--").map_err(close_pipe)?,
+        cstr("--internal-bridge").map_err(close_pipe)?,
+        cstr(&argv_payload).map_err(close_pipe)?,
+    ];
+    let mut inject: Vec<String> = vec![
+        "ARAPUCA_INTERNAL_BRIDGE=1".to_string(),
+        format!("ARAPUCA_INTERNAL_PARENT_PID={parent_pid}"),
+        format!("ARAPUCA_INTERNAL_READY_FD={pipe_write}"),
+    ];
+    if let Some(l) = listener.as_ref() {
+        inject.push(format!("ARAPUCA_INTERNAL_LISTENER_FD={}", l.as_raw_fd()));
+    }
+    if let Some(udp) = dns_udp.as_ref() {
+        inject.push(format!("ARAPUCA_INTERNAL_DNS_UDP_FD={}", udp.as_raw_fd()));
+    }
+    // The audit pipe is a parameter, not an env var the wrapper
+    // happens to carry: inject it so both call shapes (the wrapper,
+    // whose env already names it, and direct library/test callers)
+    // hand the same descriptor number to the role.
+    if let Some(fd) = dns_audit_fd {
+        inject.push(format!("ARAPUCA_DNS_AUDIT_FD={fd}"));
+    }
+    let envp = crate::wrapper::build_exec_envp(
+        &[
+            "ARAPUCA_INTERNAL_BRIDGE",
+            "ARAPUCA_INTERNAL_PARENT_PID",
+            "ARAPUCA_INTERNAL_READY_FD",
+            "ARAPUCA_INTERNAL_LISTENER_FD",
+            "ARAPUCA_INTERNAL_DNS_UDP_FD",
+            "ARAPUCA_DNS_AUDIT_FD",
+        ],
+        &inject,
+    )
+    .map_err(close_pipe)?;
+    let argv_ptrs: Vec<*const libc::c_char> = argv
+        .iter()
+        .map(|a| a.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let envp_ptrs: Vec<*const libc::c_char> = envp
+        .iter()
+        .map(|e| e.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let exec_path = std::ffi::CString::new(format!("/proc/self/fd/{exec_fd}"))
+        .map_err(|_| crate::Error::Validation("interior NUL byte in exec path".into()))
+        .map_err(close_pipe)?;
+
+    // SAFETY: fork -- the child branch below runs only
+    // async-signal-safe operations until its execve.
     let child_pid = unsafe { libc::fork() };
     if child_pid < 0 {
-        return Err(crate::Error::Syscall {
+        let err = close_pipe(crate::Error::Syscall {
             name: "fork",
             source: io::Error::last_os_error(),
         });
+        return Err(err);
     }
 
     if child_pid == 0 {
-        // ── Bridge child ──────────────────────────────────────
-        // All error exits use _exit (child can never return).
+        // ── Bridge child: exec into the internal role ──────
+        // All error exits use _exit (the child never returns).
 
-        // SAFETY: pipe_read is a valid fd from pipe2.
+        // SAFETY: the read end belongs to the parent.
         unsafe { libc::close(pipe_read) };
 
-        // Close all FDs >= 3 except those we need to keep.
+        // Clear CLOEXEC on the contract descriptors: execve of
+        // /proc/self/fd/N succeeds with the flag set, but losing
+        // the readiness write end would make a HEALTHY child look
+        // like a readiness failure (the role writes to a closed
+        // descriptor, the parent sees EOF and kills it). The exec
+        // target fd KEEPS its CLOEXEC: the kernel closes it when
+        // the exec completes, which is the one-hop hygiene the pin
+        // relies on. fcntl failures are not checked here: the role
+        // re-validates every descriptor by role and fails closed
+        // with the variable named.
+        // SAFETY: fcntl on descriptors the parent validated.
         unsafe {
-            let mut keep_vec = vec![pipe_write];
-            if let Some(ref l) = listener {
-                keep_vec.push(l.as_raw_fd());
+            libc::fcntl(pipe_write, libc::F_SETFD, 0);
+            if let Some(l) = listener.as_ref() {
+                libc::fcntl(l.as_raw_fd(), libc::F_SETFD, 0);
             }
-            if let Some(ref udp) = dns_udp {
-                keep_vec.push(udp.as_raw_fd());
+            if let Some(udp) = dns_udp.as_ref() {
+                libc::fcntl(udp.as_raw_fd(), libc::F_SETFD, 0);
             }
             if let Some(fd) = dns_audit_fd {
-                keep_vec.push(fd);
-            }
-            // An incomplete sweep cannot be allowed to continue: the
-            // bridge never execs, so CLOEXEC marks never clear and this is
-            // the only sweep the child gets. Death here surfaces as a
-            // readiness failure in the parent.
-            // SAFETY: fds in keep_vec are valid; inside an unsafe block.
-            if close_fds_except(&keep_vec).is_err() {
-                // Exiting a forked child with no allocated state (inside
-                // the enclosing unsafe block).
-                libc::_exit(1);
+                libc::fcntl(fd, libc::F_SETFD, 0);
             }
         }
 
-        // Set dns_audit_fd to non-blocking to avoid stalling on pipe full.
-        if let Some(fd) = dns_audit_fd {
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-            }
-        }
-
-        // Ignore SIGPIPE so that writing to a broken audit pipe
-        // returns EPIPE instead of killing the bridge process.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-
-        // SAFETY: prctl with PR_SET_PDEATHSIG is a simple setter.
+        // Arm the death signal before the exec: the role re-arms
+        // post-exec and race-checks against the expected parent, so
+        // this covers only the fork-to-exec window.
+        // SAFETY: prctl with scalar arguments.
         if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+            // SAFETY: terminal exit before the exec.
             unsafe { libc::_exit(1) };
         }
 
-        // Race check: if the parent died between fork and prctl.
-        if unsafe { libc::getppid() } != parent_pid {
-            unsafe { libc::_exit(1) };
+        // SAFETY: execve with pre-built argv/envp arrays; does not
+        // return on success.
+        unsafe {
+            libc::execve(exec_path.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
         }
-
-        // Prevents /proc/<pid>/mem access from the agent.
-        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
-            unsafe { libc::_exit(1) };
-        }
-
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } != 0 {
-            unsafe { libc::_exit(1) };
-        }
-
-        // The bridge never execs and needs no capabilities; drop
-        // them so a cap-bearing helper cannot be pivoted through
-        // /proc/<pid>/mem (capabilities bypass dumpability).
-        if let Err(e) = crate::wrapper::drop_capabilities() {
-            child_stderr(&format!("bridge: cap drop: {e}\n"));
-            unsafe { libc::_exit(1) };
-        }
-
-        #[cfg(seccomp_supported)]
-        if let Err(e) = apply_bridge_seccomp(seccomp_debug) {
-            child_stderr(&format!("bridge: seccomp: {e}\n"));
-            unsafe { libc::_exit(1) };
-        }
-        #[cfg(not(seccomp_supported))]
-        child_stderr("bridge: seccomp not available\n");
-
-        // Spawn DNS capture thread if enabled.
-        if let (Some(udp), Some(audit_fd)) = (dns_udp, dns_audit_fd) {
-            std::thread::spawn(move || dns_serve(udp, audit_fd));
-        }
-
-        match (listener, uds_path) {
-            (Some(l), Some(p)) => {
-                if let Err(e) = listen_and_relay(l, p, pipe_write) {
-                    child_stderr(&format!("bridge: relay: {e}\n"));
-                }
-            }
-            _ => {
-                // DNS-only mode: signal readiness and block. A failed
-                // readiness write must not degrade into an opaque
-                // 5-second parent-side timeout — report and exit so
-                // the parent sees the real cause.
-                let written = unsafe { libc::write(pipe_write, [1u8].as_ptr().cast(), 1) };
-                if written < 0 {
-                    child_stderr("bridge: dns-only readiness write failed\n");
-                    unsafe { libc::_exit(1) };
-                }
-                unsafe { libc::close(pipe_write) };
-                loop {
-                    std::thread::park();
-                }
-            }
-        }
-        unsafe { libc::_exit(0) };
+        // Failure: static message plus stack-buffer errno digits:
+        // no allocation (the child may hold inherited locks).
+        child_stderr("bridge: exec into role failed, errno ");
+        write_errno_digits();
+        child_stderr("\n");
+        // SAFETY: terminal exit.
+        unsafe { libc::_exit(1) };
     }
 
     // ── Parent ────────────────────────────────────────────────
@@ -591,7 +640,7 @@ pub fn fork_bridge(
     // SAFETY: pipe_write is a valid fd from pipe2.
     unsafe { libc::close(pipe_write) };
 
-    // Wait for bridge readiness (5s timeout), retrying on EINTR.
+    // Wait for bridge readiness, retrying on EINTR.
     let mut pfd = libc::pollfd {
         fd: pipe_read,
         events: libc::POLLIN,
@@ -599,7 +648,7 @@ pub fn fork_bridge(
     };
     let poll_ret = loop {
         // SAFETY: pfd is a valid stack-local pollfd, timeout in ms.
-        let ret = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        let ret = unsafe { libc::poll(&mut pfd, 1, readiness_timeout_ms) };
         if ret >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
             break ret;
         }
@@ -607,9 +656,9 @@ pub fn fork_bridge(
 
     if poll_ret == 0 {
         unsafe { libc::kill(child_pid, libc::SIGKILL) };
-        return Err(crate::Error::Process(
-            "bridge: readiness timeout (5s)".into(),
-        ));
+        return Err(crate::Error::Process(format!(
+            "bridge: readiness timeout ({readiness_timeout_ms}ms)"
+        )));
     }
     if poll_ret < 0 {
         let err = io::Error::last_os_error();
@@ -644,6 +693,28 @@ pub fn fork_bridge(
 /// Write to stderr from the bridge child (raw libc, async-signal-safe).
 fn child_stderr(msg: &str) {
     let _ = unsafe { libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len()) };
+}
+
+/// Render the current errno as decimal digits to stderr via raw
+/// `write(2)`: allocation-free, for fork children that may still hold
+/// inherited locks from a threaded parent.
+fn write_errno_digits() {
+    let mut digits = [0u8; 12];
+    let mut errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if errno < 0 {
+        errno = 0;
+    }
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (errno % 10) as u8;
+        errno /= 10;
+        if errno == 0 || i == 0 {
+            break;
+        }
+    }
+    // SAFETY: raw write of a stack buffer to stderr.
+    let _ = unsafe { libc::write(2, digits[i..].as_ptr().cast(), digits.len() - i) };
 }
 
 #[cfg(seccomp_supported)]
@@ -2405,6 +2476,39 @@ fn run_internal_bridge_role(payload: &[String]) -> ! {
     // (capabilities bypass dumpability).
     if let Err(e) = crate::wrapper::drop_capabilities() {
         fail(format!("cap drop: {e}"));
+    }
+
+    // Landlock: the wrapper forks the bridge BEFORE applying its own
+    // ruleset (the exec would fail under the target's rules, which
+    // grant execute only on the target's paths), so the role confines
+    // itself. Deny-all: every descriptor the relay uses was pre-bound
+    // by the parent, so it needs no filesystem access at all. The
+    // scopes restore what the inherited ruleset used to provide:
+    // signal scoping blocks kill/tgkill against same-uid processes
+    // outside this domain, abstract-socket scoping closes the abstract
+    // UDS namespace. Both are requested only on kernels whose ABI
+    // carries them; older kernels skip loudly, exactly like the
+    // wrapper's own apply.
+    {
+        let scope_signals = crate::landlock::signal_scope_supported();
+        let scope_abstract = crate::landlock::abi_version() >= 6;
+        if !scope_signals || !scope_abstract {
+            child_stderr("bridge role: landlock scopes partially unavailable\n");
+        }
+        let bridge_profile = crate::Profile {
+            deny_unix_sockets: scope_abstract,
+            ..Default::default()
+        };
+        match crate::landlock::apply(&bridge_profile, None, scope_signals) {
+            Err(e) => fail(format!("landlock: {e}")),
+            Ok(crate::landlock::RulesetStatus::PartiallyEnforced) => {
+                // Weaker than intended (old kernel ABI) but still
+                // confining; say so instead of reading as fully
+                // enforced.
+                child_stderr("bridge role: landlock partially enforced\n");
+            }
+            Ok(_) => {}
+        }
     }
 
     let seccomp_debug = std::env::var("ARAPUCA_SECCOMP_DEBUG").as_deref() == Ok("1");

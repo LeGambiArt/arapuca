@@ -5,6 +5,8 @@
 //! duplication between the two paths.
 
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 /// Exact standalone-wrapper enforcement contract, independent of serde.
@@ -236,6 +238,39 @@ fn sock_type(fd: i32) -> Option<libc::c_int> {
         )
     };
     if ret == 0 { Some(ty) } else { None }
+}
+
+/// Build an `execve` envp for an internal-role child from the current
+/// environment plus injected entries.
+///
+/// Replacement, never append: the `strip` keys are dropped first and
+/// the injected entries follow, because env readers resolve the FIRST
+/// entry of a duplicated key -- appending would leave an inherited
+/// value shadowing the injection. Byte-preserving (no UTF-8
+/// assumption, no lossy mangling -- the execve ABI transports bytes);
+/// an interior NUL fails closed.
+#[cfg(target_os = "linux")]
+pub(crate) fn build_exec_envp(strip: &[&str], inject: &[String]) -> crate::Result<Vec<CString>> {
+    let mut envp: Vec<CString> = std::env::vars_os()
+        .filter(|(k, _)| {
+            let k = k.as_encoded_bytes();
+            !strip.iter().any(|s| k == s.as_bytes())
+        })
+        .map(|(k, v)| {
+            let mut kv = k.into_encoded_bytes();
+            kv.push(b'=');
+            kv.extend_from_slice(&v.into_encoded_bytes());
+            CString::new(kv).map_err(|_| {
+                crate::Error::Validation("interior NUL byte in an environment entry".into())
+            })
+        })
+        .collect::<crate::Result<_>>()?;
+    for entry in inject {
+        envp.push(CString::new(entry.as_str()).map_err(|_| {
+            crate::Error::Validation(format!("interior NUL byte in injected entry: {entry}"))
+        })?);
+    }
+    Ok(envp)
 }
 
 /// The value-level half of [`env_fd`]: validate a raw variable value
@@ -813,8 +848,6 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
             ..Default::default()
         };
 
-        let seccomp_debug = std::env::var("ARAPUCA_SECCOMP_DEBUG").as_deref() == Ok("1");
-
         // Bind-mount resolv.conf when DNS capture is active (before
         // Landlock, since we need to write a temp file).
         if std::env::var("ARAPUCA_DNS_AUDIT_FD").is_ok() {
@@ -899,47 +932,15 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
             }
         };
 
-        let target = std::path::Path::new(&cmd);
-        // Derived and ABI-gated launcher-side; the env var carries
-        // the effective bool.
-        let scope_signals = std::env::var("ARAPUCA_SCOPE_SIGNALS").as_deref() == Ok("1");
-        match crate::landlock::apply(&profile, Some(target), scope_signals) {
-            Err(e) => {
-                audit_layer(audit_fd, "Landlock", false, Some(&e.to_string()));
-                write_stderr(&format!("arapuca: landlock: {e}\n"));
-                exit_now(1);
-            }
-            Ok(crate::landlock::RulesetStatus::FullyEnforced) => {
-                audit_layer(audit_fd, "Landlock", true, None);
-            }
-            Ok(_) => {
-                // Partial enforcement is weaker than the profile asked
-                // for (old kernel ABI): record it as degraded so audit
-                // consumers cannot read a partially applied ruleset as
-                // fully enforced.
-                audit_layer_status(
-                    audit_fd,
-                    "Landlock",
-                    "degraded",
-                    Some("partially enforced (kernel ABI below requested rights)"),
-                );
-            }
-        }
-
-        // A fresh network namespace starts with loopback down. Bring it up
-        // before seccomp so the explicitly enabled listener capability is
-        // usable without exposing the host network interfaces.
-        if std::env::var("ARAPUCA_ALLOW_NETWORK_LISTENERS").as_deref() == Ok("1") {
-            if let Err(e) = crate::bridge::loopback_up() {
-                audit_layer(audit_fd, "Loopback", false, Some(&e.to_string()));
-                write_stderr(&format!("arapuca: loopback: {e}\n"));
-                exit_now(1);
-            }
-            audit_layer(audit_fd, "Loopback", true, None);
-        }
-
-        // Bridge: fork a TCP-to-UDS relay before seccomp is applied.
-        // Activated when ARAPUCA_PROXY_BRIDGE=<port>:<uds_path> is set.
+        // Bridge: fork a TCP-to-UDS relay, exec'ing it into the
+        // --internal-bridge role. This runs BEFORE Landlock is applied:
+        // the exec'd image could not resolve under the target's ruleset
+        // (it grants execute only on the target's paths), so the child
+        // applies its own deny-all ruleset in the role instead of
+        // inheriting this one. The exec target is this running image;
+        // /proc/self/exe cannot be swapped for another inode, so no
+        // pinning walk is needed. Activated when
+        // ARAPUCA_PROXY_BRIDGE=<port>:<uds_path> is set.
         match crate::bridge::parse_bridge_env() {
             Ok(Some((port, uds_path))) => {
                 let dns_audit_fd =
@@ -947,11 +948,20 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                         write_stderr(&format!("arapuca: {e}\n"));
                         exit_now(1);
                     });
+                let bridge_exec = std::fs::File::open("/proc/self/exe").unwrap_or_else(|e| {
+                    audit_layer(audit_fd, "ProxyBridge", false, Some(&e.to_string()));
+                    write_stderr(&format!("arapuca: bridge: open /proc/self/exe: {e}\n"));
+                    exit_now(1);
+                });
+                // bridge_exec stays in scope for the whole arm, so the
+                // descriptor is open across the fork and the child can
+                // exec /proc/self/fd/<fd>.
                 let bridge_port = match crate::bridge::fork_bridge(
                     port,
                     Some(&uds_path),
                     dns_audit_fd,
-                    seccomp_debug,
+                    bridge_exec.as_raw_fd(),
+                    args.first().map(String::as_str).unwrap_or("arapuca"),
                 ) {
                     Ok(p) => p,
                     Err(e) => {
@@ -994,7 +1004,18 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                         exit_now(1);
                     });
                 if let Some(dns_fd) = dns_audit_fd {
-                    match crate::bridge::fork_bridge(0, None, Some(dns_fd), seccomp_debug) {
+                    let bridge_exec = std::fs::File::open("/proc/self/exe").unwrap_or_else(|e| {
+                        audit_layer(audit_fd, "DnsCapture", false, Some(&e.to_string()));
+                        write_stderr(&format!("arapuca: dns bridge: open /proc/self/exe: {e}\n"));
+                        exit_now(1);
+                    });
+                    match crate::bridge::fork_bridge(
+                        0,
+                        None,
+                        Some(dns_fd),
+                        bridge_exec.as_raw_fd(),
+                        args.first().map(String::as_str).unwrap_or("arapuca"),
+                    ) {
                         Ok(_) => {
                             audit_layer(audit_fd, "DnsCapture", true, None);
                         }
@@ -1010,6 +1031,44 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                 write_stderr(&format!("arapuca: bridge: {e}\n"));
                 exit_now(1);
             }
+        }
+        let target = std::path::Path::new(&cmd);
+        // Derived and ABI-gated launcher-side; the env var carries
+        // the effective bool.
+        let scope_signals = std::env::var("ARAPUCA_SCOPE_SIGNALS").as_deref() == Ok("1");
+        match crate::landlock::apply(&profile, Some(target), scope_signals) {
+            Err(e) => {
+                audit_layer(audit_fd, "Landlock", false, Some(&e.to_string()));
+                write_stderr(&format!("arapuca: landlock: {e}\n"));
+                exit_now(1);
+            }
+            Ok(crate::landlock::RulesetStatus::FullyEnforced) => {
+                audit_layer(audit_fd, "Landlock", true, None);
+            }
+            Ok(_) => {
+                // Partial enforcement is weaker than the profile asked
+                // for (old kernel ABI): record it as degraded so audit
+                // consumers cannot read a partially applied ruleset as
+                // fully enforced.
+                audit_layer_status(
+                    audit_fd,
+                    "Landlock",
+                    "degraded",
+                    Some("partially enforced (kernel ABI below requested rights)"),
+                );
+            }
+        }
+
+        // A fresh network namespace starts with loopback down. Bring it up
+        // before seccomp so the explicitly enabled listener capability is
+        // usable without exposing the host network interfaces.
+        if std::env::var("ARAPUCA_ALLOW_NETWORK_LISTENERS").as_deref() == Ok("1") {
+            if let Err(e) = crate::bridge::loopback_up() {
+                audit_layer(audit_fd, "Loopback", false, Some(&e.to_string()));
+                write_stderr(&format!("arapuca: loopback: {e}\n"));
+                exit_now(1);
+            }
+            audit_layer(audit_fd, "Loopback", true, None);
         }
 
         // PID namespace: unshare + fork between bridge and seccomp.
