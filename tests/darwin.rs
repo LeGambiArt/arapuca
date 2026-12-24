@@ -867,6 +867,37 @@ fn arapuca_bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_arapuca"))
 }
 
+/// The host's first non-loopback IPv4 address, from getifaddrs —
+/// needs no route and no DNS, so the matcher pin below cannot
+/// silently skip on an offline machine.
+fn host_interface_ipv4() -> Option<std::net::Ipv4Addr> {
+    use std::net::Ipv4Addr;
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return None;
+        }
+        let mut cur = ifap;
+        let mut found = None;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null()
+                && found.is_none()
+                && (*ifa.ifa_addr).sa_family == libc::AF_INET as libc::sa_family_t
+            {
+                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ip.is_loopback() && ip != Ipv4Addr::UNSPECIFIED {
+                    found = Some(ip);
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+        found
+    }
+}
+
 /// The baseline network shape must not let a sandboxed payload reach
 /// loopback services. On macOS there is no network namespace: loopback
 /// inside the sandbox IS the host's loopback, so an allowed connection
@@ -966,6 +997,109 @@ fn baseline_network_proxy_env_carve_out() {
          the caller's explicit trust grant); stdout: {} stderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// Consumer-named loopback endpoints are the strict shape's only
+/// outbound TCP allow. The caller names the exact port the payload
+/// must reach; that connect succeeds while every other loopback port
+/// stays denied — on macOS there is no network namespace, so
+/// loopback inside the sandbox IS the host's loopback and an
+/// unscoped allow would expose every local service.
+#[test]
+fn strict_loopback_endpoint_grant_scopes_to_the_named_port() {
+    let allowed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the allowed listener");
+    let allowed_port = allowed.local_addr().unwrap().port();
+    let denied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the denied listener");
+    let denied_port = denied.local_addr().unwrap().port();
+    assert_ne!(allowed_port, denied_port);
+
+    let run_nc = |task: &str, port: u16| {
+        let mut cfg = base_config(task);
+        cfg.profile.allowed_loopback_endpoints = vec![("127.0.0.1".parse().unwrap(), allowed_port)];
+        let sb = new().unwrap();
+        let mut proc = sb
+            .launch(
+                &cfg,
+                "/usr/bin/nc",
+                &["-vz", "127.0.0.1", &port.to_string()],
+            )
+            .expect("launch sandboxed nc");
+        let status = proc.wait().expect("wait for nc");
+        proc.cleanup();
+        status
+    };
+
+    let status = run_nc("darwin-loopback-allow", allowed_port);
+    assert!(
+        status.success(),
+        "the named loopback endpoint must be reachable; status: {status:?}"
+    );
+
+    let status = run_nc("darwin-loopback-deny", denied_port);
+    assert!(
+        !status.success(),
+        "a different loopback port must stay denied; status: {status:?}"
+    );
+}
+
+/// PINNED MATCHER BEHAVIOR: on current macOS the Seatbelt "localhost"
+/// matcher also matches the host's own interface addresses, so the
+/// strict-shape endpoint grant lets the payload connect to the
+/// granted port on the host's LAN address — not just loopback ones.
+/// This is the trust-model caveat documented on
+/// `allowed_loopback_endpoints`, pinned here so a future macOS
+/// matcher change cannot silently widen or narrow the grant surface.
+#[test]
+fn strict_loopback_endpoint_grant_matches_host_interface_addresses() {
+    let host_ip = host_interface_ipv4().unwrap_or_else(|| {
+        panic!(
+            "no non-loopback IPv4 interface address on this host; \
+             cannot pin the localhost matcher's host-address coverage"
+        )
+    });
+
+    let allowed =
+        std::net::TcpListener::bind((host_ip, 0)).expect("bind the allowed host listener");
+    let allowed_port = allowed.local_addr().unwrap().port();
+    let denied = std::net::TcpListener::bind((host_ip, 0)).expect("bind the denied host listener");
+    let denied_port = denied.local_addr().unwrap().port();
+    assert_ne!(allowed_port, denied_port);
+
+    let run_nc = |task: &str, port: u16| {
+        let mut cfg = base_config(task);
+        cfg.profile.allowed_loopback_endpoints = vec![("127.0.0.1".parse().unwrap(), allowed_port)];
+        let sb = new().unwrap();
+        let mut proc = sb
+            .launch(
+                &cfg,
+                "/usr/bin/nc",
+                &["-vz", &host_ip.to_string(), &port.to_string()],
+            )
+            .expect("launch sandboxed nc");
+        let status = proc.wait().expect("wait for nc");
+        proc.cleanup();
+        status
+    };
+
+    // Current macOS: the localhost matcher matches the host's own
+    // addresses, so the granted port IS reachable via the host
+    // address. If this assertion ever fails the matcher narrowed —
+    // revisit the trust-model docs, not just this test.
+    let status = run_nc("darwin-loopback-host-allow", allowed_port);
+    assert!(
+        status.success(),
+        "PINNED: the granted port must be reachable via the host's own \
+         address (the localhost matcher covers it on current macOS); \
+         status: {status:?}"
+    );
+
+    // The pin is not a blanket allow: an ungranted port on the same
+    // host address stays denied.
+    let status = run_nc("darwin-loopback-host-deny", denied_port);
+    assert!(
+        !status.success(),
+        "an ungranted port must stay denied on the host address; status: {status:?}"
     );
 }
 

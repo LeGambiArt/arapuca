@@ -212,6 +212,7 @@ impl Sandbox for Darwin {
     fn launch(&self, cfg: &Config, cmd: &str, args: &[&str]) -> crate::Result<Process> {
         cfg.profile.validate_unix_socket_policy()?;
         cfg.profile.validate_mach_lookup_services()?;
+        cfg.profile.validate_allowed_loopback_endpoints()?;
         // Validate task ID and work directory.
         crate::sanitize_task_id(&cfg.task_id)?;
         crate::validate_work_dir(
@@ -512,6 +513,13 @@ impl Sandbox for Darwin {
             Vec::new()
         };
 
+        // Consumer-named loopback endpoints are passed through in both
+        // shapes: the strict branch of the profile generator turns them
+        // into its only TCP allows (proxy mode included), and the
+        // baseline branch carves them out of the loopback deny like
+        // the env-derived proxy endpoints above.
+        let allowed_loopback_endpoints = cfg.profile.allowed_loopback_endpoints.clone();
+
         let profile_data = darwin_profile::ProfileData {
             read_paths,
             write_paths,
@@ -524,6 +532,7 @@ impl Sandbox for Darwin {
             mach_lookup_services: cfg.profile.mach_lookup_services.clone(),
             allow_network_listeners: cfg.profile.allow_network_listeners,
             proxy_endpoints,
+            allowed_loopback_endpoints,
             tty: cfg.tty,
         };
 

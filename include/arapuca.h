@@ -850,6 +850,33 @@ void arapuca_profile_add_mach_lookup_service(struct arapuca_ArapucaProfile *prof
                                              const char *service);
 
 /**
+ * Add a loopback TCP endpoint the sandboxed process may connect to
+ * (macOS only; on other platforms the entry is inert).
+ *
+ * The caller names the exact `(ip, port)` the payload must reach —
+ * the trust grant is the caller's, and it covers every service
+ * listening on that port (see the `allowed_loopback_endpoints`
+ * field docs). `ip` must be 127.0.0.1 or ::1 — the spellings the
+ * Seatbelt localhost matcher can address — and `port` must be
+ * non-zero; other values are rejected here, at configuration time,
+ * so a mis-set profile fails before the target is spawned.
+ *
+ * Returns 0 on success, -1 on error (last error via
+ * `arapuca_last_error`).
+ *
+ * # Safety
+ * `profile` must be a valid pointer; `ip` must be a valid
+ * NUL-terminated C string.
+ *
+ * Unlike the void `add_*` setters, this one validates eagerly and
+ * reports: the arguments have a fixed shape that is cheap to check
+ * here, so a bad entry fails now instead of at launch.
+ */
+int32_t arapuca_profile_add_loopback_endpoint(struct arapuca_ArapucaProfile *profile,
+                                              const char *ip,
+                                              uint16_t port);
+
+/**
  * Apply sandbox restrictions to the current process. Fail-closed.
  * Returns 0 on success, -1 on error.
  *
