@@ -1103,6 +1103,181 @@ fn strict_loopback_endpoint_grant_matches_host_interface_addresses() {
     );
 }
 
+/// The --allow-loopback-endpoint CLI flag round-trips into the strict
+/// profile: the named port is reachable over both IPv4 and the
+/// bracketed IPv6 spelling, and anything that is not a loopback IP
+/// with a non-zero port is a configuration error — the launch must
+/// not proceed on a mistyped grant.
+#[test]
+fn cli_allow_loopback_endpoint_grants_the_named_port() {
+    let run = |endpoints: &[&str], target: &str, port: u16| {
+        let mut cmd = std::process::Command::new(arapuca_bin_path());
+        cmd.arg("run");
+        for endpoint in endpoints {
+            cmd.arg("--allow-loopback-endpoint").arg(endpoint);
+        }
+        cmd.arg("--")
+            .arg("/usr/bin/nc")
+            .args(["-vz", target, &port.to_string()]);
+        cmd.output().expect("spawn arapuca run")
+    };
+
+    let v4 = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind v4 listener");
+    let v4_port = v4.local_addr().unwrap().port();
+    let output = run(&[&format!("127.0.0.1:{v4_port}")], "127.0.0.1", v4_port);
+    assert!(
+        output.status.success(),
+        "the flagged v4 endpoint must be reachable; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let v6 = std::net::TcpListener::bind(("::1", 0)).expect("bind v6 listener");
+    let v6_port = v6.local_addr().unwrap().port();
+    let output = run(&[&format!("[::1]:{v6_port}")], "::1", v6_port);
+    assert!(
+        output.status.success(),
+        "the flagged v6 endpoint must be reachable; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    // The flag is repeatable: two occurrences grant two ports in one
+    // run, and both are reachable.
+    let output = run(
+        &[&format!("127.0.0.1:{v4_port}"), &format!("[::1]:{v6_port}")],
+        "127.0.0.1",
+        v4_port,
+    );
+    assert!(
+        output.status.success(),
+        "the first of two granted ports must be reachable; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let output = run(
+        &[&format!("127.0.0.1:{v4_port}"), &format!("[::1]:{v6_port}")],
+        "::1",
+        v6_port,
+    );
+    assert!(
+        output.status.success(),
+        "the second of two granted ports must be reachable; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    // Bad values — and the --deny-network combination — are
+    // configuration errors: exit 125, and the target is never
+    // spawned. The marker target proves the spawn side, not just
+    // the exit code.
+    const SPAWN_MARKER: &str = "cli-oracle-spawned";
+    let marker_target = format!("echo {SPAWN_MARKER}");
+    let run_bad = |extra_args: &[&str], endpoint: Option<&str>| {
+        let mut cmd = std::process::Command::new(arapuca_bin_path());
+        cmd.arg("run");
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        if let Some(endpoint) = endpoint {
+            cmd.arg("--allow-loopback-endpoint").arg(endpoint);
+        }
+        cmd.arg("--").arg("/bin/sh").arg("-c").arg(&marker_target);
+        cmd.output().expect("spawn arapuca run")
+    };
+
+    // Positive control: a valid flag value spawns the marker target.
+    let output = run_bad(&[], Some(&format!("127.0.0.1:{v4_port}")));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(SPAWN_MARKER),
+        "the marker mechanism must work: stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let bad_values = [
+        "192.168.3.100:8118",
+        "127.255.0.5:8118",
+        "127.0.0.1:0",
+        "127.0.0.1",
+        "not-an-ip:80",
+        "::1:8118",
+        "[::1]:",
+    ];
+    for bad in bad_values {
+        let output = run_bad(&[], Some(bad));
+        assert_eq!(
+            output.status.code(),
+            Some(125),
+            "invalid endpoint {bad:?} must exit 125; stdout: {} stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains(SPAWN_MARKER),
+            "invalid endpoint {bad:?} must not spawn the target",
+        );
+    }
+
+    // --deny-network refuses to compose with an explicit endpoint
+    // grant, like the other network allows.
+    let output = run_bad(&["--deny-network"], Some(&format!("127.0.0.1:{v4_port}")));
+    assert_eq!(
+        output.status.code(),
+        Some(125),
+        "--deny-network + --allow-loopback-endpoint must exit 125; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(SPAWN_MARKER),
+        "--deny-network + --allow-loopback-endpoint must not spawn the target",
+    );
+}
+
+/// In the baseline network shape the flag's entries join the proxy
+/// carve-out of the loopback deny: the granted port is reachable
+/// while every other loopback port stays denied.
+#[test]
+fn cli_allow_loopback_endpoint_baseline_carve_out() {
+    let granted = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind granted listener");
+    let granted_port = granted.local_addr().unwrap().port();
+    let denied = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind denied listener");
+    let denied_port = denied.local_addr().unwrap().port();
+    assert_ne!(granted_port, denied_port);
+
+    let run_nc = |port: u16| {
+        std::process::Command::new(arapuca_bin_path())
+            .args([
+                "run",
+                "--seccomp",
+                "baseline",
+                "--allow-loopback-endpoint",
+                &format!("127.0.0.1:{granted_port}"),
+                "--",
+            ])
+            .arg("/usr/bin/nc")
+            .args(["-vz", "127.0.0.1", &port.to_string()])
+            .output()
+            .expect("spawn arapuca run")
+    };
+
+    let output = run_nc(granted_port);
+    assert!(
+        output.status.success(),
+        "baseline: the granted port must be reachable; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let output = run_nc(denied_port);
+    assert!(
+        !output.status.success(),
+        "baseline: an ungranted loopback port must stay denied; stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 /// The unspecified-address spelling of loopback on macOS: the kernel
 /// maps a connect aimed at 0.0.0.0 to loopback, and Seatbelt's
 /// "localhost" deny covers it — pinned here so a future matcher
