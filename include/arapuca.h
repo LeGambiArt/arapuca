@@ -602,6 +602,59 @@ void arapuca_config_free(struct arapuca_ArapucaConfig *cfg);
 /**
  * Launch a sandboxed subprocess.
  *
+ * # Threading contract
+ *
+ * Safe to call from a multithreaded process (a Go runtime, a tokio
+ * or Java FFI pool). Every child the launch chain creates either
+ * execs a fresh image before doing any non-trivial work: the
+ * supervisor's wrapper fork uses pre-built exec arrays, and the
+ * bridge and connect-proxy children exec into internal roles. The
+ * rest perform only allocation-free raw syscalls before their own
+ * exec or exit.
+ *
+ * The CALLING THREAD must outlive the returned process: the
+ * children carry PR_SET_PDEATHSIG bound to the calling thread, and
+ * the kernel delivers that signal when the forking THREAD exits,
+ * not the process. A launcher thread that retires mid-run (tokio
+ * retires blocking-pool threads after ten seconds idle; Java pools
+ * give no persistence guarantee) silently SIGKILLs the whole
+ * sandbox chain. Call from a long-lived thread or the main thread,
+ * and keep the handle alive.
+ *
+ * Known residuals, all availability-shaped unless stated:
+ *
+ * - Selfexec-shaped launches in a consumer whose ELF constructors
+ *   spawned threads still fork allocating PID-namespace children
+ *   inside the wrapper.
+ * - Microvm builds: the microvm child allocates between its fork
+ *   and the VM start call.
+ * - `allowed_hosts` requires an install of the arapuca binary (or
+ *   selfexec mode); without one the launch is refused.
+ * - The exec'd bridge and connect-proxy children re-run the
+ *   consumer's ELF constructors before the role runner takes over;
+ *   the `ARAPUCA_INTERNAL_*` sentinels are visible to those
+ *   constructors. In the CLI shape that pre-role stretch is loader
+ *   startup only. In the SELFEXEC SHAPE IT IS A CONFINEMENT GAP,
+ *   not a window: constructor-spawned threads are alive when the
+ *   role runner applies its Landlock ruleset and seccomp filter,
+ *   and both bind the CALLING THREAD only (the kernel applies a
+ *   Landlock ruleset to the calling task's credentials; the
+ *   seccomp filter installation here is per-thread too), so those
+ *   threads keep their unrestricted credentials for the lifetime
+ *   of the role process. The readiness budget
+ *   (`ARAPUCA_READINESS_TIMEOUT_MS`, five seconds by default and as
+ *   the floor; the launcher forwards it into the wrapper
+ *   environment) bounds only the parent's wait, and only up to the
+ *   readiness byte: it does not confine anything. Embedders whose
+ *   constructors spawn threads get full role confinement only for
+ *   the role's own threads. Under selfexec the roles also rely on
+ *   the trampoline dispatch running before the consumer's runtime
+ *   starts; a consumer whose constructors break that ordering is
+ *   unsupported.
+ * - A lock the calling process holds at a fork instant does not
+ *   delay the children: they never acquire it, because they never
+ *   allocate between the fork and their exec.
+ *
  * Returns NULL on error (check `arapuca_last_error()`).
  *
  * # Safety
