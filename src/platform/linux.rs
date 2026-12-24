@@ -528,8 +528,28 @@ impl Sandbox for Linux {
         }
 
         let mut connect_proxy_guard = if !cfg.allowed_hosts.is_empty() {
-            let (sock, pid, pidfd) =
-                crate::bridge::fork_connect_proxy(&cfg.allowed_hosts, cfg.profile.seccomp_debug)?;
+            // Fail closed without an exec-able image: the proxy child
+            // re-execs a dispatch-capable binary (the pinned wrapper
+            // here, the consumer executable under selfexec), and
+            // exec'ing the caller's own process would run the
+            // embedder's main instead of the role. On seccomp
+            // architectures the wrapperless launch has already failed
+            // above; this is the non-seccomp-arch refusal, remediable
+            // by installing the arapuca binary or enabling selfexec.
+            let Some(pinned) = pinned_wrapper.as_ref() else {
+                return Err(Error::Process(
+                    "allowed_hosts requires an exec-able wrapper binary for the \
+                     connect proxy; none was resolvable -- install arapuca or \
+                     enable selfexec mode"
+                        .into(),
+                ));
+            };
+            let (sock, pid, pidfd) = crate::bridge::fork_connect_proxy(
+                &cfg.allowed_hosts,
+                cfg.profile.seccomp_debug,
+                pinned.fd(),
+                "arapuca",
+            )?;
             ConnectProxyGuard {
                 pid: Some(pid),
                 pidfd,

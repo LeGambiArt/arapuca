@@ -689,8 +689,30 @@ fn run_subcommand(args: &[String]) {
     #[cfg(target_os = "linux")]
     let (connect_proxy_socket, connect_proxy_pid, mut connect_proxy_pidfd) =
         if !allowed_hosts.is_empty() {
-            let (path, pid, pidfd) = fork_connect_proxy(&allowed_hosts, seccomp_debug);
-            (Some(path), Some(pid), pidfd)
+            // The library entry execs this running binary
+            // (/proc/self/exe) into the --internal-connect-proxy
+            // role; its error paths kill and reap the child and
+            // remove the socket directory, so a failure only needs
+            // the exit code and message.
+            let exec = std::fs::File::open("/proc/self/exe").unwrap_or_else(|e| {
+                eprintln!("arapuca run: proxy: open /proc/self/exe: {e}");
+                std::process::exit(125);
+            });
+            match arapuca::bridge::fork_connect_proxy(
+                &allowed_hosts,
+                seccomp_debug,
+                {
+                    use std::os::fd::AsRawFd as _;
+                    exec.as_raw_fd()
+                },
+                "arapuca",
+            ) {
+                Ok((path, pid, pidfd)) => (Some(path), Some(pid), pidfd),
+                Err(e) => {
+                    eprintln!("arapuca run: proxy: {e}");
+                    std::process::exit(125);
+                }
+            }
         } else {
             (None, None, None)
         };
@@ -1522,277 +1544,6 @@ fn parse_loopback_endpoint(spec: &str) -> (std::net::IpAddr, u16) {
         }
     };
     (ip, port)
-}
-
-#[cfg(target_os = "linux")]
-fn fork_connect_proxy(
-    allowed_hosts: &[arapuca::bridge::AllowedHost],
-    seccomp_debug: bool,
-) -> (PathBuf, i32, Option<std::os::fd::OwnedFd>) {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::net::UnixListener;
-
-    let proxy_dir = tempfile::Builder::new()
-        .prefix("arapuca-connect-proxy-")
-        .tempdir_in(std::env::temp_dir())
-        .unwrap_or_else(|e| {
-            eprintln!("arapuca run: proxy tmpdir: {e}");
-            std::process::exit(125);
-        });
-    let uds_path = proxy_dir.keep().join("connect.sock");
-
-    let listener = UnixListener::bind(&uds_path).unwrap_or_else(|e| {
-        eprintln!("arapuca run: proxy bind {}: {e}", uds_path.display());
-        std::process::exit(125);
-    });
-
-    let mut pipe_fds = [0i32; 2];
-    // SAFETY: pipe2 with valid array and O_CLOEXEC.
-    let ret = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    if ret != 0 {
-        eprintln!(
-            "arapuca run: proxy pipe: {}",
-            std::io::Error::last_os_error()
-        );
-        std::process::exit(125);
-    }
-    let pipe_read = pipe_fds[0];
-    let pipe_write = pipe_fds[1];
-
-    // SAFETY: getpid is always safe.
-    let parent_pid = unsafe { libc::getpid() };
-
-    let hosts = allowed_hosts.to_vec();
-    let listener_fd = listener.as_raw_fd();
-
-    // SAFETY: single-threaded at this point (before sandbox.launch).
-    let child_pid = unsafe { libc::fork() };
-
-    if child_pid < 0 {
-        eprintln!(
-            "arapuca run: proxy fork: {}",
-            std::io::Error::last_os_error()
-        );
-        std::process::exit(125);
-    }
-
-    if child_pid == 0 {
-        // ── CONNECT proxy child ──────────────────────────────
-
-        // SAFETY: pipe_read is a valid fd from pipe2.
-        unsafe { libc::close(pipe_read) };
-
-        // Close all FDs >= 3 except pipe_write and listener_fd. The proxy
-        // never execs, so an incomplete sweep aborts: the parent observes
-        // it through the readiness timeout.
-        // SAFETY: fds are valid.
-        if unsafe { arapuca::bridge::close_fds_except(&[pipe_write, listener_fd]) }.is_err() {
-            // SAFETY: exiting a forked child with no allocated state.
-            unsafe { libc::_exit(1) };
-        }
-
-        // Ignore SIGPIPE so that writing to a broken UDS connection
-        // returns EPIPE instead of killing the proxy process.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-
-        // setsid clears PR_SET_PDEATHSIG, so pdeathsig must be re-set
-        // after. The getppid race check below covers the window between
-        // setsid and prctl. This differs from the bridge fork (which
-        // omits setsid) because the CONNECT proxy is a session leader.
-        // SAFETY: setsid is always safe. Tolerate EPERM (already session leader).
-        let ret = unsafe { libc::setsid() };
-        if ret == -1 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EPERM) {
-                eprintln!("arapuca: connect proxy: setsid: {err}");
-                unsafe { libc::_exit(1) };
-            }
-        }
-
-        // SAFETY: prctl with PR_SET_PDEATHSIG.
-        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
-            unsafe { libc::_exit(1) };
-        }
-
-        // Race check.
-        // SAFETY: getppid is always safe.
-        if unsafe { libc::getppid() } != parent_pid {
-            unsafe { libc::_exit(1) };
-        }
-
-        // SAFETY: prctl with PR_SET_NO_NEW_PRIVS.
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } != 0 {
-            unsafe { libc::_exit(1) };
-        }
-
-        // SAFETY: prctl with PR_SET_DUMPABLE.
-        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
-            unsafe { libc::_exit(1) };
-        }
-
-        // The proxy never execs and needs no capabilities; drop them
-        // so a cap-bearing helper cannot be pivoted through
-        // /proc/<pid>/mem (capabilities bypass dumpability). The
-        // library-side twin in bridge.rs has always done this.
-        if let Err(e) = arapuca::wrapper::drop_capabilities() {
-            eprintln!("arapuca run: proxy cap drop: {e}");
-            unsafe { libc::_exit(1) };
-        }
-
-        // Apply Landlock with minimal NSS paths. The proxy needs to
-        // read resolver config and load NSS modules, but should not
-        // have access to the broader filesystem.
-        #[cfg(target_os = "linux")]
-        {
-            let proxy_read_paths: Vec<std::path::PathBuf> = [
-                "/etc/hosts",
-                "/etc/nsswitch.conf",
-                "/etc/resolv.conf",
-                "/etc/gai.conf",
-                "/etc/ld.so.cache",
-                "/etc/ld.so.conf",
-                "/etc/ld.so.conf.d",
-                "/etc/services",
-                "/etc/ssl",
-                "/etc/pki",
-                "/etc/ca-certificates",
-                "/run/systemd/resolve",
-                "/run/nscd",
-                "/lib",
-                "/lib64",
-                "/usr/lib",
-                "/usr/lib64",
-            ]
-            .iter()
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.exists())
-            .collect();
-
-            if !proxy_read_paths.is_empty() {
-                let proxy_profile = arapuca::Profile {
-                    read_paths: proxy_read_paths,
-                    ..Default::default()
-                };
-                match arapuca::landlock::apply(&proxy_profile, None, false) {
-                    // No signal scoping for the proxy child: it is a
-                    // trusted helper, and scoping it buys nothing.
-                    Err(e) => {
-                        eprintln!("arapuca: connect proxy: landlock: {e}");
-                        unsafe { libc::_exit(1) };
-                    }
-                    Ok(arapuca::landlock::RulesetStatus::PartiallyEnforced) => {
-                        // Weaker than intended (old kernel ABI) but
-                        // still confining; say so instead of reading
-                        // as fully enforced.
-                        eprintln!("arapuca: connect proxy: landlock partially enforced");
-                    }
-                    Ok(_) => {}
-                }
-            } else {
-                eprintln!("arapuca: connect proxy: no system paths found for Landlock");
-                unsafe { libc::_exit(1) };
-            }
-        }
-
-        // Bound glibc's DNS resolver before the first resolution (the
-        // library-side twin in bridge.rs has the full rationale: the
-        // resolver reads RES_OPTIONS once, at the pre-init lookup
-        // directly below).
-        // SAFETY: single-threaded fork child before any thread start.
-        unsafe { std::env::set_var("RES_OPTIONS", "timeout:5 attempts:1") };
-
-        // Pre-initialize NSS before seccomp — forces dlopen of all
-        // NSS modules. Using an unresolvable FQDN traverses the
-        // entire nsswitch hosts chain (files, mymachines, resolve,
-        // dns, etc.). NO_NEW_PRIVS does not affect mprotect — only
-        // seccomp blocks PROT_EXEC, which is why this must happen
-        // before seccomp.
-        use std::net::ToSocketAddrs;
-        let _ = ("_arapuca-nss-init.invalid.", 0u16).to_socket_addrs();
-
-        #[cfg(seccomp_supported)]
-        if let Err(e) = arapuca::bridge::apply_connect_proxy_seccomp(seccomp_debug) {
-            eprintln!("arapuca run: proxy seccomp: {e}");
-            unsafe { libc::_exit(1) };
-        }
-
-        if let Err(e) = arapuca::bridge::connect_proxy_listen(listener, &hosts, pipe_write) {
-            eprintln!("arapuca run: proxy: {e}");
-        }
-        unsafe { libc::_exit(0) };
-    }
-
-    // ── Parent ────────────────────────────────────────────────
-
-    drop(listener);
-    // SAFETY: pipe_write is a valid fd.
-    unsafe { libc::close(pipe_write) };
-
-    // Open pidfd immediately — child PID is guaranteed valid.
-    // SAFETY: pidfd_open with valid pid and flags=0.
-    let pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) } as i32;
-    // A failed pidfd_open must not silently become fd -1: cleanup
-    // treats the pidfd as optional and falls back to kill() plus a
-    // blocking waitpid, so keep the failure visible instead of
-    // storing an invalid descriptor.
-    let proxy_pidfd = if pidfd_raw >= 0 {
-        // SAFETY: pidfd_raw is a freshly opened, owned pidfd.
-        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(pidfd_raw) })
-    } else {
-        eprintln!(
-            "arapuca run: proxy pidfd_open failed: {}",
-            std::io::Error::last_os_error()
-        );
-        None
-    };
-
-    // Wait for readiness (5s timeout).
-    let mut pfd = libc::pollfd {
-        fd: pipe_read,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let poll_ret = loop {
-        // SAFETY: pfd is valid, timeout in ms.
-        let ret = unsafe { libc::poll(&mut pfd, 1, 5000) };
-        if ret >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break ret;
-        }
-    };
-
-    // Helper: kill child + clean temp dir on error, then exit.
-    let fail_proxy = |msg: &str| -> ! {
-        eprintln!("arapuca run: {msg}");
-        // SAFETY: child_pid is valid.
-        unsafe { libc::kill(child_pid, libc::SIGKILL) };
-        let _ = std::fs::remove_dir_all(uds_path.parent().unwrap());
-        std::process::exit(125);
-    };
-
-    if poll_ret == 0 {
-        fail_proxy("proxy readiness timeout (5s)");
-    }
-    if poll_ret < 0 {
-        fail_proxy(&format!("proxy poll: {}", std::io::Error::last_os_error()));
-    }
-
-    let mut buf = [0u8; 1];
-    let n = loop {
-        // SAFETY: pipe_read is valid.
-        let ret =
-            unsafe { libc::read(pipe_read, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if ret >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break ret;
-        }
-    };
-    // SAFETY: done with pipe_read.
-    unsafe { libc::close(pipe_read) };
-
-    if n != 1 {
-        fail_proxy("proxy readiness signal failed");
-    }
-
-    (uds_path, child_pid, proxy_pidfd)
 }
 
 // ─── Image subcommands ─────────────────────────────────────────
