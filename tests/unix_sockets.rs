@@ -410,6 +410,15 @@ unsafe extern "C" fn constructor(
     _env: *const *const libc::c_char,
 ) {
     if argc >= 2 {
+        // Model a consumer whose runtime never disarms SIGPIPE: the
+        // cargo test runner inherits Rust std's SIG_IGN into this
+        // process, and the constructor must run with the same
+        // default disposition a Go consumer presents (a caught or
+        // default handler resets across the launcher's execve; only
+        // SIG_IGN survives, and no real embedder is required to set
+        // it).
+        // SAFETY: signal disposition change on self.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
         let wrapper = unsafe { libc::getenv(c"ARAPUCA_WRAPPER".as_ptr()) };
         if !wrapper.is_null()
             && unsafe { libc::strcmp(wrapper, c"1".as_ptr()) } == 0
@@ -447,6 +456,52 @@ fn selfexec_constructor_enforces_policy() {
     assert!(
         out.status.success(),
         "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("UNIX_DENIED"));
+}
+
+#[test]
+#[cfg(target_env = "gnu")]
+fn selfexec_trampoline_survives_a_broken_audit_pipe() {
+    // The launcher owns the audit pipe's read end and may drop it at
+    // any time. The trampoline's audit-layer writes during setup
+    // must then degrade to dropped events (the writer already
+    // ignores the error return), not kill the image: in constructor
+    // context nothing has disarmed SIGPIPE, so without the
+    // trampoline-level ignore the first write to a readerless pipe
+    // takes down the whole run through the pdeathsig chain.
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: pipe(2) returned two valid descriptors.
+    let writer = unsafe { File::from_raw_fd(fds[1]) };
+    // SAFETY: pipe(2) returned two valid descriptors.
+    drop(unsafe { File::from_raw_fd(fds[0]) }); // The reader is gone before the launch.
+    let fd = writer.as_raw_fd();
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new(&exe);
+    command
+        .args(["--", "/usr/bin/python3", "-c", SOCKET_PROBE])
+        .env("ARAPUCA_WRAPPER", "1")
+        // Direct wrapper invocation: declare that no caller extra_fds cross.
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_DENY_UNIX_SOCKETS", "1")
+        .env("ARAPUCA_ALLOW_EXEC", "1")
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc")
+        .env("ARAPUCA_AUDIT_FD", fd.to_string());
+    let _pin = pin_wrapper(&mut command, &exe);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = command.output().unwrap();
+    assert!(
+        out.status.success(),
+        "run must survive the closed audit reader: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("UNIX_DENIED"));
