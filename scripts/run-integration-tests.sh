@@ -38,6 +38,7 @@ suites=(
     run
     dispatch
     bridge
+    fork_stress
     stdio
     seccomp_debug
 )
