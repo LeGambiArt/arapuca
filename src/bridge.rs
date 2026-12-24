@@ -2499,6 +2499,16 @@ fn run_internal_bridge_role(payload: &[String]) -> ! {
     // UDS namespace. Both are requested only on kernels whose ABI
     // carries them; older kernels skip loudly, exactly like the
     // wrapper's own apply.
+    //
+    // RESIDUAL (kernel limitation): landlock_restrict_self() binds
+    // the ruleset to the CALLING thread only. Under selfexec this
+    // image re-runs the consumer's ELF constructors, and a
+    // constructor-spawned thread is alive here -- it stays OUTSIDE
+    // this ruleset for the bridge's whole lifetime (the seccomp
+    // filter below covers it through TSYNC; Landlock has no
+    // thread-synchronization mechanism, so nothing here can, until
+    // the kernel grows one). Embedders whose constructors spawn
+    // threads accept this residual for the filesystem layer.
     {
         let scope_signals = crate::landlock::signal_scope_supported();
         let scope_abstract = crate::landlock::abi_version() >= 6;
@@ -2667,6 +2677,13 @@ fn run_internal_connect_proxy_role(payload: &[String]) -> ! {
 
     // Apply Landlock with minimal NSS paths. The proxy needs to read
     // resolver config and load NSS modules, but nothing else.
+    //
+    // RESIDUAL (kernel limitation), same as the bridge role:
+    // landlock_restrict_self() binds the ruleset to the calling
+    // thread, and constructor-spawned threads under selfexec stay
+    // outside it for the proxy's lifetime. The seccomp filter covers
+    // them through TSYNC; Landlock has no thread-synchronization
+    // mechanism.
     {
         let proxy_read_paths: Vec<std::path::PathBuf> = [
             "/etc/hosts",
