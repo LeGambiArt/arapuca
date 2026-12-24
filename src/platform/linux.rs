@@ -897,6 +897,21 @@ impl Sandbox for Linux {
         for (k, v) in &env_vars {
             command.env(k, v);
         }
+        // Forward the readiness-budget knob into the wrapper env: the
+        // caller's own ARAPUCA_* variables were filtered out of
+        // env_vars above, so without this the knob could never reach
+        // the fork sites that read it in the wrapper process (the
+        // bridge fork's parent) -- only the connect-proxy fork, whose
+        // parent is the launcher itself, would honor it. The value is
+        // read here, launcher-side, so a caller cannot smuggle any
+        // other ARAPUCA_* variable through this path.
+        if use_wrapper {
+            if let Ok(v) = std::env::var("ARAPUCA_READINESS_TIMEOUT_MS") {
+                if !v.trim().is_empty() {
+                    command.env("ARAPUCA_READINESS_TIMEOUT_MS", v.trim());
+                }
+            }
+        }
         // The wrapper/selfexec reads this to skip the strict SysV
         // IPC block when the launch shape already isolated the IPC
         // namespace (cross-namespace shmat is impossible there, and
