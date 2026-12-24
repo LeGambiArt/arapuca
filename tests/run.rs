@@ -712,6 +712,54 @@ fn allow_host_sets_https_proxy() {
     );
 }
 
+#[test]
+fn bridge_proxy_vars_replace_caller_values() {
+    // The bridge's proxy env must REPLACE a caller-set value, not
+    // append: env readers resolve the first entry of a duplicated
+    // key, so an appended injection would leave the caller's stale
+    // value winning inside the namespace, silently breaking egress
+    // for env-honoring targets.
+    if !netns_available() {
+        eprintln!("skipping: netns not available");
+        return;
+    }
+    let output = Command::new(arapuca_bin())
+        .env("HTTP_PROXY", "http://caller-stale.example:1")
+        .env("http_proxy", "http://caller-stale.example:1")
+        .env("NO_PROXY", "caller.example")
+        .args([
+            "run",
+            "--allow-host",
+            "example.com:443",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo http=${HTTP_PROXY:-unset} no=${NO_PROXY:-unset}",
+        ])
+        .output()
+        .unwrap();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("loopback") || stderr.contains("Operation not permitted") {
+            eprintln!("skipping: netns not functional: {stderr}");
+            return;
+        }
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("http=http://127.0.0.1:"),
+        "the bridge's proxy value must win over the caller's: {stdout}"
+    );
+    assert!(
+        stdout.contains("no=127.0.0.1,localhost,::1"),
+        "the bridge's NO_PROXY must win over the caller's: {stdout}"
+    );
+    assert!(
+        !stdout.contains("caller-stale"),
+        "no caller proxy value may survive: {stdout}"
+    );
+}
+
 // ─── Seccomp profile tests ───────────────────────────────────
 
 #[test]
