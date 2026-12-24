@@ -7,6 +7,27 @@
 //!
 //! The sandbox is a mandatory security boundary — even a fully compromised
 //! subprocess is contained by OS-enforced restrictions.
+//!
+//! # Threading contract for embedders
+//!
+//! [`Sandbox::launch`](crate::platform::Sandbox) (and the FFI
+//! `arapuca_launch`) is safe to call from a multithreaded process:
+//! every fork child in the launch chain either execs a fresh image
+//! before doing non-trivial work (the supervisor's wrapper fork via
+//! pre-built exec arrays; the bridge and connect-proxy children via
+//! internal roles) or performs only allocation-free raw syscalls
+//! before its own exec or exit. The calling thread must outlive the
+//! returned [`Process`](crate::Process): the children's
+//! PR_SET_PDEATHSIG binds to the calling THREAD, so a launcher
+//! thread that retires mid-run takes the whole sandbox chain down
+//! with it. The selfexec shape carries one confinement gap the
+//! embedder must know about: threads spawned by the consumer's ELF
+//! constructors are alive when the exec'd role images apply their
+//! Landlock ruleset and seccomp filter, and both bind the calling
+//! thread only, so those threads stay unrestricted for the role
+//! process's lifetime. The full residual list and the
+//! readiness-budget knob are documented on `arapuca_launch` in the
+//! FFI module.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
