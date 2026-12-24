@@ -1899,6 +1899,18 @@ fn build_connect_proxy_filters(
         allow.insert(nr, vec![]);
     }
 
+    // fgetxattr/fsetxattr: nss-resolve's varlink client negotiates
+    // the protocol with a user.varlink getxattr on its socket at every
+    // resolution, not only at dlopen time. The pre-init lookup hides
+    // this at startup (it runs before the filter), but the first
+    // per-connection resolution after the filter would die with SIGSYS
+    // on hosts whose hosts chain reaches nss-resolve (any
+    // systemd-resolved system with "resolve" in nsswitch.conf). The
+    // set side is the same negotiation on a socket the process owns;
+    // both act only on that descriptor.
+    allow.insert(libc::SYS_fgetxattr, vec![]);
+    allow.insert(libc::SYS_fsetxattr, vec![]);
+
     // prctl: allow VMA naming and thread naming (same as bridge).
     const PR_SET_VMA: u64 = 0x53564d41;
     let prctl_set_vma = SeccompRule::new(vec![

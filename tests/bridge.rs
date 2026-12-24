@@ -420,4 +420,73 @@ mod linux {
             "audit should contain qtype, got: {text}"
         );
     }
+    #[test]
+    fn fork_connect_proxy_enforces_the_allowlist_end_to_end() {
+        // Library-parity oracle for the exec'd connect proxy: the
+        // direct API call (the shape FFI embedders exercise through
+        // launch) must produce a speaking, policy-enforcing proxy.
+        // The CLI path is covered by the run suite; this call shape
+        // had no committed coverage of its own.
+        //
+        // The oracle pins the two distinguishable policy branches:
+        // an allowlist miss answers 403, and an allowlist pass whose
+        // host does not resolve answers 502 -- proving the exec'd
+        // role reached the allowlist check and completed a full NSS
+        // resolution after its Landlock and seccomp setup. A full
+        // relay round-trip cannot be tested on a local network: the
+        // proxy deliberately denies loopback and RFC 1918 targets.
+        let hosts = vec![arapuca::bridge::AllowedHost::new(
+            "allowed-nxdomain.invalid".to_string(),
+            443,
+        )];
+        let (exec, argv0) = role_exec_fd();
+        let (sock, pid, pidfd) =
+            arapuca::bridge::fork_connect_proxy(&hosts, false, exec.as_raw_fd(), &argv0)
+                .expect("fork_connect_proxy");
+
+        // Allowlist miss: 403.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        stream
+            .write_all(b"CONNECT denied-nxdomain.invalid:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let status = read_http_status(&mut stream);
+        assert!(
+            status.starts_with("HTTP/1.1 403"),
+            "allowlist miss must be refused: {status}"
+        );
+
+        // Allowlist pass with an unresolvable host: the request
+        // clears the allowlist and fails at resolution: 502.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        stream
+            .write_all(b"CONNECT allowed-nxdomain.invalid:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let status = read_http_status(&mut stream);
+        assert!(
+            status.starts_with("HTTP/1.1 502"),
+            "allowlist pass must reach DNS resolution: {status}"
+        );
+
+        arapuca::bridge::cleanup_connect_proxy(Some(pid), pidfd, &Some(sock));
+    }
+
+    /// Read the status line of an HTTP response from the proxy (the
+    /// first line, without the trailing CRLF).
+    fn read_http_status(stream: &mut std::os::unix::net::UnixStream) -> String {
+        let mut buf = [0u8; 256];
+        let mut header = Vec::new();
+        loop {
+            let n = stream.read(&mut buf).expect("read proxy response");
+            header.extend_from_slice(&buf[..n]);
+            if header.windows(4).any(|w| w == b"\r\n\r\n") || n == 0 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&header);
+        text.lines()
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_string()
+    }
 }
