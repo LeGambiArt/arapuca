@@ -1392,3 +1392,152 @@ fn selfexec_enable_is_a_linux_only_noop() {
         "wrapper resolution must not switch to current_exe off Linux"
     );
 }
+
+// ── Seatbelt denial audit tests ────────────────────────────────
+
+/// Guard for the denial-audit tests: they depend on live delivery
+/// of sandbox violation records through the unified log, which
+/// needs a machine where `log stream` receives them (macOS 27+
+/// reports them under com.apple.sandbox.reporting; older versions
+/// stream them under com.apple.sandbox). Set
+/// ARAPUCA_TEST_SEATBELT_DENIALS=1 to run them.
+fn seatbelt_denial_tests_enabled() -> bool {
+    std::env::var_os("ARAPUCA_TEST_SEATBELT_DENIALS").is_some_and(|v| v == "1")
+}
+
+fn audit_config(
+    task_id: &str,
+    sink: std::sync::Arc<dyn arapuca::audit::AuditSink>,
+    audit_files: bool,
+) -> Config {
+    let (read_paths, write_paths) = arapuca::env::default_sandbox_paths();
+    Config {
+        profile: Profile {
+            read_paths,
+            write_paths,
+            audit_file_access: audit_files,
+            ..Default::default()
+        },
+        audit_sink: Some(sink),
+        ..base_config(task_id)
+    }
+}
+
+/// A strict launch that reads a denied path emits a FileDenied
+/// audit event carrying the kernel-resolved path.
+///
+/// The launched process itself must be the offender: the violation
+/// record names the offending process, so denials raised by
+/// descendants of the launched process are not reported on current
+/// macOS shapes (record shapes that carry a process-group field
+/// can still match them).
+#[test]
+fn seatbelt_file_denial_audited() {
+    if !seatbelt_denial_tests_enabled() {
+        eprintln!("skipping: ARAPUCA_TEST_SEATBELT_DENIALS=1 not set");
+        return;
+    }
+
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = fs::canonicalize(secret_dir.path())
+        .unwrap()
+        .join("secret.txt");
+    fs::write(&secret_file, "should-not-read").unwrap();
+
+    let vec_sink = std::sync::Arc::new(VecSink(std::sync::Mutex::new(Vec::new())));
+    let sink: std::sync::Arc<dyn arapuca::audit::AuditSink> = std::sync::Arc::clone(&vec_sink) as _;
+    let cfg = audit_config("darwin-deny-audit-file", sink, true);
+
+    let sb = new().unwrap();
+    let mut proc = sb
+        .launch(&cfg, "/bin/cat", &[secret_file.to_str().unwrap()])
+        .unwrap();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+
+    assert!(
+        !status.success(),
+        "reading a denied path must fail: {status:?}"
+    );
+
+    let events = vec_sink.0.lock().unwrap();
+    let denied: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                arapuca::audit::AuditEvent::FileDenied { path, .. }
+                    if path == secret_file.to_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        denied.len(),
+        1,
+        "one FileDenied for the denied path, got {denied:?}"
+    );
+    // The event must precede ProcessExited in the stream.
+    let exited = events
+        .iter()
+        .position(|e| matches!(e, arapuca::audit::AuditEvent::ProcessExited { .. }))
+        .expect("ProcessExited event");
+    let denial_pos = events
+        .iter()
+        .position(|e| matches!(e, arapuca::audit::AuditEvent::FileDenied { .. }))
+        .expect("FileDenied event");
+    assert!(denial_pos < exited, "denial must precede the exit event");
+}
+
+/// A network-denied launch emits a NetworkBlocked audit event from
+/// the Seatbelt violation record.
+#[test]
+fn seatbelt_network_denial_audited() {
+    if !seatbelt_denial_tests_enabled() {
+        eprintln!("skipping: ARAPUCA_TEST_SEATBELT_DENIALS=1 not set");
+        return;
+    }
+
+    let vec_sink = std::sync::Arc::new(VecSink(std::sync::Mutex::new(Vec::new())));
+    let sink: std::sync::Arc<dyn arapuca::audit::AuditSink> = std::sync::Arc::clone(&vec_sink) as _;
+    let cfg = audit_config("darwin-deny-audit-net", sink, false);
+
+    let sb = new().unwrap();
+    // curl is the launched process, so the violation record's pid
+    // is the pid this Process owns.
+    let mut proc = sb
+        .launch(
+            &cfg,
+            "/usr/bin/curl",
+            &["-s", "-m", "2", "-o", "/dev/null", "https://1.1.1.1"],
+        )
+        .unwrap();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+
+    assert_eq!(status.code(), Some(7), "curl must fail to connect");
+
+    let events = vec_sink.0.lock().unwrap();
+    let blocked: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, arapuca::audit::AuditEvent::NetworkBlocked { .. }))
+        .collect();
+    assert!(
+        !blocked.is_empty(),
+        "at least one NetworkBlocked event expected"
+    );
+    // The denial must precede the exit event in the stream.
+    let exited = events
+        .iter()
+        .position(|e| matches!(e, arapuca::audit::AuditEvent::ProcessExited { .. }))
+        .expect("ProcessExited event");
+    let denial_pos = events
+        .iter()
+        .position(|e| matches!(e, arapuca::audit::AuditEvent::NetworkBlocked { .. }))
+        .expect("NetworkBlocked event");
+    assert!(denial_pos < exited, "denial must precede the exit event");
+    if let arapuca::audit::AuditEvent::NetworkBlocked { detail, .. } = &blocked[0] {
+        assert_eq!(detail.as_deref(), Some("seatbelt-deny"));
+    } else {
+        panic!("expected NetworkBlocked");
+    }
+}
