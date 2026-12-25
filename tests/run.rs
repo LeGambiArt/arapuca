@@ -1847,6 +1847,33 @@ fn allow_host_loopback_grant_reaches_the_host_service() {
     );
     server.join().unwrap();
 
+    // The forward-GET shape: what every standard HTTP client sends
+    // for plain http:// URLs through a proxy -- no --proxytunnel, no
+    // special client modes. The proxy forwards the absolute-URI
+    // request and relays the response.
+    let (port2, server3) = spawn_host_listener();
+    let granted2 = format!("127.0.0.1:{port2}");
+    let output = Command::new(arapuca_bin())
+        .args(["run", "--seccomp", "baseline", "--allow-host"])
+        .arg(&granted2)
+        .args(["--"])
+        .args(["curl", "-s", "--max-time", "15"])
+        .arg(format!("http://{granted2}/"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "plain http through the proxy env must just work: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "GRANTED",
+        "the forwarded response body must arrive, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    server3.join().unwrap();
+
     // Negative: the port next to the grant. Same address, no
     // grant -- the proxy's allowlist gate refuses the tunnel.
     // Nothing listens there: bind and drop the listener, so a
