@@ -974,6 +974,69 @@ fn retained_sqpoll_ring_with_hidden_unix_socket_is_rejected() {
     );
 }
 
+#[test]
+fn inherited_io_uring_ring_is_rejected_under_the_default_policy() {
+    // The deny_unix_sockets gate is not what makes an inherited ring
+    // dangerous: a live SQPOLL worker keeps consuming memory-published
+    // queue entries with no syscall, so the blocked io_uring entry
+    // points never engage, and the ring's registered files and buffers
+    // retain launcher-side capabilities outside the descriptor
+    // inventory. Without deny_unix_sockets the default tiers must
+    // refuse the ring too. A payload that legitimately needs io_uring
+    // under Baseline creates its own ring after confinement.
+    // Stable io_uring_params UAPI: ten u32 fields then two 40-byte offsets.
+    let mut params = [0u32; 30];
+    let raw = unsafe { libc::syscall(libc::SYS_io_uring_setup, 2u32, params.as_mut_ptr()) };
+    if raw < 0 {
+        let e = std::io::Error::last_os_error();
+        assert!(
+            matches!(
+                e.raw_os_error(),
+                Some(libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP)
+            ),
+            "{e}"
+        );
+        eprintln!(
+            "skipping: io_uring setup unavailable ({e}); default-policy gate remains unverified"
+        );
+        return;
+    }
+    let ring = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+
+    let dir = tempfile::tempdir().unwrap();
+    let stdout = File::create(dir.path().join("stdout")).unwrap();
+    let stderr = File::create(dir.path().join("stderr")).unwrap();
+    let mut cfg = config();
+    // The DEFAULT policy shape: no deny_unix_sockets, both tiers.
+    cfg.profile.deny_unix_sockets = false;
+    cfg.stdout = Some(stdout.as_raw_fd());
+    cfg.stderr = Some(stderr.as_raw_fd());
+    cfg.extra_fds = vec![ring.as_raw_fd()];
+    for profile in [
+        arapuca::SeccompProfile::Strict,
+        arapuca::SeccompProfile::Baseline,
+    ] {
+        cfg.profile.seccomp_profile = profile;
+        let mut process = arapuca::platform::new()
+            .unwrap()
+            .launch(&cfg, "/bin/echo", &["TARGET_EXECUTED"])
+            .unwrap();
+        assert!(!wait_bounded(&mut process).success());
+        process.cleanup();
+    }
+    assert!(
+        !std::fs::read_to_string(dir.path().join("stdout"))
+            .unwrap()
+            .contains("TARGET_EXECUTED")
+    );
+    assert!(
+        std::fs::read_to_string(dir.path().join("stderr"))
+            .unwrap()
+            .contains("io_uring ring"),
+        "the refusal must name the retained ring"
+    );
+}
+
 struct DiscardEvents;
 impl arapuca::audit::AuditSink for DiscardEvents {
     fn emit(&self, _event: arapuca::audit::AuditEvent) {}

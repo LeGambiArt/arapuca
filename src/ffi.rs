@@ -1731,11 +1731,13 @@ pub unsafe extern "C" fn arapuca_profile_add_loopback_endpoint(
 ///
 /// With Unix socket denial enabled, apply before untrusted execution in a
 /// single-threaded process with exclusive FD-table ownership. No signal
-/// handler may change descriptors during application. The caller must have
-/// torn down all usable pre-existing io_uring contexts/submission mappings,
-/// including descriptor-less registered rings and outstanding asynchronous
-/// work. FD scanning cannot establish their absence; use fresh-exec launch
-/// when these preconditions cannot be guaranteed.
+/// handler may change descriptors during application. Inherited
+/// anon_inode:[io_uring] descriptors are rejected under every profile
+/// (the scan covers the descriptor table only): the caller must have
+/// torn down all usable pre-existing io_uring contexts/submission
+/// mappings, including descriptor-less registered rings and outstanding
+/// asynchronous work. FD scanning cannot establish their absence; use
+/// fresh-exec launch when these preconditions cannot be guaranteed.
 ///
 /// Direct apply installs the cross-process resource-control block in
 /// BOTH seccomp profiles, including the user-wide and process-group
