@@ -217,23 +217,12 @@ pub(crate) fn validate_no_retained_unix_resources() -> crate::Result<()> {
         if raw == libc::ENOTSOCK {
             // Not a socket. Check if it's an io_uring ring FD via
             // /proc/self/fd/<n> readlink target.
-            let link_path = format!("/proc/self/fd/{fd}");
-            match std::fs::read_link(&link_path) {
-                Ok(target) => {
-                    let target_str = target.to_string_lossy();
-                    if target_str.starts_with("anon_inode:[io_uring]") {
-                        return Err(Error::Validation(format!(
-                            "deny_unix_sockets: inherited io_uring ring on fd {fd}"
-                        )));
-                    }
-                    // Regular file, pipe, char device, etc. — accepted.
-                }
-                Err(e) => {
-                    return Err(Error::Validation(format!(
-                        "deny_unix_sockets: cannot classify fd {fd}: readlink: {e}"
-                    )));
-                }
+            if classify_fd_is_io_uring(fd)? {
+                return Err(Error::Validation(format!(
+                    "deny_unix_sockets: inherited io_uring ring on fd {fd}"
+                )));
             }
+            // Regular file, pipe, char device, etc. — accepted.
             continue;
         }
 
@@ -241,6 +230,62 @@ pub(crate) fn validate_no_retained_unix_resources() -> crate::Result<()> {
         return Err(Error::Validation(format!(
             "deny_unix_sockets: cannot inspect fd {fd}: getsockopt: {errno}"
         )));
+    }
+
+    Ok(())
+}
+
+/// Classify a non-socket descriptor as an io_uring ring through its
+/// /proc/self/fd readlink target (`anon_inode:[io_uring...]`). Fails
+/// closed when the classification cannot be made: an unreadable link
+/// means the descriptor's nature is unknown, and the callers reject
+/// rather than guess.
+fn classify_fd_is_io_uring(fd: i32) -> crate::Result<bool> {
+    let link_path = format!("/proc/self/fd/{fd}");
+    match std::fs::read_link(&link_path) {
+        Ok(target) => Ok(target
+            .to_string_lossy()
+            .starts_with("anon_inode:[io_uring]")),
+        Err(e) => Err(Error::Validation(format!(
+            "cannot classify fd {fd}: readlink: {e}"
+        ))),
+    }
+}
+
+/// Reject inherited io_uring descriptors under every profile.
+///
+/// The seccomp filters block the io_uring syscall entry points
+/// (setup/enter/register) in both tiers, but that does not stop an
+/// already-running SQPOLL worker: a ring inherited across the launch
+/// boundary can keep processing memory-published queue entries with
+/// no syscall from the sandboxed task, and its registered files and
+/// buffers retain capabilities outside the descriptor inventory the
+/// policy audits. Unlike the AF_UNIX scan, this check is profile-
+/// independent: no sandboxed payload has a legitimate use for a
+/// pre-established ring, so the default tiers reject it too, not
+/// just the `deny_unix_sockets` policy.
+///
+/// The caller must ensure no concurrent descriptor-table mutations
+/// (same contract as [`validate_no_retained_unix_resources`]).
+pub(crate) fn validate_no_retained_io_uring() -> crate::Result<()> {
+    let fd_dir = std::fs::read_dir("/proc/self/fd")
+        .map_err(|e| Error::Validation(format!("cannot enumerate /proc/self/fd: {e}")))?;
+
+    // Keep the directory open through the entire scan so its own
+    // descriptor does not become a stale entry.
+    for entry in fd_dir {
+        let entry =
+            entry.map_err(|e| Error::Validation(format!("/proc/self/fd iteration error: {e}")))?;
+        let name = entry.file_name();
+        let fd_str = name.to_string_lossy();
+        let fd: i32 = fd_str
+            .parse()
+            .map_err(|_| Error::Validation(format!("unexpected /proc/self/fd entry: {fd_str}")))?;
+        if classify_fd_is_io_uring(fd)? {
+            return Err(Error::Validation(format!(
+                "inherited io_uring ring on fd {fd}"
+            )));
+        }
     }
 
     Ok(())

@@ -59,11 +59,25 @@ pub fn validate_unix_socket_policy(
         }
     }
     #[cfg(seccomp_supported)]
-    if profile.deny_unix_sockets {
+    {
+        // An inherited io_uring ring is rejected under every profile:
+        // the seccomp filters block the io_uring syscall entry points,
+        // but a live SQPOLL worker keeps consuming memory-published
+        // queue entries without a syscall, so the default tiers must
+        // refuse the ring rather than rely on syscall denial.
+        //
+        // The scan is a descriptor-table snapshot, and a concurrent
+        // mutation is the one way a ring can cross it silently -- so
+        // the single-threaded check runs before it for EVERY direct
+        // apply, not only under the socket policy (launch shapes are
+        // single-threaded here by construction).
         if direct_apply {
             crate::seccomp::validate_single_threaded()?;
         }
-        crate::seccomp::validate_no_retained_unix_resources()?;
+        crate::seccomp::validate_no_retained_io_uring()?;
+        if profile.deny_unix_sockets {
+            crate::seccomp::validate_no_retained_unix_resources()?;
+        }
     }
     let _ = direct_apply;
     Ok(())
