@@ -1107,8 +1107,14 @@ fn handle_sendmsg(
 }
 
 /// Check if a sockaddr points to the bridge or DNS capture address.
+///
+/// The comparison runs on the normalized `ip` field, never on the
+/// `destination` string: a dual-stack client spells 127.0.0.1 as
+/// `::ffff:127.0.0.1` in an AF_INET6 sockaddr (Java does this for
+/// every loopback connect on a dual-stack socket), which parses to
+/// a bracketed destination the plain string prefix can never match.
 fn is_bridge_addr(info: &SockaddrInfo, config: &UnotifyConfig) -> bool {
-    if !info.destination.starts_with("127.0.0.1:") {
+    if info.ip != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
         return false;
     }
     if let Some(bridge_port) = config.bridge_port {
@@ -1122,6 +1128,20 @@ fn is_bridge_addr(info: &SockaddrInfo, config: &UnotifyConfig) -> bool {
         }
     }
     false
+}
+
+/// Whether the loopback deny's carve-outs allow this endpoint.
+///
+/// Both sides normalize through [`normalize_ip`]: the parsed
+/// sockaddr already carries the inner IPv4 for mapped spellings,
+/// and the config entries (parsed from the caller's proxy URLs)
+/// get the same treatment, so an endpoint spelled `::ffff:127.0.0.1`
+/// in the proxy env matches a plain v4 connect and vice versa.
+fn loopback_carve_allows(info: &SockaddrInfo, config: &UnotifyConfig) -> bool {
+    config
+        .loopback_allows
+        .iter()
+        .any(|(ip, port)| normalize_ip(*ip) == info.ip && *port == info.port)
 }
 
 /// Read a u64 from a target process's memory via the cached `MemFd`.
@@ -1899,10 +1919,7 @@ fn broker_connect(
                 // grant, not a hole.
                 if config.deny_loopback
                     && crate::proxy::is_loopback(info.ip)
-                    && !config
-                        .loopback_allows
-                        .iter()
-                        .any(|(ip, port)| *ip == info.ip && *port == info.port)
+                    && !loopback_carve_allows(&info, config)
                 {
                     write_audit_line(
                         audit_fd,
@@ -4207,6 +4224,108 @@ mod tests {
     fn bpf_accepts_max_syscalls() {
         let max: Vec<UnotifyEntry> = (0..127).map(UnotifyEntry::plain).collect();
         assert!(build_unotify_bpf(&max).is_ok());
+    }
+
+    /// A default UnotifyConfig for the sockaddr-classification
+    /// tests: nothing enforced, nothing carved.
+    fn make_config() -> UnotifyConfig {
+        UnotifyConfig {
+            audit_file_access: false,
+            audit_network: false,
+            bridge_port: None,
+            dns_port: None,
+            enforce_network: false,
+            enforce_unix_connect: false,
+            deny_loopback: false,
+            loopback_allows: Vec::new(),
+            unix_deny_roots: Vec::new(),
+        }
+    }
+
+    /// A dual-stack sockaddr: the v4-mapped spelling a Java client
+    /// produces for every 127.0.0.1 connect, with the bracketed
+    /// destination string that defeated the old string-prefix
+    /// comparison.
+    fn mapped_sockaddr(port: u16) -> SockaddrInfo {
+        let ip = "::ffff:127.0.0.1".parse::<std::net::Ipv6Addr>().unwrap();
+        SockaddrInfo {
+            family: libc::AF_INET6 as u16,
+            destination: format!("[{ip}]:{port}"),
+            ip: normalize_ip(std::net::IpAddr::V6(ip)),
+            port,
+        }
+    }
+
+    #[test]
+    fn bridge_addr_matches_the_mapped_spelling() {
+        let config = UnotifyConfig {
+            bridge_port: Some(18080),
+            dns_port: Some(18081),
+            ..make_config()
+        };
+        // The Java shape: ::ffff:127.0.0.1 in an AF_INET6 sockaddr,
+        // parsed to a bracketed destination and a normalized ip.
+        assert!(is_bridge_addr(&mapped_sockaddr(18080), &config));
+        assert!(is_bridge_addr(&mapped_sockaddr(18081), &config));
+        // Port scoping is unchanged: the bridge exemption is exactly
+        // the two configured ports.
+        assert!(!is_bridge_addr(&mapped_sockaddr(18082), &config));
+        // And the plain v4 spelling still matches.
+        let v4 = SockaddrInfo {
+            family: libc::AF_INET as u16,
+            destination: "127.0.0.1:18080".into(),
+            ip: "127.0.0.1".parse().unwrap(),
+            port: 18080,
+        };
+        assert!(is_bridge_addr(&v4, &config));
+        // A non-loopback v6 address is never the bridge, and neither
+        // is a plain ::1.
+        let v6 = SockaddrInfo {
+            family: libc::AF_INET6 as u16,
+            destination: "[::1]:18080".into(),
+            ip: "::1".parse().unwrap(),
+            port: 18080,
+        };
+        assert!(!is_bridge_addr(&v6, &config));
+    }
+
+    #[test]
+    fn loopback_carve_matches_across_spellings() {
+        // The carve entry spelled as a mapped v6 (a caller's proxy
+        // URL can carry it) matches a plain v4 connect...
+        let mut config = make_config();
+        config.loopback_allows.push((
+            "::ffff:127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+            18080,
+        ));
+        let v4 = SockaddrInfo {
+            family: libc::AF_INET as u16,
+            destination: "127.0.0.1:18080".into(),
+            ip: "127.0.0.1".parse().unwrap(),
+            port: 18080,
+        };
+        assert!(loopback_carve_allows(&v4, &config));
+        // ...and the Java shape -- a mapped connect against a v4
+        // carve entry -- matches too.
+        let mut config = make_config();
+        config
+            .loopback_allows
+            .push(("127.0.0.1".parse::<std::net::IpAddr>().unwrap(), 18080));
+        assert!(loopback_carve_allows(&mapped_sockaddr(18080), &config));
+        // Port scoping survives normalization.
+        assert!(!loopback_carve_allows(&mapped_sockaddr(18081), &config));
+        // An ungranted loopback address stays denied.
+        let mut config = make_config();
+        config
+            .loopback_allows
+            .push(("127.0.0.1".parse::<std::net::IpAddr>().unwrap(), 18080));
+        let other = SockaddrInfo {
+            family: libc::AF_INET as u16,
+            destination: "127.0.0.2:18080".into(),
+            ip: "127.0.0.2".parse().unwrap(),
+            port: 18080,
+        };
+        assert!(!loopback_carve_allows(&other, &config));
     }
 
     #[test]
