@@ -717,6 +717,22 @@ fn run_subcommand(args: &[String]) {
         } else {
             (None, None, None)
         };
+    // The wrapper's proxy env excludes loopback by default; the
+    // entries above that grant loopback endpoints are carved out so
+    // the target routes them through the proxy. The launcher reads
+    // this back from its environment because the CLI hands the
+    // library only the proxy socket, not the allowlist.
+    #[cfg(target_os = "linux")]
+    if let Some((key, value)) = arapuca::env::proxy_no_proxy_env(&allowed_hosts) {
+        // SAFETY: the CLI is single-threaded here -- the proxy child
+        // is a separate process, and launch() has not spawned any
+        // threads yet -- so no other thread can be reading the
+        // environment while it changes.
+        unsafe {
+            std::env::set_var(&key, value);
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     let connect_proxy_socket: Option<PathBuf> = None;
 

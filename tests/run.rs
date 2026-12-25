@@ -1750,3 +1750,121 @@ fn allow_proxy_env_follows_the_egress_gate() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ─── --allow-host loopback grants ────────────────────────────
+//
+// `--allow-host 127.0.0.1:<port>` grants the host's local service
+// on that port. Two mechanisms must cooperate: the CONNECT proxy's
+// range filter carves out exactly the loopback addresses the
+// allowlist names (everything else stays rejected as a pivot), and
+// the wrapper's proxy env no longer excludes granted loopback
+// hosts from the proxy, so proxy-aware clients route them through
+// the proxy instead of dialing the namespace's empty loopback.
+
+#[cfg(seccomp_supported)]
+fn curl_available() -> bool {
+    Command::new("curl")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A minimal HTTP server on the host's loopback: answers one
+/// request with a fixed body and stops.
+#[cfg(seccomp_supported)]
+fn spawn_host_listener() -> (u16, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0u8; 1024];
+                    // Read the request head (the body is empty for
+                    // GET); reply regardless of how much arrived.
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nGRANTED");
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return,
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+#[cfg(seccomp_supported)]
+fn allow_host_loopback_grant_reaches_the_host_service() {
+    if !netns_available() {
+        eprintln!("skipping: network namespace unavailable; loopback grant remains unverified");
+        return;
+    }
+    if !curl_available() {
+        eprintln!("skipping: curl unavailable");
+        return;
+    }
+
+    let (port, server) = spawn_host_listener();
+    let granted = format!("127.0.0.1:{port}");
+
+    // Positive: the granted endpoint is reachable through the proxy
+    // chain. --proxytunnel because the proxy speaks CONNECT: plain
+    // http-via-proxy (absolute-URI GET) is not a shape the proxy
+    // answers, for any allowed host -- tunneling clients
+    // (curl --proxytunnel, undici's proxyTunnel, https://) are the
+    // supported shapes.
+    let output = Command::new(arapuca_bin())
+        .args(["run", "--seccomp", "baseline", "--allow-host"])
+        .arg(&granted)
+        .args(["--"])
+        .args(["curl", "-s", "--max-time", "15", "--proxytunnel"])
+        .arg(format!("http://{granted}/"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the granted loopback endpoint must be reachable: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "GRANTED",
+        "the relayed body must arrive, got: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    server.join().unwrap();
+
+    // Negative: the port next to the grant. Same address, no
+    // grant -- the proxy's allowlist gate refuses the tunnel.
+    // Nothing listens there: bind and drop the listener, so a
+    // failure must come from the gate, not a connection refusal.
+    let dark = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let output = Command::new(arapuca_bin())
+        .args(["run", "--seccomp", "baseline", "--allow-host"])
+        .arg(&granted)
+        .args(["--"])
+        .args(["curl", "-s", "--max-time", "15", "--proxytunnel"])
+        .arg(format!("http://127.0.0.1:{dark}/"))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "an un-granted port on a granted host must stay refused"
+    );
+}

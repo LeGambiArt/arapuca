@@ -774,6 +774,57 @@ pub fn bridge_env(
     )))
 }
 
+/// The default loopback exclusions for the target's proxy
+/// environment when the CONNECT proxy bridge is active: inside the
+/// namespace, the bridge is the only loopback listener, so routing
+/// an un-granted loopback destination through it would loop back
+/// into the bridge rather than fail.
+#[cfg(target_os = "linux")]
+pub const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1";
+
+/// Build the `ARAPUCA_PROXY_NO_PROXY` env var for the wrapper
+/// binary: the NO_PROXY value the wrapper injects into the target.
+///
+/// `--allow-host` entries that name a loopback endpoint (a loopback
+/// IPv4 literal or `localhost`) are deliberate grants of that
+/// endpoint, and the target reaches them through the proxy -- the
+/// proxy runs on the host, where the local service actually
+/// listens. Keeping those hosts in NO_PROXY would send the target's
+/// proxy-aware clients directly at the namespace's empty loopback
+/// and turn the grant into a dead letter. Entries with no loopback
+/// grant leave the value untouched: `None`, and the wrapper uses
+/// the default exclusions.
+///
+/// The token list is host-granular (NO_PROXY cannot express ports):
+/// a grant of `127.0.0.1:8081` removes the `127.0.0.1` exclusion
+/// entirely, so every other port on that address flows through the
+/// proxy and fails against the allowlist gate there -- fail-closed,
+/// same answer as the direct path.
+#[cfg(target_os = "linux")]
+pub fn proxy_no_proxy_env(
+    allowed_hosts: &[crate::bridge::AllowedHost],
+) -> Option<(String, String)> {
+    let granted = allowed_hosts
+        .iter()
+        .filter(|h| {
+            h.host == "localhost"
+                || h.host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+        .map(|h| h.host.clone())
+        .collect::<std::collections::HashSet<_>>();
+    if granted.is_empty() {
+        return None;
+    }
+    let value = LOOPBACK_NO_PROXY
+        .split(',')
+        .filter(|token| !granted.contains(*token))
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(("ARAPUCA_PROXY_NO_PROXY".into(), value))
+}
+
 /// Build the `ARAPUCA_UNOTIFY_CONFIG` env var for the wrapper binary.
 ///
 /// Encodes which unotify features are enabled (audit flags, bridge
