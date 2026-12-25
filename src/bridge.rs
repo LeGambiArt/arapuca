@@ -764,13 +764,19 @@ pub fn apply_bridge_seccomp(debug: bool) -> crate::Result<()> {
     }
     let (clone3_prog, main_prog) = build_bridge_filters(debug)?;
 
-    seccompiler::apply_filter(&clone3_prog)
+    // Both filters go in with TSYNC: under selfexec the exec'd role
+    // image re-runs the consumer's ELF constructors before this
+    // code, and a constructor may have spawned threads — a
+    // per-thread apply would leave those threads unfiltered for the
+    // bridge's whole lifetime, and they would run outside the
+    // default-deny allowlist this filter exists to enforce.
+    seccompiler::apply_filter_all_threads(&clone3_prog)
         .map_err(|e| crate::Error::Seccomp(format!("install clone3 filter: {e}")))?;
 
-    seccompiler::apply_filter(&main_prog)
+    seccompiler::apply_filter_all_threads(&main_prog)
         .map_err(|e| crate::Error::Seccomp(format!("install bridge filter: {e}")))?;
 
-    log::info!("bridge seccomp: filter applied");
+    log::info!("bridge seccomp: filter applied (all threads)");
     Ok(())
 }
 
@@ -1681,13 +1687,16 @@ pub fn apply_connect_proxy_seccomp(debug: bool) -> crate::Result<()> {
     }
     let (clone3_prog, main_prog) = build_connect_proxy_filters(debug)?;
 
-    seccompiler::apply_filter(&clone3_prog)
+    // TSYNC, same reasoning as the bridge filter: constructor-
+    // spawned threads under selfexec must not outlive the filter
+    // installation unconfined.
+    seccompiler::apply_filter_all_threads(&clone3_prog)
         .map_err(|e| crate::Error::Seccomp(format!("install clone3 filter: {e}")))?;
 
-    seccompiler::apply_filter(&main_prog)
+    seccompiler::apply_filter_all_threads(&main_prog)
         .map_err(|e| crate::Error::Seccomp(format!("install connect proxy filter: {e}")))?;
 
-    log::info!("connect proxy seccomp: filter applied");
+    log::info!("connect proxy seccomp: filter applied (all threads)");
     Ok(())
 }
 

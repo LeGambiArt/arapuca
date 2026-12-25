@@ -419,6 +419,36 @@ unsafe extern "C" fn constructor(
         // it).
         // SAFETY: signal disposition change on self.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        // The bridge-role TSYNC oracle: when the launch asks for it
+        // (the env var survives build_exec_envp into the role image),
+        // the exec'd bridge image spawns a probe thread here, before
+        // the trampoline dispatch -- exactly the constructor-thread
+        // shape the role filters must cover. The thread hammers a
+        // syscall the bridge filter denies; with TSYNC the first
+        // post-install probe kills the bridge (KillProcess) before
+        // readiness, without it the thread runs unfiltered forever
+        // and the relay works.
+        let probe = unsafe { libc::getenv(c"BRIDGE_ROLE_TSYNC_PROBE".as_ptr()) };
+        if !probe.is_null() && unsafe { libc::strcmp(probe, c"1".as_ptr()) } == 0 {
+            for i in 1..argc {
+                let p = unsafe { *argv.add(i as usize) };
+                if p.is_null() {
+                    break;
+                }
+                if unsafe { libc::strcmp(p, c"--internal-bridge".as_ptr()) } == 0 {
+                    std::thread::spawn(|| {
+                        loop {
+                            // unshare(0) is a no-op unfiltered; the bridge
+                            // allowlist denies the syscall itself.
+                            // SAFETY: scalar-argument syscall.
+                            unsafe { libc::syscall(libc::SYS_unshare, 0u64) };
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    });
+                    break;
+                }
+            }
+        }
         let wrapper = unsafe { libc::getenv(c"ARAPUCA_WRAPPER".as_ptr()) };
         if !wrapper.is_null()
             && unsafe { libc::strcmp(wrapper, c"1".as_ptr()) } == 0
@@ -795,6 +825,97 @@ fn selfexec_constructor_keeps_the_delegated_bridge_functional() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("UNIX_DENIED"));
     echo.join().unwrap();
+}
+
+#[test]
+#[cfg(target_env = "gnu")]
+fn bridge_role_filter_covers_constructor_threads() {
+    // The selfexec twin of the functional bridge test, with a probe
+    // thread spawned by the bridge image's own constructor: the
+    // constructor-thread shape the role filters must cover. The
+    // thread hammers unshare(0), which the bridge allowlist denies.
+    // With TSYNC the first post-install probe kills the bridge
+    // (KillProcess), and the relay never serves the target's
+    // connection -- the run fails whether the kill lands before the
+    // readiness handshake or after it. Without TSYNC the thread
+    // runs unfiltered, the relay works, and the run succeeds -- so
+    // this test fails on such a mutant, and the functional twin
+    // above is the control.
+    if !Command::new("unshare")
+        .args(["--user", "--map-root-user", "--net", "--", "/bin/true"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!(
+            "skipping: network namespace unavailable; bridge TSYNC oracle remains unverified"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("echo.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // Detached on purpose: with TSYNC the bridge dies before the
+    // target can connect, so this may echo nothing -- exit at the
+    // deadline instead of panicking.
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0; 7];
+                    if stream.read_exact(&mut buf).is_ok() {
+                        let _ = stream.write_all(&buf);
+                    }
+                    return;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return,
+            }
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    // The target relays through the bridge, so a bridge that died to
+    // its probe thread (before or after the readiness handshake)
+    // fails the target's connection: the kill cannot hide behind a
+    // successful handshake.
+    let script = format!(
+        "{SOCKET_PROBE}\ns=socket.create_connection(('127.0.0.1',18080),timeout=5); s.sendall(b'RELAYOK'); assert s.recv(7)==b'RELAYOK'"
+    );
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new("unshare");
+    command
+        .args(["--user", "--map-root-user", "--net", "--"])
+        .arg(&exe)
+        .args(["--", "/usr/bin/python3", "-c", &script])
+        .env("ARAPUCA_WRAPPER", "1")
+        // Direct wrapper invocation: declare that no caller extra_fds cross.
+        .env("ARAPUCA_TARGET_FDS", "0")
+        .env("ARAPUCA_DENY_UNIX_SOCKETS", "1")
+        .env("ARAPUCA_ALLOW_EXEC", "1")
+        .env("ARAPUCA_READ_PATHS", "/usr:/lib:/lib64:/bin:/etc")
+        .env("ARAPUCA_WRITE_PATHS", dir.path())
+        .env("ARAPUCA_SECCOMP_PROFILE", "baseline")
+        .env("ARAPUCA_PROXY_BRIDGE", format!("18080:{}", path.display()))
+        .env("BRIDGE_ROLE_TSYNC_PROBE", "1");
+    let _pin = pin_wrapper(&mut command, &exe);
+    let out = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "the bridge must die to its probe thread's denied syscall: {stderr}"
+    );
+    assert!(
+        stderr.contains("readiness signal failed") || stderr.contains("ConnectionRefusedError"),
+        "the failure must be the dead bridge, not some other exit: {stderr}"
+    );
 }
 
 #[test]
