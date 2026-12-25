@@ -593,156 +593,7 @@ impl Process {
         }
         drop(owned_fd);
 
-        #[cfg(not(feature = "serde"))]
-        if !data.is_empty() {
-            log::warn!(
-                "unotify audit: {} bytes discarded (compile with 'serde' feature to emit events)",
-                data.len()
-            );
-        }
-
-        #[cfg(feature = "serde")]
-        if !data.is_empty() {
-            let text = String::from_utf8_lossy(&data);
-            for line in text.lines() {
-                if line.is_empty() {
-                    continue;
-                }
-                #[derive(serde::Deserialize)]
-                struct UnotifyLine {
-                    #[serde(rename = "type")]
-                    event_type: String,
-                    #[serde(default)]
-                    pid: u32,
-                    #[serde(default)]
-                    path: Option<String>,
-                    #[serde(default)]
-                    flags: Option<u32>,
-                    #[serde(default)]
-                    is_write: Option<bool>,
-                    #[serde(default)]
-                    binary: Option<String>,
-                    #[serde(default)]
-                    dest: Option<String>,
-                    #[serde(default)]
-                    protocol: Option<String>,
-                    #[serde(default)]
-                    syscall: Option<String>,
-                    #[serde(default)]
-                    reason: Option<String>,
-                    #[serde(default)]
-                    count: Option<u64>,
-                    #[serde(default)]
-                    nr: Option<i64>,
-                }
-                match serde_json::from_str::<UnotifyLine>(line) {
-                    Ok(entry) => {
-                        let event_pid = if entry.pid > 0 { entry.pid } else { pid };
-                        let result = match entry.event_type.as_str() {
-                            "file_access" => ctx.emit(AuditEvent::FileAccess {
-                                timestamp: ctx.timestamp(),
-                                pid: event_pid,
-                                path: crate::audit::sanitize_audit_string(
-                                    &entry.path.unwrap_or_default(),
-                                ),
-                                flags: entry.flags.unwrap_or(0),
-                                is_write: entry.is_write.unwrap_or(false),
-                            }),
-                            "process_spawn" => ctx.emit(AuditEvent::ProcessSpawn {
-                                timestamp: ctx.timestamp(),
-                                pid: event_pid,
-                                binary: crate::audit::sanitize_audit_string(
-                                    &entry.binary.unwrap_or_default(),
-                                ),
-                            }),
-                            "network_blocked" => ctx.emit(AuditEvent::NetworkBlocked {
-                                timestamp: ctx.timestamp(),
-                                pid: event_pid,
-                                destination: crate::audit::sanitize_audit_string(
-                                    &entry.dest.unwrap_or_default(),
-                                ),
-                                protocol: crate::audit::sanitize_audit_string(
-                                    &entry
-                                        .syscall
-                                        .clone()
-                                        .or(entry.protocol)
-                                        .unwrap_or_else(|| "tcp".into()),
-                                ),
-                                detail: Some("unotify".into()),
-                            }),
-                            "loopback_blocked" => ctx.emit(AuditEvent::NetworkBlocked {
-                                timestamp: ctx.timestamp(),
-                                pid: event_pid,
-                                destination: crate::audit::sanitize_audit_string(
-                                    &entry.dest.unwrap_or_default(),
-                                ),
-                                protocol: crate::audit::sanitize_audit_string(
-                                    &entry
-                                        .syscall
-                                        .clone()
-                                        .or(entry.protocol)
-                                        .unwrap_or_else(|| "tcp".into()),
-                                ),
-                                detail: Some("loopback".into()),
-                            }),
-                            "fastopen_blocked" => ctx.emit(AuditEvent::NetworkBlocked {
-                                timestamp: ctx.timestamp(),
-                                pid: event_pid,
-                                destination: crate::audit::sanitize_audit_string(
-                                    &entry.dest.unwrap_or_default(),
-                                ),
-                                protocol: crate::audit::sanitize_audit_string(
-                                    &entry
-                                        .syscall
-                                        .clone()
-                                        .or(entry.protocol)
-                                        .unwrap_or_else(|| "tcp".into()),
-                                ),
-                                detail: Some("tcp-fastopen".into()),
-                            }),
-                            "unix_socket_blocked" => ctx.emit(AuditEvent::UnixSocketBlocked {
-                                timestamp: ctx.timestamp(),
-                                pid: event_pid,
-                                path: crate::audit::sanitize_audit_string(
-                                    &entry.path.unwrap_or_default(),
-                                ),
-                                syscall: crate::audit::sanitize_audit_string(
-                                    &entry.syscall.unwrap_or_else(|| "connect".into()),
-                                ),
-                                detail: entry
-                                    .reason
-                                    .map(|r| crate::audit::sanitize_audit_string(&r)),
-                            }),
-                            "inspection_failed" => ctx.emit(AuditEvent::InspectionFailed {
-                                timestamp: ctx.timestamp(),
-                                pid: event_pid,
-                                syscall: entry
-                                    .nr
-                                    .map(|n| n.to_string())
-                                    .or(entry.syscall)
-                                    .unwrap_or_default(),
-                            }),
-                            "dropped" => {
-                                if let Some(count) = entry.count {
-                                    log::warn!("unotify: {count} audit events dropped (pipe full)");
-                                }
-                                Ok(())
-                            }
-                            _ => {
-                                log::debug!("unotify: unknown event type: {}", entry.event_type);
-                                Ok(())
-                            }
-                        };
-                        if let Err(e) = result {
-                            log::error!("unotify audit emit failed: {e}");
-                        }
-                    }
-                    Err(e) => {
-                        log::debug!("unotify audit: skipping malformed line: {e}");
-                    }
-                }
-            }
-        }
+        emit_unotify_bytes(ctx, pid, &data);
     }
 
     #[cfg(all(not(target_os = "linux"), not(windows)))]
@@ -1125,6 +976,172 @@ impl SeatbeltCapture {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+/// Parse the unotify audit pipe's NDJSON bytes and emit audit
+/// events for each line. Split out of the drain so the line shapes
+/// and the drop accounting are unit-testable without a live pipe.
+///
+/// The `"dropped"` line is the supervisor's own overflow report: its
+/// writes are O_NONBLOCK, so a full pipe costs the event and bumps a
+/// counter that the next successful write flushes as this summary.
+/// A drop is a hole in the consumer's audit trail, so it is emitted
+/// as a `DenialsDropped` event -- the log line alone is invisible to
+/// consumers that run without a logger initialized.
+#[cfg(all(target_os = "linux", feature = "serde"))]
+fn emit_unotify_bytes(ctx: &crate::audit::AuditContext, pid: u32, data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        #[derive(serde::Deserialize)]
+        struct UnotifyLine {
+            #[serde(rename = "type")]
+            event_type: String,
+            #[serde(default)]
+            pid: u32,
+            #[serde(default)]
+            path: Option<String>,
+            #[serde(default)]
+            flags: Option<u32>,
+            #[serde(default)]
+            is_write: Option<bool>,
+            #[serde(default)]
+            binary: Option<String>,
+            #[serde(default)]
+            dest: Option<String>,
+            #[serde(default)]
+            protocol: Option<String>,
+            #[serde(default)]
+            syscall: Option<String>,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            count: Option<u64>,
+            #[serde(default)]
+            nr: Option<i64>,
+        }
+        match serde_json::from_str::<UnotifyLine>(line) {
+            Ok(entry) => {
+                let event_pid = if entry.pid > 0 { entry.pid } else { pid };
+                let result = match entry.event_type.as_str() {
+                    "file_access" => ctx.emit(AuditEvent::FileAccess {
+                        timestamp: ctx.timestamp(),
+                        pid: event_pid,
+                        path: crate::audit::sanitize_audit_string(&entry.path.unwrap_or_default()),
+                        flags: entry.flags.unwrap_or(0),
+                        is_write: entry.is_write.unwrap_or(false),
+                    }),
+                    "process_spawn" => ctx.emit(AuditEvent::ProcessSpawn {
+                        timestamp: ctx.timestamp(),
+                        pid: event_pid,
+                        binary: crate::audit::sanitize_audit_string(
+                            &entry.binary.unwrap_or_default(),
+                        ),
+                    }),
+                    "network_blocked" => ctx.emit(AuditEvent::NetworkBlocked {
+                        timestamp: ctx.timestamp(),
+                        pid: event_pid,
+                        destination: crate::audit::sanitize_audit_string(
+                            &entry.dest.unwrap_or_default(),
+                        ),
+                        protocol: crate::audit::sanitize_audit_string(
+                            &entry
+                                .syscall
+                                .clone()
+                                .or(entry.protocol)
+                                .unwrap_or_else(|| "tcp".into()),
+                        ),
+                        detail: Some("unotify".into()),
+                    }),
+                    "loopback_blocked" => ctx.emit(AuditEvent::NetworkBlocked {
+                        timestamp: ctx.timestamp(),
+                        pid: event_pid,
+                        destination: crate::audit::sanitize_audit_string(
+                            &entry.dest.unwrap_or_default(),
+                        ),
+                        protocol: crate::audit::sanitize_audit_string(
+                            &entry
+                                .syscall
+                                .clone()
+                                .or(entry.protocol)
+                                .unwrap_or_else(|| "tcp".into()),
+                        ),
+                        detail: Some("loopback".into()),
+                    }),
+                    "fastopen_blocked" => ctx.emit(AuditEvent::NetworkBlocked {
+                        timestamp: ctx.timestamp(),
+                        pid: event_pid,
+                        destination: crate::audit::sanitize_audit_string(
+                            &entry.dest.unwrap_or_default(),
+                        ),
+                        protocol: crate::audit::sanitize_audit_string(
+                            &entry
+                                .syscall
+                                .clone()
+                                .or(entry.protocol)
+                                .unwrap_or_else(|| "tcp".into()),
+                        ),
+                        detail: Some("tcp-fastopen".into()),
+                    }),
+                    "unix_socket_blocked" => ctx.emit(AuditEvent::UnixSocketBlocked {
+                        timestamp: ctx.timestamp(),
+                        pid: event_pid,
+                        path: crate::audit::sanitize_audit_string(&entry.path.unwrap_or_default()),
+                        syscall: crate::audit::sanitize_audit_string(
+                            &entry.syscall.unwrap_or_else(|| "connect".into()),
+                        ),
+                        detail: entry
+                            .reason
+                            .map(|r| crate::audit::sanitize_audit_string(&r)),
+                    }),
+                    "inspection_failed" => ctx.emit(AuditEvent::InspectionFailed {
+                        timestamp: ctx.timestamp(),
+                        pid: event_pid,
+                        syscall: entry
+                            .nr
+                            .map(|n| n.to_string())
+                            .or(entry.syscall)
+                            .unwrap_or_default(),
+                    }),
+                    "dropped" => {
+                        // A count-less dropped line still marks a
+                        // hole; report one rather than nothing.
+                        let count = entry.count.unwrap_or(1);
+                        log::warn!("unotify: {count} audit events dropped (pipe full)");
+                        ctx.emit(AuditEvent::DenialsDropped {
+                            timestamp: ctx.timestamp(),
+                            pid,
+                            count,
+                        })
+                    }
+                    _ => {
+                        log::debug!("unotify: unknown event type: {}", entry.event_type);
+                        Ok(())
+                    }
+                };
+                if let Err(e) = result {
+                    log::error!("unotify audit emit failed: {e}");
+                }
+            }
+            Err(e) => {
+                log::debug!("unotify audit: skipping malformed line: {e}");
+            }
+        }
+    }
+}
+
+/// Without the serde feature the lines cannot be parsed into events;
+/// say so instead of discarding them in silence.
+#[cfg(all(target_os = "linux", not(feature = "serde")))]
+fn emit_unotify_bytes(_ctx: &crate::audit::AuditContext, _pid: u32, data: &[u8]) {
+    if !data.is_empty() {
+        log::warn!(
+            "unotify audit: {} bytes discarded (compile with 'serde' feature to emit events)",
+            data.len()
+        );
     }
 }
 
@@ -3053,6 +3070,79 @@ mod tests {
     fn seatbelt_log_epoch_ns_extracts_from_record() {
         let line = r#"{"timestamp":"2026-12-24 15:22:27.939217-0300","eventMessage":"x"}"#;
         assert_eq!(seatbelt_log_epoch_ns(line), Some(1_798_136_547_939_217_000));
+    }
+
+    /// The supervisor's overflow summary must reach the audit sink,
+    /// not only the log: a consumer without a logger initialized
+    /// sees the hole in its trail through the DenialsDropped event.
+    #[cfg(all(target_os = "linux", feature = "serde"))]
+    #[test]
+    fn unotify_dropped_line_emits_denials_dropped() {
+        use std::sync::{Arc, Mutex};
+
+        struct VecSink(Mutex<Vec<crate::audit::AuditEvent>>);
+        impl crate::audit::AuditSink for VecSink {
+            fn emit(&self, event: crate::audit::AuditEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let sink: Arc<dyn crate::audit::AuditSink> = Arc::clone(&vec_sink) as _;
+        let ctx = crate::audit::AuditContext::new(sink, crate::audit::AuditVerbosity::Standard);
+
+        emit_unotify_bytes(
+            &ctx,
+            77,
+            b"{\"type\":\"dropped\",\"count\":12}\n{\"type\":\"file_access\",\"pid\":77,\"path\":\"/x\",\"flags\":0,\"is_write\":false}\n",
+        );
+
+        let events = vec_sink.0.lock().unwrap();
+        let dropped: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::DenialsDropped { .. }))
+            .collect();
+        assert_eq!(dropped.len(), 1, "the drop must surface, got: {events:?}");
+        match &dropped[0] {
+            crate::audit::AuditEvent::DenialsDropped { count, pid, .. } => {
+                assert_eq!(*count, 12);
+                assert_eq!(*pid, 77);
+            }
+            _ => panic!("expected DenialsDropped"),
+        }
+        // The regular events around the summary still flow.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            crate::audit::AuditEvent::FileAccess { path, .. } if path == "/x"
+        )));
+    }
+
+    /// A count-less dropped line is malformed but still marks a
+    /// hole; it must not vanish (the old parse arm was a no-op).
+    #[cfg(all(target_os = "linux", feature = "serde"))]
+    #[test]
+    fn unotify_countless_dropped_line_still_reports() {
+        use std::sync::{Arc, Mutex};
+
+        struct VecSink(Mutex<Vec<crate::audit::AuditEvent>>);
+        impl crate::audit::AuditSink for VecSink {
+            fn emit(&self, event: crate::audit::AuditEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let sink: Arc<dyn crate::audit::AuditSink> = Arc::clone(&vec_sink) as _;
+        let ctx = crate::audit::AuditContext::new(sink, crate::audit::AuditVerbosity::Standard);
+
+        emit_unotify_bytes(&ctx, 77, b"{\"type\":\"dropped\"}\n");
+
+        let events = vec_sink.0.lock().unwrap();
+        assert_eq!(events.len(), 1, "one event, got: {events:?}");
+        match &events[0] {
+            crate::audit::AuditEvent::DenialsDropped { count, .. } => {
+                assert_eq!(*count, 1, "an uncounted drop reports as one");
+            }
+            _ => panic!("expected DenialsDropped"),
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "serde"))]
