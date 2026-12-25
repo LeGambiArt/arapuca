@@ -812,6 +812,29 @@ impl Sandbox for Linux {
             applied_layers.push(SandboxLayer::ConnectProxy);
         }
 
+        // The wrapper's proxy env excludes loopback from the proxy
+        // vars by default; allowed-hosts entries that grant a
+        // loopback endpoint must NOT be excluded, or the target's
+        // proxy-aware clients bypass the proxy for the one path
+        // that reaches the host's local services. The config's
+        // allowlist is the source of truth; callers that fork the
+        // proxy themselves and hand over only the socket (the CLI's
+        // --allow-host shape) pass the value through the launcher
+        // environment instead, the same channel the readiness
+        // budget uses.
+        let no_proxy_kv = match crate::env::proxy_no_proxy_env(&cfg.allowed_hosts) {
+            Some(kv) => Some(kv),
+            None => std::env::var_os("ARAPUCA_PROXY_NO_PROXY").map(|v| {
+                (
+                    "ARAPUCA_PROXY_NO_PROXY".to_string(),
+                    v.to_string_lossy().into_owned(),
+                )
+            }),
+        };
+        if let Some((key, value)) = no_proxy_kv {
+            env_vars.push((key, value));
+        }
+
         // Configure the proxy bridge when netns + proxy socket are
         // both set. The wrapper binary forks a TCP-to-UDS relay child.
         // The library only configures the env var here — the actual

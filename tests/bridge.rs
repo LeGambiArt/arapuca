@@ -428,17 +428,60 @@ mod linux {
         // The CLI path is covered by the run suite; this call shape
         // had no committed coverage of its own.
         //
-        // The oracle pins the two distinguishable policy branches:
-        // an allowlist miss answers 403, and an allowlist pass whose
-        // host does not resolve answers 502 -- proving the exec'd
-        // role reached the allowlist check and completed a full NSS
-        // resolution after its Landlock and seccomp setup. A full
-        // relay round-trip cannot be tested on a local network: the
-        // proxy deliberately denies loopback and RFC 1918 targets.
-        let hosts = vec![arapuca::bridge::AllowedHost::new(
-            "allowed-nxdomain.invalid".to_string(),
-            443,
-        )];
+        // The oracle pins the three distinguishable policy branches:
+        // an allowlist miss answers 403, an allowlist pass whose
+        // host does not resolve answers 502 (proving the exec'd role
+        // reached the allowlist check and completed a full NSS
+        // resolution after its Landlock and seccomp setup), and an
+        // allowlist entry that names a loopback endpoint grants
+        // exactly that address -- the range filter's one loopback
+        // exception -- with a live relay round trip and a 403 for
+        // the un-granted port next to it.
+        // A real listener on the host's loopback: the granted port
+        // echoes, the neighbouring port is dark.
+        let granted_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                listener.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                .unwrap();
+                            let mut buf = [0u8; 64];
+                            match s.read(&mut buf) {
+                                Ok(n) if n > 0 => {
+                                    let _ = s.write_all(&buf[..n]);
+                                }
+                                _ => {}
+                            }
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => return,
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            port
+        };
+        let ungranted_port = {
+            // Bind a second port and drop the listener: nothing
+            // listens there, and the 403 must come from the proxy's
+            // range filter, not a connection refusal.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let hosts = vec![
+            arapuca::bridge::AllowedHost::new("allowed-nxdomain.invalid".to_string(), 443),
+            arapuca::bridge::AllowedHost::new("127.0.0.1".to_string(), granted_port),
+        ];
         let (exec, argv0) = role_exec_fd();
         let (sock, pid, pidfd) =
             arapuca::bridge::fork_connect_proxy(&hosts, false, exec.as_raw_fd(), &argv0)
@@ -465,6 +508,37 @@ mod linux {
         assert!(
             status.starts_with("HTTP/1.1 502"),
             "allowlist pass must reach DNS resolution: {status}"
+        );
+
+        // Granted loopback endpoint: the range filter carves out
+        // exactly the addresses the allowlist names, the tunnel is
+        // established, and the relay round-trips through the real
+        // host-side listener.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let connect_req = format!("CONNECT 127.0.0.1:{granted_port} HTTP/1.1\r\n\r\n");
+        stream.write_all(connect_req.as_bytes()).unwrap();
+        let status = read_http_status(&mut stream);
+        assert!(
+            status.starts_with("HTTP/1.1 200"),
+            "a granted loopback endpoint must tunnel: {status}"
+        );
+        stream.write_all(b"RELAYOK").unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut relayed = [0u8; 7];
+        stream.read_exact(&mut relayed).unwrap();
+        assert_eq!(&relayed, b"RELAYOK", "the tunnel must relay");
+
+        // The port next to the grant: same host, no grant -- the
+        // range filter keeps rejecting it.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let connect_req = format!("CONNECT 127.0.0.1:{ungranted_port} HTTP/1.1\r\n\r\n");
+        stream.write_all(connect_req.as_bytes()).unwrap();
+        let status = read_http_status(&mut stream);
+        assert!(
+            status.starts_with("HTTP/1.1 403"),
+            "an un-granted port on a granted host must stay refused: {status}"
         );
 
         arapuca::bridge::cleanup_connect_proxy(Some(pid), pidfd, &Some(sock));

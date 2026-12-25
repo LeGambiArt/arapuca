@@ -1248,6 +1248,47 @@ impl AllowedHost {
             self.host == host
         }
     }
+
+    /// Whether this rule grants a connection to `ip` on `port` by
+    /// naming the loopback endpoint itself: a loopback IPv4 literal
+    /// equal to the resolved address, or the name `localhost`
+    /// (which can only resolve to loopback).
+    ///
+    /// The CONNECT proxy's range filter uses this as its only
+    /// loopback exception: the allowlist is the trust boundary, and
+    /// an operator naming `127.0.0.1:8081` grants exactly that
+    /// endpoint. Every other shape — a public hostname that happens
+    /// to resolve into a denied range, a suffix domain — grants
+    /// nothing here, so the anti-pivot filter keeps rejecting those
+    /// resolutions.
+    pub fn grants_loopback_ip(&self, ip: &std::net::IpAddr, port: u16) -> bool {
+        if self.port != port {
+            return false;
+        }
+        // Canonicalize IPv4-mapped IPv6 to its inner IPv4 so a
+        // `::ffff:127.0.0.1` resolution compares equal to a granted
+        // `127.0.0.1`. Only the mapped form converts: the broader
+        // `to_ipv4()` would also collapse the deprecated
+        // IPv4-compatible form, turning `::1` into `0.0.0.1` before
+        // the loopback check runs.
+        let canonical = match ip {
+            std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(*v4),
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => std::net::IpAddr::V6(*v6),
+            },
+        };
+        match canonical {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    && (self.host == "localhost"
+                        || self.host.parse::<std::net::Ipv4Addr>() == Ok(v4))
+            }
+            // `::1` is reachable only through a `localhost` grant:
+            // the hostname validators accept no IPv6 literals.
+            std::net::IpAddr::V6(v6) => v6.is_loopback() && self.host == "localhost",
+        }
+    }
 }
 
 /// Validate a caller-supplied allowed-host name.
@@ -1527,6 +1568,27 @@ fn is_ipv6_unique_local(ip: &std::net::Ipv6Addr) -> bool {
     (seg[0] & 0xfe00) == 0xfc00
 }
 
+/// Whether `addr` may be connected for a request to `host:port`:
+/// the range filter's anti-pivot check, with the allowlist's
+/// loopback grants carved out. Only the rule that matched the
+/// requested host can grant a loopback address -- an unrelated
+/// `localhost` entry must not turn a granted public name's loopback
+/// resolution into a pivot, so a suffix rule whose DNS the workload
+/// author controls cannot borrow a co-occurring loopback grant on
+/// the same port. The allowlist STRING gate must have passed before
+/// this is called.
+fn addr_allowed_for_request(
+    host: &str,
+    port: u16,
+    addr: &std::net::SocketAddr,
+    allowlist: &[AllowedHost],
+) -> bool {
+    is_safe_resolved_ip(&addr.ip())
+        || allowlist
+            .iter()
+            .any(|h| h.matches(host, port) && h.grants_loopback_ip(&addr.ip(), port))
+}
+
 /// RAII guard for the connection counter.
 struct ConnectionGuard {
     active: Arc<AtomicUsize>,
@@ -1642,8 +1704,14 @@ fn handle_connect(mut uds: UnixStream, allowlist: &[AllowedHost]) -> io::Result<
         })?
         .collect();
 
-    // Find a safe address to connect to.
-    let safe_addr = addrs.iter().find(|a| is_safe_resolved_ip(&a.ip()));
+    // Find a safe address to connect to. The range filter is the
+    // anti-pivot defense (an allowlisted public hostname that
+    // resolves into a denied range must not connect); a loopback
+    // address that an entry names directly is a deliberate grant,
+    // not a pivot, so it is carved out here.
+    let safe_addr = addrs
+        .iter()
+        .find(|a| addr_allowed_for_request(host_normalized, port, a, allowlist));
 
     let Some(&target_addr) = safe_addr else {
         let _ = uds.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
@@ -3293,6 +3361,98 @@ mod tests {
         assert!(!rule.matches("api.example.com", 8443));
         assert!(!rule.matches("other.example.com", 443));
         assert!(!rule.matches("evil-api.example.com", 443));
+    }
+
+    #[test]
+    fn allowed_host_grants_loopback_ip() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        // An IP-literal rule grants exactly that address.
+        let rule = AllowedHost::new("127.0.0.1".into(), 8081);
+        assert!(rule.grants_loopback_ip(&ip("127.0.0.1"), 8081));
+        // Mapped spelling canonicalizes to the inner IPv4.
+        assert!(rule.grants_loopback_ip(&ip("::ffff:127.0.0.1"), 8081));
+        // Port must match the grant.
+        assert!(!rule.grants_loopback_ip(&ip("127.0.0.1"), 8082));
+        // Other loopback addresses are not granted by this rule.
+        assert!(!rule.grants_loopback_ip(&ip("127.0.0.2"), 8081));
+        // Non-loopback addresses are never granted here.
+        assert!(!rule.grants_loopback_ip(&ip("10.0.0.1"), 8081));
+
+        // `localhost` grants the loopback family the name resolves
+        // to, on the granted port only.
+        let localhost = AllowedHost::new("localhost".into(), 8081);
+        assert!(localhost.grants_loopback_ip(&ip("127.0.0.1"), 8081));
+        assert!(localhost.grants_loopback_ip(&ip("::1"), 8081));
+        assert!(!localhost.grants_loopback_ip(&ip("127.0.0.1"), 8082));
+
+        // A public hostname grants nothing: an allowlisted name that
+        // resolves into a denied range is a pivot, not a grant.
+        let public = AllowedHost::new("api.example.com".into(), 443);
+        assert!(!public.grants_loopback_ip(&ip("127.0.0.1"), 443));
+        assert!(!public.grants_loopback_ip(&ip("169.254.169.254"), 443));
+        // Suffix domains never grant loopback either.
+        let suffix = AllowedHost::new(".googleapis.com".into(), 443);
+        assert!(!suffix.grants_loopback_ip(&ip("127.0.0.1"), 443));
+    }
+
+    #[test]
+    fn loopback_carve_out_requires_the_matching_rule() {
+        use std::net::SocketAddr;
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+
+        // A suffix rule plus an unrelated localhost grant on the same
+        // port: a public name resolving into loopback must NOT borrow
+        // the unrelated grant -- its own rule grants nothing there.
+        let allowlist = vec![
+            AllowedHost::new(".example.dev".into(), 8081),
+            AllowedHost::new("localhost".into(), 8081),
+        ];
+        assert!(!addr_allowed_for_request(
+            "attacker.example.dev",
+            8081,
+            &addr("127.0.0.5:8081"),
+            &allowlist,
+        ));
+        // The same request resolving publicly is fine -- the range
+        // filter passes it on its own.
+        assert!(addr_allowed_for_request(
+            "attacker.example.dev",
+            8081,
+            &addr("93.184.216.34:8081"),
+            &allowlist,
+        ));
+        // A loopback request uses the grant that matched it.
+        assert!(addr_allowed_for_request(
+            "localhost",
+            8081,
+            &addr("127.0.0.1:8081"),
+            &allowlist,
+        ));
+
+        // An IP-literal grant carves out exactly that address, and
+        // only for the request it matches.
+        let literals = vec![AllowedHost::new("127.0.0.1".into(), 8081)];
+        assert!(addr_allowed_for_request(
+            "127.0.0.1",
+            8081,
+            &addr("127.0.0.1:8081"),
+            &literals,
+        ));
+        assert!(!addr_allowed_for_request(
+            "127.0.0.1",
+            8081,
+            &addr("127.0.0.2:8081"),
+            &literals,
+        ));
+        // A denied range stays denied even when the rule matches.
+        assert!(!addr_allowed_for_request(
+            "localhost",
+            8081,
+            &addr("169.254.169.254:8081"),
+            &[AllowedHost::new("localhost".into(), 8081)],
+        ));
     }
 
     #[test]

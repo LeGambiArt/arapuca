@@ -12,6 +12,38 @@ use std::path::PathBuf;
 /// Exact standalone-wrapper enforcement contract, independent of serde.
 pub const UNIX_SOCKET_CAPABILITY: &str = "arapuca unix-socket-denial-v1\n";
 
+/// The NO_PROXY value for the target's proxy environment: the
+/// launcher-set override when allowed-hosts grants carve loopback
+/// endpoints out of the default exclusions, validated here because
+/// the wrapper env is the trust boundary for what the target sees.
+/// An unset or malformed value falls back to the default -- the
+/// fail-closed direction keeps loopback direct, which can only cost
+/// reachability the launcher never granted.
+#[cfg(target_os = "linux")]
+fn proxy_no_proxy_from_env() -> String {
+    const DEFAULT: &str = crate::env::LOOPBACK_NO_PROXY;
+    let value = match std::env::var("ARAPUCA_PROXY_NO_PROXY") {
+        Ok(v) => v,
+        Err(_) => return DEFAULT.to_string(),
+    };
+    let valid = value.is_empty()
+        || value.split(',').all(|token| {
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b':' || b == b'-')
+        });
+    if valid {
+        value
+    } else {
+        // An empty value is valid (nothing is excluded); garbage is
+        // not. Say so and keep the default rather than forwarding
+        // attacker-shaped env text into the target.
+        write_stderr("arapuca: invalid ARAPUCA_PROXY_NO_PROXY, keeping default\n");
+        DEFAULT.to_string()
+    }
+}
+
 /// Parse the trusted wrapper policy transport, rejecting malformed values.
 pub fn deny_unix_sockets_from_env() -> crate::Result<bool> {
     match std::env::var("ARAPUCA_DENY_UNIX_SOCKETS") {
@@ -994,18 +1026,21 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                     }
                 };
                 let proxy = format!("http://127.0.0.1:{bridge_port}");
-                // Loopback must stay direct: the bridge is the only
-                // listener on the namespace's loopback, so proxying a
-                // loopback destination through it loops back into the
-                // bridge. Env-honoring clients that CONNECT-tunnel
-                // http origins (undici's EnvHttpProxyAgent with
-                // proxyTunnel) would otherwise wrap their
-                // bridge-directed traffic in a CONNECT the far end
-                // of the relay cannot answer.
-                // Loopback hosts always excluded from the proxy vars:
-                // the bridge is the namespace's only loopback listener,
-                // so a loopback destination routed through it is a loop.
-                const LOOPBACK_NO_PROXY: &str = "127.0.0.1,localhost,::1";
+                // Loopback stays direct by default: the bridge is
+                // the only listener on the namespace's loopback, so
+                // proxying a loopback destination through it loops
+                // back into the bridge. Env-honoring clients that
+                // CONNECT-tunnel http origins (undici's
+                // EnvHttpProxyAgent with proxyTunnel) would
+                // otherwise wrap their bridge-directed traffic in a
+                // CONNECT the far end of the relay cannot answer.
+                // The exception: allowed-hosts entries that grant a
+                // loopback endpoint reach the host's local services
+                // THROUGH the proxy (inside the namespace, direct
+                // loopback connects reach nothing), so the launcher
+                // computes the exclusions with those grants removed
+                // and passes them here.
+                let loopback_no_proxy = proxy_no_proxy_from_env();
                 // The proxy vars ride the execve envp below, replacing
                 // any caller value (env readers resolve the first entry
                 // of a duplicated key, so the collection drops the
@@ -1019,8 +1054,8 @@ pub fn run_wrapper_path(args: &[String]) -> ! {
                     (b"HTTPS_PROXY".to_vec(), proxy.clone().into_bytes()),
                     (b"http_proxy".to_vec(), proxy.clone().into_bytes()),
                     (b"https_proxy".to_vec(), proxy.into_bytes()),
-                    (b"NO_PROXY".to_vec(), LOOPBACK_NO_PROXY.as_bytes().to_vec()),
-                    (b"no_proxy".to_vec(), LOOPBACK_NO_PROXY.as_bytes().to_vec()),
+                    (b"NO_PROXY".to_vec(), loopback_no_proxy.clone().into_bytes()),
+                    (b"no_proxy".to_vec(), loopback_no_proxy.into_bytes()),
                 ];
                 audit_layer(audit_fd, "ProxyBridge", true, None);
             }
