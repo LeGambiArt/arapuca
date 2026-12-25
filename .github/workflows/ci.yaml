@@ -15,11 +15,24 @@ permissions:
 
 jobs:
   check-linux:
+    # One job per platform for the full pipeline: the split into a
+    # check job plus a dependent integration job bought only the
+    # second job's startup as fail-fast savings -- the checks run
+    # first here and short-circuit at the same point -- while it cost
+    # a second runner-acquisition lottery per run, which the macOS
+    # runner shortage punishes with queue cancellations.
     runs-on: ubuntu-latest
-    container: registry.fedoraproject.org/fedora:latest
+    container:
+      image: registry.fedoraproject.org/fedora:latest
+      # The unotify supervisor duplicates the wrapper's seccomp
+      # listener fd with pidfd_getfd(2), which Docker's default
+      # seccomp profile gates on CAP_SYS_PTRACE. Without the
+      # capability every supervisor-mode test fails with
+      # "pidfd_getfd failed".
+      options: --cap-add SYS_PTRACE
     steps:
       - name: Install deps
-        run: dnf install -y gcc make git-core cargo clippy rustfmt libkrun-devel openssl-devel clang-devel qemu-img cbindgen
+        run: dnf install -y gcc make git-core cargo clippy rustfmt libkrun-devel openssl-devel clang-devel qemu-img cbindgen python3 iproute strace
 
       - uses: actions/checkout@v7.0.1
 
@@ -37,32 +50,24 @@ jobs:
           # ownership unless it is named explicitly.
           git -c safe.directory="$PWD" diff --exit-code include/arapuca.h
 
+      - name: Integration tests
+        run: chmod +x scripts/run-integration-tests.sh && make test-integration
+
   check-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - name: Check (fmt + clippy + unit tests)
-        run: make check
-
-  integration-macos:
-    # The darwin suite carries the fd-inheritance and Seatbelt
-    # oracles; without this job they execute nowhere in CI and
-    # regressions surface only on a developer machine that happens
-    # to set the guard. ARAPUCA_TEST_SEATBELT_DENIALS opts into the
-    # live denial-capture tests; the pinned macOS 27 image below is
-    # what makes the delivery path exercisable on a runner.
-    # macos_network_listeners is the darwin counterpart of the
-    # Linux loopback-egress suite and runs unguarded. The loopback
-    # egress suite itself is Linux-only and stays in the Linux leg.
-    needs: check-macos
-    # The denial tests spawn `log stream` subprocesses and sleep
-    # out delivery tails; a regression that hangs one would burn
-    # hours of 10x-billed macOS runner time under the 6h default.
+    # Full darwin pipeline in one job (see check-linux for why one
+    # job per platform). The darwin suite carries the fd-inheritance
+    # and Seatbelt oracles; before it ran here they executed nowhere
+    # in CI and regressions surfaced only on a developer machine
+    # that happened to set the guard.
+    #
+    # ARAPUCA_TEST_SEATBELT_DENIALS opts into the live
+    # denial-capture tests; the pinned macOS 27 image is what makes
+    # the delivery path exercisable on a runner. The loopback-egress
+    # suite is Linux-only and stays in the Linux leg.
+    #
+    # The denial tests spawn `log stream` subprocesses and sleep out
+    # delivery tails; a regression that hangs one would burn hours of
+    # 10x-billed macOS runner time under the 6h default.
     timeout-minutes: 30
     # Pinned image, not macos-latest: the oracles here are macOS-
     # version-sensitive. macOS 26 (what macos-latest gives today)
@@ -75,6 +80,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check (fmt + clippy + unit tests)
+        run: make check
 
       - name: Darwin integration tests
         env:
@@ -122,26 +132,6 @@ jobs:
 
       - name: Build (x86_64-unknown-linux-musl)
         run: cargo build --locked --target x86_64-unknown-linux-musl
-
-  integration:
-    runs-on: ubuntu-latest
-    container:
-      image: registry.fedoraproject.org/fedora:latest
-      # The unotify supervisor duplicates the wrapper's seccomp
-      # listener fd with pidfd_getfd(2), which Docker's default
-      # seccomp profile gates on CAP_SYS_PTRACE. Without the
-      # capability every supervisor-mode test fails with
-      # "pidfd_getfd failed".
-      options: --cap-add SYS_PTRACE
-    needs: check-linux
-    steps:
-      - name: Install deps
-        run: dnf install -y gcc make cargo openssl-devel python3 iproute strace
-
-      - uses: actions/checkout@v7.0.1
-
-      - name: Integration tests
-        run: chmod +x scripts/run-integration-tests.sh && make test-integration
 
   audit:
     # Deliberately not on pull requests: a new advisory against
