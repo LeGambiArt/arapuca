@@ -49,6 +49,40 @@ jobs:
       - name: Check (fmt + clippy + unit tests)
         run: make check
 
+  integration-macos:
+    # The darwin suite carries the fd-inheritance and Seatbelt
+    # oracles; without this job they execute nowhere in CI and
+    # regressions surface only on a developer machine that happens
+    # to set the guard. ARAPUCA_TEST_SEATBELT_DENIALS opts into the
+    # live denial-capture tests; the pinned macOS 27 image below is
+    # what makes the delivery path exercisable on a runner.
+    # macos_network_listeners is the darwin counterpart of the
+    # Linux loopback-egress suite and runs unguarded. The loopback
+    # egress suite itself is Linux-only and stays in the Linux leg.
+    needs: check-macos
+    # The denial tests spawn `log stream` subprocesses and sleep
+    # out delivery tails; a regression that hangs one would burn
+    # hours of 10x-billed macOS runner time under the 6h default.
+    timeout-minutes: 30
+    # Pinned image, not macos-latest: the oracles here are macOS-
+    # version-sensitive. macOS 26 (what macos-latest gives today)
+    # neither streams sandbox violation records to the capture nor
+    # normalizes the v4-mapped loopback spelling in the "localhost"
+    # matcher; both work on 27. Pin the major version so a runner
+    # image bump cannot silently change what the oracles assert.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+
+      - name: Darwin integration tests
+        env:
+          ARAPUCA_TEST_SEATBELT_DENIALS: '1'
+        run: |
+          cargo test --locked --test darwin
+          cargo test --locked --test macos_network_listeners
+
   check-windows:
     runs-on: windows-latest
     steps:
