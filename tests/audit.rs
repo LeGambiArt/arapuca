@@ -807,3 +807,158 @@ fn noexec_mount_target_is_rejected_by_the_pre_flight() {
     let names = event_names(&events);
     assert!(!names.contains(&"ProcessStarted"), "{names:?}");
 }
+
+// ── Unotify audit pipe overflow ────────────────────────────────
+//
+// The supervisor writes every intercepted openat as an audit line to
+// an O_NONBLOCK pipe. Drained only at wait(), the pipe overflows on
+// any real workload (npm's loading phase alone produces ~50KB of
+// events) and the tail -- the postinstall denials, the entire point
+// of behavioral auditing -- is silently lost. The capture drains the
+// pipe during the run; these oracles pin both halves: the tail
+// survives a flood that exceeds the pipe capacity, and a drop
+// beyond the capture's own bound is marked in the audit stream.
+
+#[cfg(all(seccomp_supported, feature = "serde"))]
+fn unotify_audit_ready() -> bool {
+    if !arapuca::unotify::unotify_available() {
+        eprintln!("skipping: unotify not supported on this kernel");
+        return false;
+    }
+    if !netns_available() {
+        eprintln!("skipping: user namespaces unavailable; unotify audit remains unverified");
+        return false;
+    }
+    if !std::process::Command::new("python3")
+        .arg("-c")
+        .arg("pass")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: python3 unavailable");
+        return false;
+    }
+    true
+}
+
+#[cfg(all(seccomp_supported, feature = "serde"))]
+fn unotify_audit_config(sink: Arc<dyn AuditSink>) -> Config {
+    let mut cfg = basic_config(sink);
+    cfg.profile.audit_file_access = true;
+    cfg.task_id = "audit-unotify-overflow".into();
+    cfg
+}
+
+/// A workload whose event volume dwarfs the pipe: each openat is one
+/// audit line (~90 bytes), so this produces ~450KB against a 64KB
+/// pipe. The denied open at the end is the tail that must survive.
+#[cfg(all(seccomp_supported, feature = "serde"))]
+fn flood_script(flood_opens: usize, denied_path: &str) -> String {
+    format!(
+        "import os\n\
+         for _ in range({flood_opens}):\n\
+         \x20   fd = os.open('/etc/hosts', os.O_RDONLY)\n\
+         \x20   os.close(fd)\n\
+         try:\n\
+         \x20   os.open({denied_path:?}, os.O_RDONLY)\n\
+         except PermissionError:\n\
+         \x20   pass\n"
+    )
+}
+
+#[cfg(all(seccomp_supported, feature = "serde"))]
+fn file_access_count(events: &[AuditEvent], needle: &str) -> usize {
+    events
+        .iter()
+        .filter(|e| match e {
+            AuditEvent::FileAccess { path, .. } => path.contains(needle),
+            _ => false,
+        })
+        .count()
+}
+
+#[cfg(all(seccomp_supported, feature = "serde"))]
+#[test]
+fn unotify_audit_tail_survives_a_flooded_pipe() {
+    if !unotify_audit_ready() {
+        return;
+    }
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret = secret_dir.path().join("secret.txt");
+    std::fs::write(&secret, "should-not-read").unwrap();
+
+    let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+    let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+    let cfg = unotify_audit_config(sink);
+
+    let sb = new().unwrap();
+    let script = flood_script(5000, secret.to_str().unwrap());
+    let mut proc = sb
+        .launch(&cfg, "/usr/bin/python3", &["-c", &script])
+        .unwrap();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+    assert!(status.success(), "the workload itself must succeed");
+
+    let events = vec_sink.0.lock().unwrap();
+    // Non-vacuous flood: the events actually flowed through.
+    let flood = file_access_count(&events, "/etc/hosts");
+    assert!(
+        flood >= 4000,
+        "the flood events must arrive, got only {flood} of 5000"
+    );
+    // The oracle: the denied tail, written after the flood, arrives.
+    let tail = file_access_count(&events, "secret.txt");
+    assert_eq!(tail, 1, "the denied tail must survive the flood");
+    // Nothing was lost on this path: no drop marker.
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AuditEvent::DenialsDropped { .. })),
+        "a drain that keeps up must not report drops: {} events",
+        events.len()
+    );
+}
+
+#[cfg(all(seccomp_supported, feature = "serde"))]
+#[test]
+fn unotify_capture_overflow_is_visible() {
+    if !unotify_audit_ready() {
+        return;
+    }
+    let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+    let sink: Arc<dyn AuditSink> = Arc::clone(&vec_sink) as Arc<dyn AuditSink>;
+    let cfg = unotify_audit_config(sink);
+
+    let sb = new().unwrap();
+    // Beyond the capture channel's capacity: the reader keeps the
+    // pipe empty, but the channel bound is deliberate (bounded
+    // memory), and the overflow must surface as a DenialsDropped
+    // event instead of vanishing.
+    let script = flood_script(30_000, "/etc/hosts");
+    let mut proc = sb
+        .launch(&cfg, "/usr/bin/python3", &["-c", &script])
+        .unwrap();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+    assert!(status.success(), "the workload itself must succeed");
+
+    let events = vec_sink.0.lock().unwrap();
+    let dropped: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, AuditEvent::DenialsDropped { .. }))
+        .collect();
+    assert!(
+        !dropped.is_empty(),
+        "30k events against a bounded channel must report the loss; got {} events",
+        events.len()
+    );
+    match &dropped[0] {
+        AuditEvent::DenialsDropped { count, .. } => {
+            assert!(*count > 0, "the marker carries the dropped count");
+        }
+        _ => panic!("expected DenialsDropped"),
+    }
+}

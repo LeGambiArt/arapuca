@@ -40,9 +40,12 @@ pub struct Process {
     /// DNS audit pipe read end. Read in wait() after child exits.
     #[cfg(target_os = "linux")]
     pub(crate) dns_audit_pipe: Option<std::os::unix::io::OwnedFd>,
-    /// Unotify audit pipe read end. Read in wait() after child exits.
+    /// Live unotify audit capture (Linux): a reader thread drains
+    /// the supervisor's audit pipe during the run so the pipe cannot
+    /// overflow, and wait() parses the buffered lines. None when no
+    /// unotify audit pipe was created for the launch.
     #[cfg(target_os = "linux")]
-    pub(crate) unotify_audit_pipe: Option<std::os::unix::io::OwnedFd>,
+    pub(crate) unotify_capture: Option<UnotifyCapture>,
     /// pidfd for the sandboxed process (Linux 5.3+). Enables
     /// race-free signaling via pidfd_send_signal. None on older
     /// kernels or non-Linux platforms.
@@ -522,78 +525,72 @@ impl Process {
     #[cfg(target_os = "linux")]
     #[cfg_attr(not(feature = "serde"), allow(unused_variables))]
     fn read_unotify_audit_pipe(&mut self, pid: u32) {
-        let owned_fd = match self.unotify_audit_pipe.take() {
-            Some(fd) => fd,
+        let mut capture = match self.unotify_capture.take() {
+            Some(c) => c,
             None => return,
         };
-
         let ctx = match self.audit_ctx.as_ref() {
             Some(ctx) => ctx,
-            None => return,
-        };
-
-        // Same read pattern as read_dns_audit_pipe: poll + nonblock + drain.
-        use std::os::unix::io::AsRawFd;
-        let raw_fd = owned_fd.as_raw_fd();
-
-        let mut pfd = libc::pollfd {
-            fd: raw_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let poll_ret = loop {
-            let ret = unsafe { libc::poll(&mut pfd, 1, 1000) };
-            if ret >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                break ret;
+            None => {
+                // No sink to parse for; still stop the reader so the
+                // thread and its descriptor do not linger.
+                capture.stop_reader();
+                return;
             }
         };
-        if poll_ret <= 0 {
-            return;
+
+        // The supervisor outlives the wrapper by milliseconds and
+        // flushes its summary lines on exit; the reader sees EOF when
+        // every writer is gone. Wait for that with a ceiling, then
+        // stop the reader. A capture that never reaches EOF has an
+        // unknowable tail -- whatever a still-open writer keeps
+        // writing lands in a pipe whose reader is gone, and the
+        // writer's own overflow summary cannot flush either -- so it
+        // is marked as a drop rather than passed off as complete.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !capture.reader_done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
+        let reader_finished = capture.reader_done();
+        capture.stop_reader();
 
-        unsafe {
-            let flags = libc::fcntl(raw_fd, libc::F_GETFL);
-            if flags >= 0 {
-                libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
+        let lines = capture.take_lines();
+        let dropped = capture.dropped_count();
+
+        let mut text = String::with_capacity(lines.len() * 96);
+        for line in &lines {
+            text.push_str(line);
+            text.push('\n');
         }
+        emit_unotify_bytes(ctx, pid, text.as_bytes());
 
-        const MAX_AUDIT_DRAIN: usize = 16 * 1024 * 1024;
-        let mut data = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            if data.len() >= MAX_AUDIT_DRAIN {
-                log::warn!("unotify audit pipe: truncating at {MAX_AUDIT_DRAIN} bytes");
-                break;
-            }
-            let n = unsafe { libc::read(raw_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                data.extend_from_slice(&buf[..n as usize]);
-            } else if n == 0 {
-                break;
+        // The reader discards lines at channel capacity, and a
+        // cancelled reader loses everything a still-open writer keeps
+        // writing; both are holes in the consumer's audit trail, so
+        // both are marked the same way the writer-side drops are. An
+        // unfinished capture cannot know its count -- the writer is
+        // still holding the pipe -- so the marker reports the known
+        // drops and at least one unknown loss.
+        let count = if reader_finished {
+            dropped
+        } else {
+            dropped.max(1)
+        };
+        if count > 0 {
+            let reason = if reader_finished {
+                "capture buffer full"
             } else {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.kind() == std::io::ErrorKind::WouldBlock {
-                    let mut pfd2 = libc::pollfd {
-                        fd: raw_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    let ret = unsafe { libc::poll(&mut pfd2, 1, 1000) };
-                    if ret <= 0 {
-                        break;
-                    }
-                    continue;
-                }
-                break;
+                "capture closed before EOF"
+            };
+            log::warn!("unotify: {count} audit events dropped ({reason})");
+            if let Err(e) = ctx.emit(AuditEvent::DenialsDropped {
+                timestamp: ctx.timestamp(),
+                pid,
+                count,
+            }) {
+                log::error!("audit emit failed: {e}");
             }
         }
-        drop(owned_fd);
-
-        emit_unotify_bytes(ctx, pid, &data);
     }
 
     #[cfg(all(not(target_os = "linux"), not(windows)))]
@@ -861,7 +858,9 @@ impl Drop for Process {
         #[cfg(target_os = "linux")]
         drop(self.dns_audit_pipe.take());
         #[cfg(target_os = "linux")]
-        drop(self.unotify_audit_pipe.take());
+        if let Some(mut capture) = self.unotify_capture.take() {
+            capture.stop_reader();
+        }
 
         #[cfg(target_os = "linux")]
         crate::bridge::cleanup_connect_proxy(
@@ -1142,6 +1141,231 @@ fn emit_unotify_bytes(_ctx: &crate::audit::AuditContext, _pid: u32, data: &[u8])
             "unotify audit: {} bytes discarded (compile with 'serde' feature to emit events)",
             data.len()
         );
+    }
+}
+
+/// Bounded capacity for the unotify audit capture channel. The
+/// reader drains the pipe continuously, so the channel is the only
+/// accumulation point; beyond this the reader counts drops (which
+/// surface as `DenialsDropped` events) instead of growing without
+/// limit. An npm-class install produces a few hundred events; this
+/// holds twenty times that before dropping.
+#[cfg(target_os = "linux")]
+pub(crate) const UNOTIFY_CAPTURE_CAPACITY: usize = 8192;
+
+/// Ceiling for a single buffered line in the reader thread. Real
+/// unotify lines are a few hundred bytes of JSON; anything past
+/// this without a newline is a misbehaving writer, not an event,
+/// so the bytes are dropped (and counted like a channel-full
+/// drop) instead of growing the buffer without limit.
+#[cfg(target_os = "linux")]
+const MAX_PENDING_LINE: usize = 1024 * 1024;
+
+/// Account a buffered partial line as a lost event and discard it.
+/// The EOF exit sends `pending` as a final event instead -- there the
+/// writer is gone, so the bytes are a complete-as-they-get line. On
+/// every other exit (cancel, poll error, read error) a writer may
+/// still be mid-line, so the bytes are a lost event, not a
+/// truncated one: count them like a channel-full drop.
+#[cfg(target_os = "linux")]
+fn discard_pending(
+    pending: &mut Vec<u8>,
+    drop_count: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    if !pending.is_empty() {
+        drop_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        pending.clear();
+    }
+}
+
+/// Live unotify audit capture (Linux): a reader thread that drains
+/// the supervisor's O_NONBLOCK audit pipe for the whole run and
+/// buffers complete lines in a bounded channel.
+///
+/// Without it the pipe was read only at `wait()`: a workload that
+/// produces more events than the pipe holds (an npm install's
+/// loading phase alone overflows the default 64KB) lost every event
+/// that hit a full pipe -- guaranteed to include the postinstall
+/// tail, the part behavioral auditing exists for. The writer never
+/// blocks (O_NONBLOCK is load-bearing: a blocking write would wedge
+/// the supervisor's notification loop), so the reader side must
+/// keep up instead.
+#[cfg(target_os = "linux")]
+pub(crate) struct UnotifyCapture {
+    lines: std::sync::mpsc::Receiver<String>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    /// Set by the reader thread when it exits (EOF, error, or
+    /// cancel). The drain waits on it: EOF means every writer is
+    /// gone and the tail has been read.
+    reader_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Set by the drain or Drop to stop the reader between polls.
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Lines discarded because the channel was full.
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(target_os = "linux")]
+impl UnotifyCapture {
+    /// Start the reader thread on the pipe's read end. The thread
+    /// owns the descriptor: it closes when the thread exits, so a
+    /// never-waited `Process` drop leaks nothing once the reader
+    /// stops.
+    pub(crate) fn spawn(read_fd: std::os::unix::io::OwnedFd) -> Self {
+        use std::os::unix::io::AsRawFd;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::sync_channel;
+
+        let raw = read_fd.as_raw_fd();
+        // Non-blocking reads: after a poll wakeup the read can only
+        // return what is already buffered, never block.
+        // SAFETY: fcntl on a valid descriptor owned by this scope.
+        unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let (tx, rx) = sync_channel::<String>(UNOTIFY_CAPTURE_CAPACITY);
+        let reader_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let done_flag = Arc::clone(&reader_done);
+        let cancel_flag = Arc::clone(&cancel);
+        let drop_count = Arc::clone(&dropped);
+
+        let reader = std::thread::spawn(move || {
+            // read_fd moves in here; it closes when the thread ends.
+            let _fd = read_fd;
+            let mut pending: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            'outer: loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    discard_pending(&mut pending, &drop_count);
+                    break;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: raw,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: pfd is a valid stack-local pollfd.
+                let ret = unsafe { libc::poll(&mut pfd, 1, 250) };
+                if ret == 0 {
+                    continue;
+                }
+                if ret < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    discard_pending(&mut pending, &drop_count);
+                    break;
+                }
+                if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                    discard_pending(&mut pending, &drop_count);
+                    break;
+                }
+                // Drain everything currently readable; EOF (all
+                // writers gone) exits through read() == 0.
+                loop {
+                    // The drain may cancel while a writer keeps the
+                    // pipe non-empty; without this check the drain
+                    // loop would starve the cancel flag and the
+                    // join in stop_reader could block without bound.
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        discard_pending(&mut pending, &drop_count);
+                        break 'outer;
+                    }
+                    // SAFETY: buf is a valid buffer of the given
+                    // length and raw is a valid descriptor.
+                    let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n == 0 {
+                        // A trailing partial line still counts as an
+                        // event if the writer died mid-line.
+                        if !pending.is_empty() {
+                            let line = String::from_utf8_lossy(&pending).into_owned();
+                            if tx.try_send(line).is_err() {
+                                drop_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        break 'outer;
+                    }
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            break;
+                        }
+                        discard_pending(&mut pending, &drop_count);
+                        break 'outer;
+                    }
+                    pending.extend_from_slice(&buf[..n as usize]);
+                    while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                        let line: Vec<u8> = pending.drain(..=pos).collect();
+                        let line = String::from_utf8_lossy(&line).into_owned();
+                        let line = line.trim_end_matches('\n').to_string();
+                        if tx.try_send(line).is_err() {
+                            drop_count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    // No newline yet. Drop a line past the ceiling
+                    // instead of buffering without bound: the bytes
+                    // count as one lost event, and whatever partial
+                    // line follows is skipped downstream as
+                    // malformed.
+                    if pending.len() > MAX_PENDING_LINE {
+                        drop_count.fetch_add(1, Ordering::Relaxed);
+                        pending.clear();
+                    }
+                }
+            }
+            done_flag.store(true, Ordering::Release);
+        });
+
+        UnotifyCapture {
+            lines: rx,
+            reader: Some(reader),
+            reader_done,
+            cancel,
+            dropped,
+        }
+    }
+
+    /// Whether the reader thread has exited. EOF (all writers
+    /// closed) is the normal exit; the drain waits for it so the
+    /// supervisor's tail is complete before the events are parsed.
+    fn reader_done(&self) -> bool {
+        self.reader_done.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stop and join the reader. Bounded: the poll timeout is 250ms
+    /// and the cancel check runs inside the drain loop too, so a
+    /// writer that keeps the pipe continuously non-empty cannot hold
+    /// the join open.
+    fn stop_reader(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+
+    /// Lines the reader discarded at channel capacity.
+    fn dropped_count(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Take the buffered lines, in write order.
+    fn take_lines(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(line) = self.lines.try_recv() {
+            out.push(line);
+        }
+        out
     }
 }
 
@@ -2090,7 +2314,7 @@ mod tests {
                 #[cfg(target_os = "linux")]
                 dns_audit_pipe: None,
                 #[cfg(target_os = "linux")]
-                unotify_audit_pipe: None,
+                unotify_capture: None,
                 #[cfg(target_os = "linux")]
                 pidfd: None,
                 #[cfg(target_os = "linux")]
@@ -3145,6 +3369,139 @@ mod tests {
         }
     }
 
+    /// A line past the reader's per-line ceiling is dropped and
+    /// counted, not buffered without bound; the drain's own EOF wait
+    /// bounds the timeline, so the test waits the same way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unotify_capture_drops_a_runaway_line() {
+        use std::io::Write as _;
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        let mut write_file = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+
+        let mut capture = crate::process::UnotifyCapture::spawn(read_fd);
+        // Twice the ceiling with no newline: the reader must drop
+        // and keep draining instead of wedging the blocked writer
+        // (write_all through a 64KB pipe only completes because the
+        // reader keeps up). A terminated line after the runaway
+        // bytes exercises the post-clear path; its exact bytes are
+        // timing-dependent (filler tail may coalesce in), so the
+        // oracle is the drop count.
+        let filler = vec![b'x'; 2 * 1024 * 1024];
+        write_file.write_all(&filler).unwrap();
+        write_file
+            .write_all(b"{\"type\":\"dropped\",\"count\":1}\n")
+            .unwrap();
+        drop(write_file);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !capture.reader_done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        capture.stop_reader();
+        assert!(
+            capture.dropped_count() >= 1,
+            "the runaway bytes must count as drops"
+        );
+    }
+
+    /// A writer that still holds the pipe past the drain's EOF
+    /// ceiling leaves an unknowable tail -- whatever it keeps
+    /// writing lands in a pipe whose reader is gone, and its own
+    /// overflow summary cannot flush either. The drain must mark
+    /// the hole with a DenialsDropped event instead of passing the
+    /// capture off as complete.
+    #[cfg(all(target_os = "linux", feature = "serde"))]
+    #[test]
+    fn unotify_capture_open_writer_past_ceiling_is_marked() {
+        use std::io::Write as _;
+        use std::os::fd::FromRawFd;
+        use std::sync::{Arc, Mutex};
+
+        struct VecSink(Mutex<Vec<crate::audit::AuditEvent>>);
+        impl crate::audit::AuditSink for VecSink {
+            fn emit(&self, event: crate::audit::AuditEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+        // The write end stays open through the drain: the reader
+        // never sees EOF, so the drain must hit its ceiling.
+        let mut write_file = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        write_file
+            .write_all(
+                b"{\"type\":\"file_access\",\"pid\":77,\"path\":\"/x\",\"flags\":0,\"is_write\":false}\n",
+            )
+            .unwrap();
+
+        let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let sink: Arc<dyn crate::audit::AuditSink> = Arc::clone(&vec_sink) as _;
+        let ctx = crate::audit::AuditContext::new(sink, crate::audit::AuditVerbosity::Standard);
+
+        let dir = crate::env::make_tmp_dir("unotify-ceiling-test").unwrap();
+        let child = std::process::Command::new("true")
+            .spawn()
+            .expect("failed to spawn true");
+        let mut process = Process {
+            child: ChildHandle::Managed(child),
+            tmp_dir: dir,
+            cgroup_path: None,
+            cgroup_mgr: None,
+            dns_audit_pipe: None,
+            unotify_capture: Some(crate::process::UnotifyCapture::spawn(read_fd)),
+            connect_proxy_pid: None,
+            connect_proxy_pidfd: None,
+            connect_proxy_socket: None,
+            pidfd: None,
+            target_pid: None,
+            pidns_active: false,
+            waited: false,
+            #[cfg(target_os = "macos")]
+            seatbelt_capture: None,
+            #[cfg(target_os = "macos")]
+            monitor_cancel: None,
+            #[cfg(target_os = "macos")]
+            monitor_handle: None,
+            #[cfg(all(target_os = "linux", feature = "microvm"))]
+            passt: None,
+            pty_master: None,
+            audit_ctx: Some(ctx),
+            final_stats: None,
+        };
+
+        process.read_unotify_audit_pipe(77);
+        drop(write_file);
+
+        let events = vec_sink.0.lock().unwrap();
+        // The event written before the ceiling still flows.
+        assert!(events.iter().any(|e| matches!(
+            e,
+            crate::audit::AuditEvent::FileAccess { path, .. } if path == "/x"
+        )));
+        let dropped: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::DenialsDropped { .. }))
+            .collect();
+        assert_eq!(
+            dropped.len(),
+            1,
+            "an unfinished capture must be marked, got: {events:?}"
+        );
+        match &dropped[0] {
+            crate::audit::AuditEvent::DenialsDropped { count, .. } => {
+                assert!(*count >= 1, "the marker reports at least one loss");
+            }
+            _ => panic!("expected DenialsDropped"),
+        }
+    }
+
     #[cfg(all(target_os = "linux", feature = "serde"))]
     #[test]
     fn dns_audit_pipe_emits_network_blocked() {
@@ -3189,7 +3546,7 @@ mod tests {
                 use std::os::fd::FromRawFd;
                 std::os::fd::OwnedFd::from_raw_fd(pipe_read)
             }),
-            unotify_audit_pipe: None,
+            unotify_capture: None,
             connect_proxy_pid: None,
             connect_proxy_pidfd: None,
             connect_proxy_socket: None,
@@ -3262,7 +3619,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             dns_audit_pipe: None,
             #[cfg(target_os = "linux")]
-            unotify_audit_pipe: None,
+            unotify_capture: None,
             #[cfg(target_os = "linux")]
             pidfd: None,
             #[cfg(target_os = "linux")]
@@ -3317,7 +3674,7 @@ mod tests {
             #[cfg(target_os = "linux")]
             dns_audit_pipe: None,
             #[cfg(target_os = "linux")]
-            unotify_audit_pipe: None,
+            unotify_capture: None,
             #[cfg(target_os = "linux")]
             pidfd: None,
             #[cfg(target_os = "linux")]

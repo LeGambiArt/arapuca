@@ -497,7 +497,7 @@ fn launch_vm(
         #[cfg(target_os = "linux")]
         dns_audit_pipe: None,
         #[cfg(target_os = "linux")]
-        unotify_audit_pipe: None,
+        unotify_capture: None,
         #[cfg(target_os = "linux")]
         pidns_active: false,
         connect_proxy_pid: None,

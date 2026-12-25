@@ -2038,7 +2038,7 @@ impl Sandbox for Linux {
             cgroup_path,
             cgroup_mgr: self.cgroup_mgr.clone(),
             dns_audit_pipe: dns_audit_read_fd,
-            unotify_audit_pipe: unotify_audit_read_fd,
+            unotify_capture: unotify_audit_read_fd.map(crate::process::UnotifyCapture::spawn),
             pidfd,
             target_pid: stored_target_pid,
             pidns_active: effective_use_pidns,
