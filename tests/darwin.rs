@@ -1426,11 +1426,10 @@ fn audit_config(
 /// A strict launch that reads a denied path emits a FileDenied
 /// audit event carrying the kernel-resolved path.
 ///
-/// The launched process itself must be the offender: the violation
-/// record names the offending process, so denials raised by
-/// descendants of the launched process are not reported on current
-/// macOS shapes (record shapes that carry a process-group field
-/// can still match them).
+/// The launched process itself is the offender here. Denials raised
+/// by descendants are attributed through the live process-group
+/// resolution and its own oracle below
+/// (`seatbelt_descendant_file_denial_audited`).
 #[test]
 fn seatbelt_file_denial_audited() {
     if !seatbelt_denial_tests_enabled() {
@@ -1539,5 +1538,83 @@ fn seatbelt_network_denial_audited() {
         assert_eq!(detail.as_deref(), Some("seatbelt-deny"));
     } else {
         panic!("expected NetworkBlocked");
+    }
+}
+
+/// A descendant offender (the npm-spawns-sh-spawns-node shape): the
+/// violation record carries `processID: 0` and names the offender
+/// only in the message text, so the launched-pid scoping alone never
+/// fires. The launch `setsid()`s the target, making the launched pid
+/// the process-group id of the whole tree; the reader resolves
+/// membership live (`getpgid(offender) == launched pid`) while the
+/// offender lives, and the event fires with the launched pid and the
+/// kernel-resolved path.
+///
+/// The offender deliberately outlives the logd delivery tail
+/// (~44ms) by sleeping: an offender whose entire denial-to-exit span
+/// is shorter than the tail (e.g. a bare `cat`) is the documented
+/// unresolvable residual -- macOS offers no pid lookup for a reaped
+/// process, so those records are counted and warned at drain time.
+#[test]
+fn seatbelt_descendant_file_denial_audited() {
+    if !seatbelt_denial_tests_enabled() {
+        eprintln!("skipping: ARAPUCA_TEST_SEATBELT_DENIALS=1 not set");
+        return;
+    }
+
+    let secret_dir = tempfile::tempdir().unwrap();
+    let secret_file = fs::canonicalize(secret_dir.path())
+        .unwrap()
+        .join("secret.txt");
+    fs::write(&secret_file, "should-not-read").unwrap();
+
+    let vec_sink = std::sync::Arc::new(VecSink(std::sync::Mutex::new(Vec::new())));
+    let sink: std::sync::Arc<dyn arapuca::audit::AuditSink> = std::sync::Arc::clone(&vec_sink) as _;
+    let cfg = audit_config("darwin-deny-audit-descendant", sink, true);
+
+    let sb = new().unwrap();
+    // sh forks perl (the trailing `; true` keeps sh from
+    // exec-replacing itself into a single command), so perl is a
+    // real descendant of the launched sh, never the launched pid.
+    // The open failure is a no-op and perl sleeps out the delivery
+    // tail, so the reader resolves it live.
+    let offender = format!(
+        "/usr/bin/perl -e 'open(F, \"<\", {:?}); sleep(1)' ; true",
+        secret_file
+    );
+    let mut proc = sb.launch(&cfg, "/bin/sh", &["-c", &offender]).unwrap();
+    let launched_pid = proc.pid();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+
+    // The offender survives its denial by design (the open failure
+    // is a no-op and perl sleeps out the delivery tail), so the run
+    // itself succeeds; the FileDenied event is the oracle.
+    assert!(
+        status.success(),
+        "the tree must complete: the offender catches its denial: {status:?}"
+    );
+
+    let events = vec_sink.0.lock().unwrap();
+    let denied: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                arapuca::audit::AuditEvent::FileDenied { path, .. }
+                    if path == secret_file.to_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        denied.len(),
+        1,
+        "one FileDenied for the descendant's denied path, got {denied:?}; all events: {:?}",
+        events.len()
+    );
+    if let arapuca::audit::AuditEvent::FileDenied { pid, .. } = &denied[0] {
+        assert_eq!(*pid, launched_pid, "the event carries the launched pid");
+    } else {
+        panic!("expected FileDenied");
     }
 }

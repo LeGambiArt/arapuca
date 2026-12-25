@@ -784,6 +784,7 @@ impl Process {
             ctx,
             pid,
             &capture.lines,
+            &capture.scope,
             capture.emit_network,
             capture.emit_file,
         );
@@ -792,7 +793,11 @@ impl Process {
         // drop marker closes the trail rather than opening it; the
         // events carry denial-time timestamps that predate this
         // report.
-        let dropped = capture.dropped.load(std::sync::atomic::Ordering::Acquire);
+        // The channel and the unresolved buffer each count their own
+        // overflow; both are records the consumer never received, so
+        // one marker covers the total.
+        let dropped = capture.dropped.load(std::sync::atomic::Ordering::Acquire)
+            + capture.scope.dropped_count();
         if dropped > 0 {
             log::warn!(
                 "seatbelt denial capture: {dropped} records dropped \
@@ -1078,6 +1083,10 @@ pub(crate) struct SeatbeltCapture {
     /// reader thread scopes buffered lines to this pid: records
     /// arriving before the launch cannot belong to this sandbox.
     pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// Descendant-scoping state, shared with the drain: the member
+    /// set the reader resolves live and the unresolved buffer it
+    /// fills when the offender exits before the record arrives.
+    scope: std::sync::Arc<SeatbeltMembers>,
     /// Emit NetworkBlocked events from network denials. Mirrors the
     /// historical gate: network-denial capture armed only when
     /// network egress is denied or the consumer asked for network
@@ -1180,6 +1189,8 @@ pub(crate) fn spawn_seatbelt_capture(
     let alive = Arc::clone(&reader_alive);
     let drop_count = Arc::clone(&dropped);
     let scope = Arc::clone(&pid);
+    let members = Arc::new(SeatbeltMembers::default());
+    let scoping = Arc::clone(&members);
     let reader = std::thread::spawn(move || {
         use std::io::BufRead;
         let reader = std::io::BufReader::new(stdout);
@@ -1219,7 +1230,39 @@ pub(crate) fn spawn_seatbelt_capture(
                     && !line.contains(&pgid_field)
                     && !line.contains(&pgid_field_end)
                 {
-                    continue;
+                    // Descendant attribution: a descendant's
+                    // violation record carries processID 0 and names
+                    // the offender only in the message slot. The
+                    // launched pid is the tree's process-group id
+                    // (the launch setsid()s the target), so a live
+                    // getpgid resolves membership while the tree is
+                    // alive; an offender that exited first is
+                    // buffered for the drain-time retry, and a
+                    // foreign group is dropped here.
+                    if seatbelt_process_id(&line) == Some(0) {
+                        let offender = seatbelt_event_message(&line)
+                            .as_deref()
+                            .and_then(seatbelt_message_offender);
+                        match offender {
+                            Some(offender) => match seatbelt_pgid_of(offender) {
+                                Some(pgid) if pgid == pid as i32 => {
+                                    scoping.insert(offender);
+                                }
+                                Some(_) => continue,
+                                None => {
+                                    scoping.buffer_unresolved(
+                                        line.clone(),
+                                        offender,
+                                        SEATBELT_CAPTURE_CAPACITY,
+                                    );
+                                    continue;
+                                }
+                            },
+                            None => continue,
+                        }
+                    } else {
+                        continue;
+                    }
                 }
             }
             if tx.try_send(line).is_err() {
@@ -1236,6 +1279,7 @@ pub(crate) fn spawn_seatbelt_capture(
         reader_alive,
         dropped,
         pid,
+        scope: members,
         emit_network,
         emit_file,
     })
@@ -1395,83 +1439,59 @@ fn emit_seatbelt_denials(
     ctx: &crate::audit::AuditContext,
     pid: u32,
     lines: &std::sync::mpsc::Receiver<String>,
+    scope: &SeatbeltMembers,
     emit_network: bool,
     emit_file: bool,
 ) {
-    let pid_msg = format!("({pid}) deny(");
-    let pid_field = format!("\"processID\":{pid},");
-    let pid_field_end = format!("\"processID\":{pid}}}");
-    let pgid_field = format!("\"processGroupID\":{pid},");
-    let pgid_field_end = format!("\"processGroupID\":{pid}}}");
     let mut foreign_subsystem: u64 = 0;
     let mut rejected: u64 = 0;
     let mut anomalous: u64 = 0;
+    let mut unresolved: u64 = 0;
+    let mut unresolved_foreign: u64 = 0;
+
+    // Drain-time retry: a record whose offender was gone at arrival
+    // gets one more lookup here, inside the grace window -- an
+    // offender that outlived the target (an orphaned descendant)
+    // resolves now. A lookup that lands on a foreign group (the
+    // offender's pid was reused) is counted like a failed one: the
+    // record is lost either way and the trail must say so. A
+    // still-dead offender stays unresolved: counted and warned
+    // below, never silently dropped.
+    for (line, offender) in scope.take_unresolved() {
+        match seatbelt_pgid_of(offender) {
+            Some(pgid) if pgid == pid as i32 => {
+                scope.insert(offender);
+                emit_seatbelt_record(
+                    ctx,
+                    pid,
+                    &line,
+                    Some(offender),
+                    scope,
+                    emit_network,
+                    emit_file,
+                    &mut foreign_subsystem,
+                    &mut rejected,
+                    &mut anomalous,
+                );
+            }
+            Some(_) => unresolved_foreign += 1,
+            None => unresolved += 1,
+        }
+    }
 
     while let Ok(line) = lines.try_recv() {
-        let ours = line.contains(&pid_msg)
-            || line.contains(&pid_field)
-            || line.contains(&pid_field_end)
-            || line.contains(&pgid_field)
-            || line.contains(&pgid_field_end);
-        if !ours || !line.contains("\"category\":\"violation\"") {
-            continue;
-        }
-        let known_subsystem = line.contains("\"subsystem\":\"com.apple.sandbox\"")
-            || line.contains("\"subsystem\":\"com.apple.sandbox.reporting\"");
-        if !known_subsystem {
-            foreign_subsystem += 1;
-            continue;
-        }
-        // The processID field is written by logd and cannot be
-        // chosen through message text: kernel records carry 0 and
-        // records from live processes carry their emitter's pid.
-        // A record naming any other live process is not this
-        // sandbox's, whatever its message text claims.
-        if let Some(owner) = seatbelt_process_id(&line) {
-            if owner != 0 && owner != u64::from(pid) {
-                rejected += 1;
-                continue;
-            }
-        }
-        let Some(msg) = seatbelt_event_message(&line) else {
-            continue;
-        };
-        if seatbelt_is_duplicate_report(&msg) {
-            continue;
-        }
-        let timestamp = seatbelt_log_epoch_ns(&line)
-            .and_then(|wall| wall.checked_sub(ctx.wall_clock_epoch_ns()))
-            .map(crate::audit::AuditTimestamp)
-            .unwrap_or_else(|| ctx.timestamp());
-        let event = match seatbelt_denial_kind(&line, &msg, pid) {
-            SeatbeltDenial::Network {
-                destination,
-                protocol,
-            } if emit_network => Some(AuditEvent::NetworkBlocked {
-                timestamp,
-                pid,
-                destination: crate::audit::sanitize_audit_string(&destination),
-                protocol: crate::audit::sanitize_audit_string(&protocol),
-                detail: Some("seatbelt-deny".into()),
-            }),
-            SeatbeltDenial::File { path, operation } if emit_file => Some(AuditEvent::FileDenied {
-                timestamp,
-                pid,
-                path: crate::audit::sanitize_audit_string(&path),
-                operation: crate::audit::sanitize_audit_string(&operation),
-                detail: Some("seatbelt-deny".into()),
-            }),
-            SeatbeltDenial::Anomaly => {
-                anomalous += 1;
-                None
-            }
-            _ => None,
-        };
-        if let Some(event) = event {
-            if let Err(e) = ctx.emit(event) {
-                log::error!("audit emit failed: {e}");
-            }
-        }
+        emit_seatbelt_record(
+            ctx,
+            pid,
+            &line,
+            None,
+            scope,
+            emit_network,
+            emit_file,
+            &mut foreign_subsystem,
+            &mut rejected,
+            &mut anomalous,
+        );
     }
     if foreign_subsystem > 0 {
         log::debug!(
@@ -1491,6 +1511,273 @@ fn emit_seatbelt_denials(
              did not parse into a known denial shape"
         );
     }
+    if unresolved > 0 {
+        log::warn!(
+            "seatbelt denial capture: {unresolved} descendant records \
+             could not be attributed (the offender exited before the \
+             record arrived and stayed dead); count them as lost"
+        );
+    }
+    if unresolved_foreign > 0 {
+        log::warn!(
+            "seatbelt denial capture: {unresolved_foreign} buffered \
+             descendant records resolved to a foreign process group at \
+             drain time (the offender's pid was reused); count them as lost"
+        );
+    }
+    // Records lost to attribution are denials the consumer never
+    // received: the gap rides the same incompleteness marker as
+    // buffer drops, so an embedding consumer without log capture
+    // sees it.
+    let lost = unresolved + unresolved_foreign;
+    if lost > 0 {
+        if let Err(e) = ctx.emit(AuditEvent::DenialsDropped {
+            timestamp: ctx.timestamp(),
+            pid,
+            count: lost,
+        }) {
+            log::error!("audit emit failed: {e}");
+        }
+    }
+}
+
+/// Classify and emit one scoped violation record.
+///
+/// `resolved_offender` names the pid the drain-time retry resolved
+/// (already inserted into the member set by the caller); `None` for
+/// channel records, where membership is re-derived below.
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+fn emit_seatbelt_record(
+    ctx: &crate::audit::AuditContext,
+    pid: u32,
+    line: &str,
+    resolved_offender: Option<u32>,
+    scope: &SeatbeltMembers,
+    emit_network: bool,
+    emit_file: bool,
+    foreign_subsystem: &mut u64,
+    rejected: &mut u64,
+    anomalous: &mut u64,
+) {
+    let pid_msg = format!("({pid}) deny(");
+    let pid_field = format!("\"processID\":{pid},");
+    let pid_field_end = format!("\"processID\":{pid}}}");
+    let pgid_field = format!("\"processGroupID\":{pid},");
+    let pgid_field_end = format!("\"processGroupID\":{pid}}}");
+    let fast_path = line.contains(&pid_msg)
+        || line.contains(&pid_field)
+        || line.contains(&pid_field_end)
+        || line.contains(&pgid_field)
+        || line.contains(&pgid_field_end);
+    // The classification anchor: the launched pid's own slot, or
+    // the resolved descendant's. The kernel writes the slot between
+    // the process name and the denied operation; anchoring there is
+    // what keeps a crafted process name or a crafted path from
+    // steering the parse.
+    let mut anchor = pid;
+    if !fast_path {
+        // Descendant attribution: the kernel reports a descendant's
+        // violation with processID 0 and the offender only in the
+        // message slot. The record is ours when the offender was
+        // resolved into this sandbox's process group (the member
+        // set is sticky, so dead members still attribute).
+        if seatbelt_process_id(line) != Some(0) {
+            return;
+        }
+        let Some(msg) = seatbelt_event_message(line) else {
+            return;
+        };
+        let Some(offender) = resolved_offender.or_else(|| seatbelt_message_offender(&msg)) else {
+            return;
+        };
+        if offender != pid && !scope.contains(offender) {
+            return;
+        }
+        anchor = offender;
+    }
+    if !line.contains("\"category\":\"violation\"") {
+        return;
+    }
+    let known_subsystem = line.contains("\"subsystem\":\"com.apple.sandbox\"")
+        || line.contains("\"subsystem\":\"com.apple.sandbox.reporting\"");
+    if !known_subsystem {
+        *foreign_subsystem += 1;
+        return;
+    }
+    // The processID field is written by logd and cannot be
+    // chosen through message text: kernel records carry 0 and
+    // records from live processes carry their emitter's pid.
+    // A record naming any other live process is not this
+    // sandbox's, whatever its message text claims.
+    if let Some(owner) = seatbelt_process_id(line) {
+        if owner != 0 && owner != u64::from(pid) {
+            *rejected += 1;
+            return;
+        }
+    }
+    let Some(msg) = seatbelt_event_message(line) else {
+        return;
+    };
+    if seatbelt_is_duplicate_report(&msg) {
+        return;
+    }
+    let timestamp = seatbelt_log_epoch_ns(line)
+        .and_then(|wall| wall.checked_sub(ctx.wall_clock_epoch_ns()))
+        .map(crate::audit::AuditTimestamp)
+        .unwrap_or_else(|| ctx.timestamp());
+    let event = match seatbelt_denial_kind(line, &msg, anchor) {
+        SeatbeltDenial::Network {
+            destination,
+            protocol,
+        } if emit_network => Some(AuditEvent::NetworkBlocked {
+            timestamp,
+            pid,
+            destination: crate::audit::sanitize_audit_string(&destination),
+            protocol: crate::audit::sanitize_audit_string(&protocol),
+            detail: Some("seatbelt-deny".into()),
+        }),
+        SeatbeltDenial::File { path, operation } if emit_file => Some(AuditEvent::FileDenied {
+            timestamp,
+            pid,
+            path: crate::audit::sanitize_audit_string(&path),
+            operation: crate::audit::sanitize_audit_string(&operation),
+            detail: Some("seatbelt-deny".into()),
+        }),
+        SeatbeltDenial::Anomaly => {
+            *anomalous += 1;
+            None
+        }
+        _ => None,
+    };
+    if let Some(event) = event {
+        if let Err(e) = ctx.emit(event) {
+            log::error!("audit emit failed: {e}");
+        }
+    }
+}
+
+/// Descendant-scoping state shared between the reader thread and
+/// the drain.
+///
+/// The darwin launch `setsid()`s the target, so the launched pid IS
+/// the process-group id of the whole target tree. The kernel
+/// attributes a descendant's violation record to `processID: 0` and
+/// names the offender only in the message text `NAME(pid) deny(`, so
+/// the reader resolves membership live while the tree is alive
+/// (`getpgid(offender) == launched pid`), remembers resolved pids
+/// here, and buffers the records it could not resolve (the offender
+/// exited before the record arrived) for a drain-time retry.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct SeatbeltMembers {
+    /// Offender pids resolved into this sandbox's process group.
+    /// Sticky: a pid resolved once stays a member after it exits, so
+    /// later records from the same (now-dead) offender still
+    /// attribute. Only the never-resolved-while-alive case is lost.
+    members: std::sync::Mutex<std::collections::HashSet<u32>>,
+    /// Records whose offender was already gone at arrival, buffered
+    /// with the parsed offender pid for the drain-time retry. A
+    /// short-lived offender (its entire denial-to-exit span shorter
+    /// than the logd delivery tail, measured at ~44ms) cannot be
+    /// resolved post-mortem: macOS offers no pid lookup for a reaped
+    /// process. Those records are counted and warned at drain time,
+    /// never silently dropped.
+    unresolved: std::sync::Mutex<Vec<(String, u32)>>,
+    /// Records discarded from the unresolved buffer at capacity.
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl SeatbeltMembers {
+    fn contains(&self, pid: u32) -> bool {
+        self.members.lock().unwrap().contains(&pid)
+    }
+
+    fn insert(&self, pid: u32) {
+        self.members.lock().unwrap().insert(pid);
+    }
+
+    /// Take the unresolved buffer for the drain-time retry.
+    fn take_unresolved(&self) -> Vec<(String, u32)> {
+        std::mem::take(&mut *self.unresolved.lock().unwrap())
+    }
+
+    /// Records discarded from the unresolved buffer at capacity.
+    /// Read at drain time and folded into the same accounting as
+    /// channel drops, so the overflow is part of the trail's
+    /// incompleteness marker rather than a silent gap.
+    fn dropped_count(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Buffer an unresolvable record, bounded by the capture
+    /// capacity. A flooding volume of dead-offender records must not
+    /// grow the buffer without limit; the overflow is counted for
+    /// the drop warning like a full channel.
+    fn buffer_unresolved(&self, line: String, offender: u32, capacity: usize) {
+        let mut buf = self.unresolved.lock().unwrap();
+        if buf.len() < capacity {
+            buf.push((line, offender));
+        } else {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// The live process-group lookup for descendant attribution: the
+/// record's offender belongs to this sandbox when its process group
+/// is the launched pid. Returns None when the lookup fails (the
+/// offender exited and was reaped, or is not visible).
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn seatbelt_pgid_of(pid: u32) -> Option<i32> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: getpgid with a scalar pid.
+    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if pgid < 0 { None } else { Some(pgid) }
+}
+
+/// Non-Unix test builds have no getpgid; the retry path resolves
+/// nothing there and every buffered record stays unresolved.
+#[cfg(all(not(unix), test))]
+fn seatbelt_pgid_of(_pid: u32) -> Option<i32> {
+    None
+}
+
+/// The offender pid from the message's attribution slot,
+/// `NAME(pid) deny(`. The FIRST such slot is the kernel's -- it sits
+/// between the process name and the denied operation, ahead of any
+/// attacker-controlled argument text -- so a payload crafting its
+/// own basename or a denied path cannot redirect the parse to a
+/// later slot; a crafted early slot that does not belong to this
+/// sandbox fails the process-group check instead of attributing.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_message_offender(msg: &str) -> Option<u32> {
+    let mut rest = msg;
+    while let Some(i) = rest.find(" deny(") {
+        // The slot's shape is `(digits)` immediately before the
+        // marker: drop the closing paren, then take the digits back
+        // to the opening one.
+        let mut before = &rest[..i];
+        if before.ends_with(')') {
+            before = &before[..before.len() - 1];
+        }
+        if let Some(open) = before.rfind('(') {
+            let digits = &before[open + 1..];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(pid) = digits.parse::<u32>() {
+                    if pid != 0 {
+                        return Some(pid);
+                    }
+                }
+            }
+        }
+        rest = &rest[i + 1..];
+    }
+    None
 }
 
 /// The logd-written `processID` field of a record, when present and
@@ -2087,7 +2374,7 @@ mod tests {
         }
         drop(tx);
 
-        emit_seatbelt_denials(&ctx, 777, &rx, true, true);
+        emit_seatbelt_denials(&ctx, 777, &rx, &SeatbeltMembers::default(), true, true);
 
         let events = vec_sink.0.lock().unwrap();
         let network: Vec<_> = events
@@ -2155,7 +2442,7 @@ mod tests {
             .send(r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: cat(777) deny(1) file-read-data \/private\/etc\/sudoers"}"#.to_string())
             .unwrap();
         drop(tx2);
-        emit_seatbelt_denials(&ctx2, 777, &rx2, false, false);
+        emit_seatbelt_denials(&ctx2, 777, &rx2, &SeatbeltMembers::default(), false, false);
         assert!(vec_sink2.0.lock().unwrap().is_empty());
 
         // Mixed gates: network-only and file-only configurations
@@ -2175,7 +2462,14 @@ mod tests {
                 .send(r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: cat(777) deny(1) file-read-data \/private\/etc\/sudoers"}"#.to_string())
                 .unwrap();
             drop(tx_m);
-            emit_seatbelt_denials(&ctx_m, 777, &rx_m, emit_network, emit_file);
+            emit_seatbelt_denials(
+                &ctx_m,
+                777,
+                &rx_m,
+                &SeatbeltMembers::default(),
+                emit_network,
+                emit_file,
+            );
             let got = sink_m.0.lock().unwrap();
             let n = got
                 .iter()
@@ -2194,6 +2488,254 @@ mod tests {
                 "FileDenied count for ({emit_network}, {emit_file})"
             );
         }
+    }
+
+    #[test]
+    fn seatbelt_message_offender_parses_the_first_slot() {
+        // The kernel's slot sits between the process name and the
+        // denied operation.
+        assert_eq!(
+            seatbelt_message_offender("Sandbox: node(21562) deny(1) file-read-data /path"),
+            Some(21_562)
+        );
+        // A crafted path cannot redirect the parse to a later
+        // slot: the first valid slot wins.
+        assert_eq!(
+            seatbelt_message_offender(
+                "Sandbox: evil(999) deny(1) file-read-data /tmp/x(777) deny(1) y"
+            ),
+            Some(999)
+        );
+        // Non-digit slots never parse.
+        assert_eq!(
+            seatbelt_message_offender("Sandbox: a(b) deny(1) file-read-data /x"),
+            None
+        );
+        assert_eq!(seatbelt_message_offender("no anchor here"), None);
+        // Pid 0 is not a process.
+        assert_eq!(
+            seatbelt_message_offender("Sandbox: x(0) deny(1) file-read-data /x"),
+            None
+        );
+    }
+
+    /// Drain-level descendant attribution: a kernel-attributed
+    /// record (processID 0) whose message slot names a pid the
+    /// reader resolved into this sandbox's group is emitted with
+    /// the launched pid; every shape that must not attribute is
+    /// not.
+    #[test]
+    fn seatbelt_drain_attributes_resolved_descendants() {
+        use std::sync::mpsc::sync_channel;
+        use std::sync::{Arc, Mutex};
+
+        struct VecSink(Mutex<Vec<crate::audit::AuditEvent>>);
+        impl crate::audit::AuditSink for VecSink {
+            fn emit(&self, event: crate::audit::AuditEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let sink: Arc<dyn crate::audit::AuditSink> = Arc::clone(&vec_sink) as _;
+        let ctx = crate::audit::AuditContext::new(sink, crate::audit::AuditVerbosity::Standard);
+
+        // 888 is a member (resolved live by the reader, sticky after
+        // it exits); 999 belongs to another sandbox; 777 is the
+        // launched pid (fast path).
+        let scope = SeatbeltMembers::default();
+        scope.insert(888);
+
+        let (tx, rx) = sync_channel::<String>(64);
+        for line in [
+            // Member descendant: emitted, carrying the LAUNCHED pid
+            // (the consumer's correlation key).
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: node(888) deny(1) file-read-data \/secret"}"#.to_string(),
+            // A non-member descendant: another sandbox's tree.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: cat(999) deny(1) file-read-data \/x"}"#.to_string(),
+            // Forged record: kernel-attribution shape claimed, but
+            // the logd-written processID names a live emitter:
+            // rejected by the forgery gate even though the message
+            // slot names a member.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":4242,"eventMessage":"Sandbox: forged(888) deny(1) file-read-data \/etc\/passwd"}"#.to_string(),
+            // A member record that does not parse into a known
+            // denial shape: consumed with a trace, never emitted.
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: x(888) deny(1) not-an-op \/x"}"#.to_string(),
+            // A crafted early slot naming the member pid followed
+            // by the real anchor: the FIRST slot wins the parse, so
+            // the record attributes with the crafted slot's
+            // argument -- the same name-controlled-anchor residual
+            // the launched-pid shape documents (the payload picks
+            // its own basename; the content is still its own real
+            // denial).
+            r#"{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: x(888) deny(1) file-read-data \/tmp\/y(888) deny(1) file-read-data \/secret"}"#.to_string(),
+        ] {
+            tx.send(line).unwrap();
+        }
+        drop(tx);
+
+        emit_seatbelt_denials(&ctx, 777, &rx, &scope, false, true);
+
+        let events = vec_sink.0.lock().unwrap();
+        let file: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::FileDenied { .. }))
+            .collect();
+        assert_eq!(
+            file.len(),
+            2,
+            "the member record and the crafted-slot record, got: {file:?}"
+        );
+        match &file[0] {
+            crate::audit::AuditEvent::FileDenied {
+                path,
+                pid,
+                operation,
+                ..
+            } => {
+                assert_eq!(path, "/secret");
+                assert_eq!(operation, "file-read-data");
+                assert_eq!(*pid, 777, "the event carries the launched pid");
+            }
+            _ => panic!("expected FileDenied"),
+        }
+        match &file[1] {
+            crate::audit::AuditEvent::FileDenied { path, .. } => {
+                assert_eq!(path, "/tmp/y(888)");
+            }
+            _ => panic!("expected FileDenied"),
+        }
+    }
+
+    /// The drain-time retry: a record buffered because its offender
+    /// was gone at arrival is resolved when the offender is still
+    /// alive at drain time (the orphaned-descendant shape). Uses a
+    /// real session leader so getpgid resolves against the kernel.
+    #[cfg(all(unix, test))]
+    #[test]
+    fn seatbelt_drain_retry_resolves_a_live_offender() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::mpsc::sync_channel;
+        use std::sync::{Arc, Mutex};
+
+        struct VecSink(Mutex<Vec<crate::audit::AuditEvent>>);
+        impl crate::audit::AuditSink for VecSink {
+            fn emit(&self, event: crate::audit::AuditEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        // Own process group: pgid == pid, the same invariant the
+        // darwin launch gives the target tree.
+        let mut leader = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 5; true"])
+            .process_group(0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn session leader");
+        let leader_pid = leader.id();
+
+        let vec_sink = Arc::new(VecSink(Mutex::new(Vec::new())));
+        let sink: Arc<dyn crate::audit::AuditSink> = Arc::clone(&vec_sink) as _;
+        let ctx = crate::audit::AuditContext::new(sink, crate::audit::AuditVerbosity::Standard);
+
+        let scope = SeatbeltMembers::default();
+        let record = |pid: u32| {
+            format!(
+                r#"{{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: node({pid}) deny(1) file-read-data \/secret"}}"#
+            )
+        };
+        // The live offender "could not be resolved at arrival" (the
+        // buffer path); the drain retry resolves it.
+        scope.buffer_unresolved(record(leader_pid), leader_pid, 64);
+        // A dead, reaped offender: the retry cannot resolve it, and
+        // its record must not silently vanish (nor emit).
+        let mut dead = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = dead.id();
+        let _ = dead.wait();
+        scope.buffer_unresolved(record(dead_pid), dead_pid, 64);
+        // A live offender in a FOREIGN group (this test process, in
+        // the harness's group, never the leader's): the retry must
+        // not attribute it, and the loss must be counted rather than
+        // silent.
+        let foreign_pid = std::process::id();
+        scope.buffer_unresolved(record(foreign_pid), foreign_pid, 64);
+
+        let (tx, rx) = sync_channel::<String>(64);
+        drop(tx);
+        emit_seatbelt_denials(&ctx, leader_pid, &rx, &scope, false, true);
+
+        let events = vec_sink.0.lock().unwrap();
+        let file: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::FileDenied { .. }))
+            .collect();
+        assert_eq!(
+            file.len(),
+            1,
+            "only the session leader's record; the dead and the \
+             foreign offenders must not attribute, got: {file:?}"
+        );
+        match &file[0] {
+            crate::audit::AuditEvent::FileDenied { path, pid, .. } => {
+                assert_eq!(path, "/secret");
+                assert_eq!(*pid, leader_pid);
+            }
+            _ => panic!("expected FileDenied"),
+        }
+
+        // The two lost records (the dead offender, the foreign-group
+        // one) ride the DenialsDropped marker: the gap in the trail
+        // is visible at the audit-event level, not only in logs.
+        let dropped: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::DenialsDropped { .. }))
+            .collect();
+        assert_eq!(
+            dropped.len(),
+            1,
+            "one lost-record marker for the drain retry, got: {dropped:?}"
+        );
+        match &dropped[0] {
+            crate::audit::AuditEvent::DenialsDropped { count, pid, .. } => {
+                assert_eq!(*count, 2, "the dead and the foreign record");
+                assert_eq!(*pid, leader_pid);
+            }
+            _ => panic!("expected DenialsDropped"),
+        }
+
+        let _ = leader.kill();
+        let _ = leader.wait();
+    }
+
+    /// The unresolved buffer's overflow accounting: records past the
+    /// capacity are counted, the buffer keeps exactly the capacity,
+    /// and the counter is readable for the drain-time marker. Runs
+    /// on every platform (it exercises the only SeatbeltMembers
+    /// surface with no macOS or Unix dependency), which also keeps
+    /// the buffer helper and its counter live in non-Unix test
+    /// builds.
+    #[test]
+    fn seatbelt_unresolved_overflow_counts_drops() {
+        let scope = SeatbeltMembers::default();
+        let record = |n: u32| {
+            format!(
+                r#"{{"subsystem":"com.apple.sandbox.reporting","category":"violation","processID":0,"eventMessage":"Sandbox: node({n}) deny(1) file-read-data /x"}}"#
+            )
+        };
+        for n in 0..8u32 {
+            scope.buffer_unresolved(record(n), 1000 + n, 4);
+        }
+        assert_eq!(scope.dropped_count(), 4, "records past the capacity");
+        let buffered = scope.take_unresolved();
+        assert_eq!(buffered.len(), 4, "the buffer holds exactly the capacity");
+        assert_eq!(
+            scope.dropped_count(),
+            4,
+            "taking does not reset the counter"
+        );
+        assert!(scope.take_unresolved().is_empty());
     }
 
     // ── Capture lifecycle oracles (macOS) ─────────────────────────
