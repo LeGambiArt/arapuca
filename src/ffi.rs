@@ -1075,14 +1075,19 @@ pub unsafe extern "C" fn arapuca_config_free(cfg: *mut ArapucaConfig) {
 ///   consumer's ELF constructors before the role runner takes over;
 ///   the `ARAPUCA_INTERNAL_*` sentinels are visible to those
 ///   constructors. In the CLI shape that pre-role stretch is loader
-///   startup only. In the SELFEXEC SHAPE IT IS A CONFINEMENT GAP,
-///   not a window: constructor-spawned threads are alive when the
-///   role runner applies its Landlock ruleset and seccomp filter,
-///   and both bind the CALLING THREAD only (the kernel applies a
-///   Landlock ruleset to the calling task's credentials; the
-///   seccomp filter installation here is per-thread too), so those
-///   threads keep their unrestricted credentials for the lifetime
-///   of the role process. The readiness budget
+///   startup only. In the SELFEXEC SHAPE the constructor-spawned
+///   threads are alive when the exec'd images apply their Landlock
+///   rulesets and seccomp filters. In the internal helper roles
+///   (bridge, connect proxy, unotify supervisor) the seccomp filter
+///   is installed with TSYNC and covers them; the wrapper role
+///   installs the target's filter on the CALLING THREAD only, so its
+///   constructor threads stay outside seccomp until the target
+///   execve (threads do not survive exec). The Landlock ruleset
+///   binds the calling thread only in every image (the kernel
+///   applies a Landlock ruleset to the calling task's credentials;
+///   no thread-synchronization mechanism exists for it), so those
+///   threads keep their unrestricted filesystem credentials for the
+///   lifetime of the image they run in. The readiness budget
 ///   (`ARAPUCA_READINESS_TIMEOUT_MS`, five seconds by default and as
 ///   the floor; the launcher forwards it into the wrapper
 ///   environment) bounds only the parent's wait, and only up to the

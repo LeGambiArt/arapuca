@@ -22,12 +22,18 @@
 //! thread that retires mid-run takes the whole sandbox chain down
 //! with it. The selfexec shape carries one confinement gap the
 //! embedder must know about: threads spawned by the consumer's ELF
-//! constructors are alive when the exec'd role images apply their
-//! Landlock ruleset and seccomp filter, and both bind the calling
-//! thread only, so those threads stay unrestricted for the role
-//! process's lifetime. The full residual list and the
-//! readiness-budget knob are documented on `arapuca_launch` in the
-//! FFI module.
+//! constructors are alive when the exec'd images apply their
+//! Landlock rulesets and seccomp filters. In the internal helper
+//! roles (bridge, connect proxy, unotify supervisor) the seccomp
+//! filter goes in with TSYNC and covers them; the wrapper role
+//! installs the target's filter on the calling thread only, so its
+//! constructor threads stay outside that filter until the target
+//! execve (threads do not survive exec). The Landlock ruleset binds
+//! the calling thread only in every image (the kernel has no
+//! thread-synchronization mechanism for Landlock), so those threads
+//! stay outside Landlock for the image's lifetime. The full residual
+//! list and the readiness-budget knob are documented on
+//! `arapuca_launch` in the FFI module.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
