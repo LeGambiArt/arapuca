@@ -1751,6 +1751,96 @@ fn allow_proxy_env_follows_the_egress_gate() {
     );
 }
 
+// ─── Bridge carve, IPv6-mapped spelling ──────────────────────
+//
+// A dual-stack client spells 127.0.0.1 as ::ffff:127.0.0.1 in an
+// AF_INET6 sockaddr -- the JVM does this for every loopback
+// connect, so every Java workload in the sandbox hits it. The
+// broker must classify the bridge by its normalized address, or
+// the bridge itself is refused under the network enforcement the
+// audit shape arms.
+
+#[cfg(seccomp_supported)]
+fn unotify_available() -> bool {
+    arapuca::unotify::unotify_available()
+}
+
+#[cfg(seccomp_supported)]
+#[test]
+fn bridge_carve_matches_the_mapped_spelling() {
+    if !unotify_available() {
+        eprintln!("skipping: unotify not supported on this kernel");
+        return;
+    }
+    if !netns_available() {
+        eprintln!("skipping: network namespace unavailable; bridge carve remains unverified");
+        return;
+    }
+    if !curl_available() {
+        eprintln!("skipping: python3 unavailable");
+        return;
+    }
+    if !Command::new("python3")
+        .arg("-c")
+        .arg("pass")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping: python3 unavailable");
+        return;
+    }
+
+    // The caller-supplied relay: the bridge relays 127.0.0.1:18080
+    // to this socket. Accept one connection and hold it; the probe
+    // only needs the connect to succeed.
+    let root = tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+        .expect("relay dir under target");
+    let relay_path = root.path().join("relay.sock");
+    let relay = std::os::unix::net::UnixListener::bind(&relay_path).unwrap();
+    let relay_thread = std::thread::spawn(move || {
+        let (_stream, _addr) = match relay.accept() {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        // Hold the connection until the test ends.
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    });
+
+    // The Java shape: an AF_INET6 socket connecting to the mapped
+    // spelling of the bridge address. Under --audit-network with a
+    // netns the broker enforces the bridge carve, so a string-
+    // prefix classification refuses this connect.
+    let probe = r#"
+import socket, errno, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+rc = s.connect_ex(("::ffff:127.0.0.1", 18080))
+assert rc == 0, (rc, errno.errorcode.get(rc))
+print("MAPPED_BRIDGE_OK")
+"#;
+    let output = Command::new(arapuca_bin())
+        .args(["run", "--seccomp", "baseline", "--audit-network"])
+        .arg("--proxy-socket")
+        .arg(&relay_path)
+        .args(["--"])
+        .args(["python3", "-c", probe])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "the mapped spelling of the bridge address must connect; \
+         stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("MAPPED_BRIDGE_OK"),
+        "stdout: {stdout} stderr: {stderr}"
+    );
+    drop(relay_thread);
+}
+
 // ─── --allow-host loopback grants ────────────────────────────
 //
 // `--allow-host 127.0.0.1:<port>` grants the host's local service

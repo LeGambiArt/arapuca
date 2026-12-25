@@ -281,6 +281,87 @@ fn baseline_proxy_env_carve_out() {
     );
 }
 
+/// A dual-stack client spells 127.0.0.1 as ::ffff:127.0.0.1 in an
+/// AF_INET6 sockaddr -- Java does this for every loopback connect on
+/// a dual-stack socket. The broker must classify the mapped spelling
+/// exactly like the plain v4 form: the carve grants it with
+/// --allow-proxy-env, the denial holds without it, and the port
+/// scoping survives the normalization.
+#[test]
+fn baseline_carve_matches_the_mapped_spelling() {
+    if !python3_available() {
+        eprintln!("skipping: requires python3");
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().unwrap().port();
+    let proxy_url = format!("http://127.0.0.1:{port}");
+
+    // The mapped spelling against a granted endpoint: the connect
+    // goes through (the whole point -- a Java payload must reach
+    // its proxy).
+    let out = try_connect(
+        &["--seccomp", "baseline", "--allow-proxy-env"],
+        &[
+            ("HTTP_PROXY", proxy_url.as_str()),
+            ("http_proxy", proxy_url.as_str()),
+        ],
+        "::ffff:127.0.0.1",
+        port,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains(REFUSAL_MARKER) {
+        panic!("launch refused fail-closed on a host whose probes passed: {stderr}");
+    }
+    if stderr.contains(DEGRADED_MARKER) {
+        eprintln!("skipping: connect broker unavailable on this kernel");
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "the mapped spelling of a granted endpoint must connect; \
+         stdout: {} stderr: {stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+
+    // Without the carve: still denied.
+    let out = try_connect(
+        &["--seccomp", "baseline"],
+        &[("HTTP_PROXY", proxy_url.as_str())],
+        "::ffff:127.0.0.1",
+        port,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("CONNECT_ERRNO 111"),
+        "the mapped spelling must not bypass the loopback denial; \
+         stdout: {stdout} stderr: {stderr}",
+    );
+
+    // Port scoping survives the normalization: the grant is exactly
+    // the proxy's (ip, port).
+    let other = TcpListener::bind("127.0.0.1:0").expect("bind second loopback listener");
+    let other_port = other.local_addr().unwrap().port();
+    drop(other);
+    let out = try_connect(
+        &["--seccomp", "baseline", "--allow-proxy-env"],
+        &[
+            ("HTTP_PROXY", proxy_url.as_str()),
+            ("http_proxy", proxy_url.as_str()),
+        ],
+        "::ffff:127.0.0.1",
+        other_port,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("CONNECT_ERRNO 111"),
+        "only the granted endpoint is carved out in any spelling; \
+         stdout: {stdout} stderr: {stderr}",
+    );
+}
+
 /// Strict (the default) blocks every AF_INET socket at the BPF tier,
 /// so the payload cannot even create the socket — no broker involved.
 #[test]
