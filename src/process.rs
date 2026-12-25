@@ -1205,6 +1205,14 @@ pub(crate) fn spawn_seatbelt_capture(
             if line.is_empty() || !line.contains("\"eventMessage\"") {
                 continue;
             }
+            // A kill mid-record leaves a partial NDJSON line on the
+            // pipe: without the closing brace the record is
+            // incomplete, and parsing it would emit a denial with a
+            // truncated path. Count it as dropped, never emit it.
+            if !line.ends_with('}') {
+                drop_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             // The log tool records its own invocation under
             // com.apple.log, and the predicate text contains
             // "deny(" so those records arrive here too.
@@ -1448,6 +1456,7 @@ fn emit_seatbelt_denials(
     let mut anomalous: u64 = 0;
     let mut unresolved: u64 = 0;
     let mut unresolved_foreign: u64 = 0;
+    let mut duplicates: u64 = 0;
 
     // Drain-time retry: a record whose offender was gone at arrival
     // gets one more lookup here, inside the grace window -- an
@@ -1472,6 +1481,7 @@ fn emit_seatbelt_denials(
                     &mut foreign_subsystem,
                     &mut rejected,
                     &mut anomalous,
+                    &mut duplicates,
                 );
             }
             Some(_) => unresolved_foreign += 1,
@@ -1491,6 +1501,7 @@ fn emit_seatbelt_denials(
             &mut foreign_subsystem,
             &mut rejected,
             &mut anomalous,
+            &mut duplicates,
         );
     }
     if foreign_subsystem > 0 {
@@ -1539,6 +1550,23 @@ fn emit_seatbelt_denials(
             log::error!("audit emit failed: {e}");
         }
     }
+    if duplicates > 0 {
+        // The coalesced violations were never delivered as events, so
+        // the total rides the same incompleteness marker as buffer
+        // drops: an embedding consumer without log capture sees the
+        // gap in the trail.
+        if let Err(e) = ctx.emit(AuditEvent::DenialsDropped {
+            timestamp: ctx.timestamp(),
+            pid,
+            count: duplicates,
+        }) {
+            log::error!("audit emit failed: {e}");
+        }
+        log::debug!(
+            "seatbelt denial capture: {duplicates} duplicate-report \
+             notices skipped (coalesced violations)"
+        );
+    }
 }
 
 /// Classify and emit one scoped violation record.
@@ -1559,6 +1587,7 @@ fn emit_seatbelt_record(
     foreign_subsystem: &mut u64,
     rejected: &mut u64,
     anomalous: &mut u64,
+    duplicates: &mut u64,
 ) {
     let pid_msg = format!("({pid}) deny(");
     let pid_field = format!("\"processID\":{pid},");
@@ -1620,6 +1649,9 @@ fn emit_seatbelt_record(
         return;
     };
     if seatbelt_is_duplicate_report(&msg) {
+        // The kernel coalesced repeated violations into this notice;
+        // keep the frequency auditable instead of discarding it.
+        *duplicates += seatbelt_duplicate_report_count(&msg).unwrap_or(1);
         return;
     }
     let timestamp = seatbelt_log_epoch_ns(line)
@@ -1879,14 +1911,23 @@ fn seatbelt_event_message(line: &str) -> Option<String> {
 /// coalesces repeated violations) rather than a fresh denial.
 #[cfg(any(target_os = "macos", test))]
 fn seatbelt_is_duplicate_report(msg: &str) -> bool {
-    let Some(sp) = msg.find(' ') else {
-        return false;
-    };
+    seatbelt_duplicate_report_count(msg).is_some()
+}
+
+/// The coalesced violation count a duplicate-report notice carries
+/// ("3 duplicate reports for ..."), so the attempt frequency stays
+/// auditable instead of being discarded with the notice.
+#[cfg(any(target_os = "macos", test))]
+fn seatbelt_duplicate_report_count(msg: &str) -> Option<u64> {
+    let sp = msg.find(' ')?;
     let (count, tail) = msg.split_at(sp);
     if count.is_empty() || !count.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    tail.trim_start().starts_with("duplicate report")
+    if !tail.trim_start().starts_with("duplicate report") {
+        return None;
+    }
+    count.parse().ok()
 }
 
 /// Parse the wall-clock epoch (nanoseconds) of a log record's
@@ -2429,6 +2470,26 @@ mod tests {
         let delta = ts(network[0]).abs_diff(ts(file[0]));
         assert_eq!(delta, 939_000_000, "denial-time delta, got {delta}ns");
 
+        // The duplicate-report notice (coalesced violations) rides the
+        // DenialsDropped marker at the audit-event level, not just the
+        // log: an embedding consumer without log capture sees it.
+        let dropped: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, crate::audit::AuditEvent::DenialsDropped { .. }))
+            .collect();
+        assert_eq!(
+            dropped.len(),
+            1,
+            "the coalesced count must reach the audit sink: {dropped:?}"
+        );
+        match &dropped[0] {
+            crate::audit::AuditEvent::DenialsDropped { count, pid, .. } => {
+                assert_eq!(*count, 1, "the notice carried one coalesced violation");
+                assert_eq!(*pid, 777);
+            }
+            _ => panic!("expected DenialsDropped"),
+        }
+
         // Gates: same records, both flags off: nothing is emitted.
         drop(events);
         let vec_sink2 = Arc::new(VecSink(Mutex::new(Vec::new())));
@@ -2941,6 +3002,28 @@ mod tests {
             "Sandbox: cat(1) deny(1) file-read-data /x"
         ));
         assert!(!seatbelt_is_duplicate_report(""));
+    }
+
+    #[test]
+    fn seatbelt_duplicate_report_count_is_auditable() {
+        // The coalesced count must parse, so the drain can report
+        // attempt frequency instead of discarding the notice.
+        assert_eq!(
+            seatbelt_duplicate_report_count("1 duplicate report for Sandbox: cat(1) deny(1) x"),
+            Some(1)
+        );
+        assert_eq!(
+            seatbelt_duplicate_report_count("42 duplicate reports for Sandbox: cat(1) deny(1) x"),
+            Some(42)
+        );
+        assert_eq!(
+            seatbelt_duplicate_report_count("Sandbox: cat(1) deny(1) x"),
+            None
+        );
+        assert_eq!(
+            seatbelt_duplicate_report_count("x duplicate report for y"),
+            None
+        );
     }
 
     #[test]

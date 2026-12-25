@@ -290,8 +290,12 @@ pub enum AuditEvent {
         detail: Option<String>,
     },
 
-    /// Captured denial records were discarded before emission (the
-    /// capture buffer filled). Emitted so the gap in the denial
+    /// Captured denial records were discarded before emission -- the
+    /// capture buffer filled, attribution could not resolve them
+    /// (the offender exited before the record arrived, or its pid
+    /// was reused by a foreign process), or the kernel coalesced
+    /// repeated violations into duplicate-report notices whose
+    /// counts are folded here. Emitted so the gap in the denial
     /// audit trail is visible instead of silent.
     DenialsDropped {
         timestamp: AuditTimestamp,
