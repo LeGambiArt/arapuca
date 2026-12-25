@@ -544,6 +544,155 @@ mod linux {
         arapuca::bridge::cleanup_connect_proxy(Some(pid), pidfd, &Some(sock));
     }
 
+    /// The same exec'd proxy under the forward-GET shape: what every
+    /// standard HTTP client sends for plain http:// URLs through a
+    /// proxy (absolute-URI request line, no tunnel). The allowlist
+    /// gate, the range filter and the loopback carve-out must all
+    /// answer exactly as they do for CONNECT; origin-form lines
+    /// (a client speaking directly at the proxy) get a 400.
+    #[test]
+    fn fork_connect_proxy_forwards_absolute_gets() {
+        let granted_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                listener.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    match listener.accept() {
+                        Ok((mut s, _)) => {
+                            s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                                .unwrap();
+                            let mut buf = [0u8; 512];
+                            if let Ok(n) = s.read(&mut buf) {
+                                // Echo the request head back verbatim: the
+                                // oracle asserts the proxy forwarded the
+                                // absolute-form line unmodified.
+                                let _ = s.write_all(&buf[..n]);
+                            }
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => return,
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            port
+        };
+        let hosts = vec![arapuca::bridge::AllowedHost::new(
+            "127.0.0.1".to_string(),
+            granted_port,
+        )];
+        let (exec, argv0) = role_exec_fd();
+        let (sock, pid, pidfd) =
+            arapuca::bridge::fork_connect_proxy(&hosts, false, exec.as_raw_fd(), &argv0)
+                .expect("fork_connect_proxy");
+
+        // Forward-GET to the granted port: the request line is
+        // forwarded as received and the response relays back.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{granted_port}/marker HTTP/1.1\r\n\
+             Host: 127.0.0.1:{granted_port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut echoed = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => echoed.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("read forward-GET response: {e}"),
+            }
+            if echoed.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&echoed);
+        assert!(
+            text.starts_with(&format!(
+                "GET http://127.0.0.1:{granted_port}/marker HTTP/1.1"
+            )),
+            "the forwarded line must arrive unmodified, got: {text}"
+        );
+
+        // Forward-GET to the un-granted port next to it: 403.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let request = format!(
+            "GET http://127.0.0.1:{}/marker HTTP/1.1\r\n\r\n",
+            granted_port.wrapping_add(1)
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let status = read_http_status(&mut stream);
+        assert!(
+            status.starts_with("HTTP/1.1 403"),
+            "an un-granted forward target must be refused: {status}"
+        );
+
+        // Origin-form line: the client is speaking directly at the
+        // proxy, not proxying -- 400, not a relay.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        stream
+            .write_all(b"GET /marker HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let status = read_http_status(&mut stream);
+        assert!(
+            status.starts_with("HTTP/1.1 400"),
+            "an origin-form line must be rejected: {status}"
+        );
+
+        // https:// must never forward: the client has to CONNECT.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        stream
+            .write_all(b"GET https://127.0.0.1/ HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let status = read_http_status(&mut stream);
+        assert!(
+            status.starts_with("HTTP/1.1 400"),
+            "an https forward target must be rejected: {status}"
+        );
+
+        arapuca::bridge::cleanup_connect_proxy(Some(pid), pidfd, &Some(sock));
+    }
+
+    /// A request line past the reader's bound must get a status, not
+    /// a silent EOF: clients debugging a refused fetch need to see
+    /// the proxy answered, and a dropped connection is exactly the
+    /// nothing-failed-loud shape the forward path set out to remove.
+    #[test]
+    fn fork_connect_proxy_answers_oversized_lines() {
+        let hosts = vec![arapuca::bridge::AllowedHost::new(
+            "allowed-nxdomain.invalid".to_string(),
+            443,
+        )];
+        let (exec, argv0) = role_exec_fd();
+        let (sock, pid, pidfd) =
+            arapuca::bridge::fork_connect_proxy(&hosts, false, exec.as_raw_fd(), &argv0)
+                .expect("fork_connect_proxy");
+
+        // Past the line bound with no terminator: the reader stops
+        // at the ceiling and the proxy must answer 400.
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let oversized = vec![b'x'; 64 * 1024];
+        stream.write_all(&oversized).unwrap();
+        let status = read_http_status(&mut stream);
+        assert!(
+            status.starts_with("HTTP/1.1 400"),
+            "an oversized line must get a status, got: {status}"
+        );
+
+        arapuca::bridge::cleanup_connect_proxy(Some(pid), pidfd, &Some(sock));
+    }
+
     /// Read the status line of an HTTP response from the proxy (the
     /// first line, without the trailing CRLF).
     fn read_http_status(stream: &mut std::os::unix::net::UnixStream) -> String {

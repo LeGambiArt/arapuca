@@ -1318,7 +1318,21 @@ pub fn validate_hostname(host: &str) -> Result<(), String> {
 }
 
 const MAX_CONNECT_REQUEST: usize = 2048;
-const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// One budget for a proxy request's whole handshake phase (the
+/// request line, and for CONNECT the head after it). A per-read
+/// timeout lets a client that trickles one byte per timeout hold
+/// its thread for hours, so the byte readers run on a short tick
+/// against this deadline instead.
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(30);
+/// Socket read timeout during the handshake phase; the byte readers
+/// retry on timeout until the budget above is spent.
+const HANDSHAKE_READ_TICK: Duration = Duration::from_secs(1);
+/// Bound on a proxy request line. CONNECT lines are host:port and
+/// stay tiny, but a forward-GET target carries the full URL, and
+/// signed download links run to several kilobytes.
+const MAX_REQUEST_LINE: usize = 16 * 1024;
+/// Bound on a CONNECT request head (everything after the line).
+const MAX_REQUEST_HEAD: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Parse an HTTP CONNECT request from a stream.
@@ -1383,32 +1397,41 @@ pub fn parse_connect_request(stream: &mut impl io::Read) -> io::Result<(String, 
         ));
     }
 
-    let target = parts[1];
+    let (host, port) = parse_connect_target(parts[1])?;
+    Ok((host, port))
+}
+
+/// Validate a CONNECT-style `host:port` target (both CONNECT
+/// requests and forward-GET authorities funnel through here):
+/// ASCII host of alphanumerics, `-` and `.` only, port 1-65535.
+/// Returns the lowercased host.
+pub fn parse_connect_target(target: &str) -> io::Result<(String, u16)> {
+    let target = target.strip_suffix('.').unwrap_or(target);
     let (host, port_str) = target.rsplit_once(':').ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("CONNECT target missing port: {target}"),
+            format!("proxy target missing port: {target}"),
         )
     })?;
 
     if host.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "CONNECT target has empty host",
+            "proxy target has empty host",
         ));
     }
 
     let port: u16 = port_str.parse().map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("invalid CONNECT port: {port_str}"),
+            format!("invalid proxy port: {port_str}"),
         )
     })?;
 
     if port == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "CONNECT port must be 1-65535",
+            "proxy port must be 1-65535",
         ));
     }
 
@@ -1436,6 +1459,41 @@ pub fn parse_connect_request(stream: &mut impl io::Read) -> io::Result<(String, 
     }
 
     Ok((host.to_ascii_lowercase(), port))
+}
+
+/// The `(host, port)` of an absolute-form `http` request target
+/// (`GET http://host:port/path HTTP/1.1`), or None for every other
+/// shape: origin-form paths (a client speaking directly to the
+/// proxy port), `https` schemes (clients must CONNECT for those),
+/// authority-form, userinfo, and garbage. Port defaults to 80 when
+/// the authority carries none.
+fn absolute_uri_target(target: &str) -> Option<(String, u16)> {
+    // Schemes are case-insensitive; only plain http can be
+    // forwarded -- https over a blind relay is a broken TLS
+    // interception, and clients send CONNECT for it anyway.
+    let bytes = target.as_bytes();
+    if bytes.len() < 7 || !bytes[..7].eq_ignore_ascii_case(b"http://") {
+        return None;
+    }
+    let rest = &target[7..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    // Userinfo has no meaning for a proxy target and can only be an
+    // attempt to confuse the host parsing.
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        // A bracketed IPv6 authority cannot match any allowlist
+        // entry (the validators accept no colons), so it falls
+        // through to the 403 gate rather than special parsing here.
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (authority, 80),
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
 }
 
 /// Check whether a resolved IP address is safe for outbound connection.
@@ -1668,7 +1726,7 @@ pub fn connect_proxy_listen(
         if std::thread::Builder::new()
             .spawn(move || {
                 let _guard = guard;
-                if let Err(e) = handle_connect(uds, &hosts) {
+                if let Err(e) = handle_proxy_request(uds, &hosts) {
                     log::debug!("connect proxy: {e}");
                 }
             })
@@ -1681,47 +1739,212 @@ pub fn connect_proxy_listen(
     Ok(())
 }
 
-fn handle_connect(mut uds: UnixStream, allowlist: &[AllowedHost]) -> io::Result<()> {
-    uds.set_read_timeout(Some(CONNECT_HANDSHAKE_TIMEOUT))?;
+/// Read the first line of an HTTP request (up to LF, bounded,
+/// terminator included). Byte-by-byte so nothing beyond the line is
+/// consumed: the forward-GET path must leave the rest of the
+/// request in the socket for the relay.
+fn read_request_line(
+    stream: &mut impl io::Read,
+    deadline: std::time::Instant,
+) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(128);
+    for _ in 0..MAX_REQUEST_LINE {
+        let byte = read_handshake_byte(stream, deadline)?;
+        buf.push(byte);
+        if byte == b'\n' {
+            return Ok(buf);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "proxy request line too large or missing terminator",
+    ))
+}
 
-    let (host, port) = parse_connect_request(&mut uds)?;
+/// Consume the remainder of a request head (everything after the
+/// already-read request line, up to and including the blank line).
+/// CONNECT requests carry no body, so over-reading past the head
+/// would eat TLS handshake bytes.
+fn consume_request_head_rest(
+    stream: &mut impl io::Read,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
+    // The request line (with its CRLF) is already consumed, so the
+    // head ends at the first empty line -- not at a raw \r\n\r\n
+    // window, which would never match the remainder.
+    let mut line: Vec<u8> = Vec::with_capacity(4);
+    for _ in 0..MAX_REQUEST_HEAD {
+        let byte = read_handshake_byte(stream, deadline)?;
+        line.push(byte);
+        if byte == b'\n' {
+            if line.as_slice() == b"\r\n" || line.as_slice() == b"\n" {
+                return Ok(());
+            }
+            line.clear();
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "proxy request head too large or missing terminator",
+    ))
+}
 
-    // Strip trailing dot for allowlist comparison (already stripped
-    // in parse_connect_request, but defense-in-depth).
-    let host_normalized = host.strip_suffix('.').unwrap_or(&host);
+/// Read one byte of a handshake phase, retrying while the socket
+/// read times out and failing once the phase deadline passes. The
+/// caller sets the socket timeout to a short tick so a stalled
+/// client cannot spend the whole budget inside a single read.
+fn read_handshake_byte(stream: &mut impl io::Read, deadline: std::time::Instant) -> io::Result<u8> {
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "proxy handshake exceeded its budget",
+            ));
+        }
+        let mut byte = [0u8; 1];
+        match stream.read_exact(&mut byte) {
+            Ok(()) => return Ok(byte[0]),
+            // A read that timed out mid-wait is just a tick; the
+            // deadline check at the top of the loop is the budget.
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
-    if !allowlist.iter().any(|a| a.matches(host_normalized, port)) {
+/// Resolve `host:port` and pick the first address the proxy may
+/// connect to: the range filter's anti-pivot check, with the
+/// allowlist's loopback grants carved out. The allowlist STRING
+/// gate must have passed before this is called.
+fn resolve_allowed_addr(
+    host: &str,
+    port: u16,
+    allowlist: &[AllowedHost],
+) -> io::Result<Option<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    Ok(addrs
+        .into_iter()
+        .find(|a| addr_allowed_for_request(host, port, a, allowlist)))
+}
+
+/// One proxied client connection: a CONNECT tunnel or a
+/// forward-GET, dispatched on the request line.
+///
+/// CONNECT is the tunneling shape (https clients, curl
+/// --proxytunnel). The forward-GET shape is what every standard
+/// HTTP client sends for plain `http://` URLs through a proxy: the
+/// request line carries an absolute URI, and the proxy connects to
+/// the named target, forwards the request as received, and relays
+/// the response -- a blind pipe after the checks, same as CONNECT.
+/// Anything else (origin-form paths, other schemes, garbage) is a
+/// client speaking past its proxy: 400.
+fn handle_proxy_request(mut uds: UnixStream, allowlist: &[AllowedHost]) -> io::Result<()> {
+    // The whole handshake phase (line, and for CONNECT the head)
+    // runs under one deadline: a per-read timeout lets a client
+    // that trickles one byte per timeout hold its thread for hours.
+    uds.set_read_timeout(Some(HANDSHAKE_READ_TICK))?;
+    let deadline = std::time::Instant::now() + HANDSHAKE_BUDGET;
+
+    let line_bytes = match read_request_line(&mut uds, deadline) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // A readable answer beats a silent drop: oversized and
+            // unterminated lines, bad UTF-8, and stalled clients all
+            // get a status instead of an unexplained EOF.
+            let _ = uds.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            return Ok(());
+        }
+    };
+    let line = match std::str::from_utf8(&line_bytes) {
+        Ok(line) => line.trim_end_matches(['\r', '\n']),
+        Err(_) => {
+            let _ = uds.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            return Ok(());
+        }
+    };
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() != 3
+        || (parts[2] != "HTTP/1.0" && parts[2] != "HTTP/1.1")
+        || parts[0].is_empty()
+        || !parts[0].bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        let _ = uds.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        return Ok(());
+    }
+
+    if parts[0].eq_ignore_ascii_case("CONNECT") {
+        let (host, port) = match parse_connect_target(parts[1]) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = uds.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                return Ok(());
+            }
+        };
+        // The head's remainder: headers are consumed and ignored so
+        // the tunnel starts at the TLS handshake, not mid-header.
+        if consume_request_head_rest(&mut uds, deadline).is_err() {
+            let _ = uds.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            return Ok(());
+        }
+        connect_and_relay(uds, &host, port, None, allowlist)
+    } else if let Some((host, port)) = absolute_uri_target(parts[1]) {
+        // Validate the host like a CONNECT target so the same
+        // character rules apply at the gate.
+        let host = match parse_connect_target(&format!("{host}:{port}")) {
+            Ok((h, p)) => {
+                debug_assert_eq!(p, port);
+                h
+            }
+            Err(_) => {
+                let _ = uds.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+                return Ok(());
+            }
+        };
+        connect_and_relay(uds, &host, port, Some(&line_bytes), allowlist)
+    } else {
+        let _ = uds.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        Ok(())
+    }
+}
+
+/// The shared back half of both proxy shapes: allowlist gate,
+/// resolve + range filter, connect, then either the tunnel
+/// handshake (CONNECT) or forwarding the request line (forward-GET)
+/// and the blind relay. `forward_line` is the already-buffered
+/// request line for the forward shape; None tunnels.
+fn connect_and_relay(
+    mut uds: UnixStream,
+    host: &str,
+    port: u16,
+    forward_line: Option<&[u8]>,
+    allowlist: &[AllowedHost],
+) -> io::Result<()> {
+    if !allowlist.iter().any(|a| a.matches(host, port)) {
         let _ = uds.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         return Ok(());
     }
 
-    // Resolve DNS explicitly, validate each address.
-    use std::net::ToSocketAddrs;
-    let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
-        .to_socket_addrs()
-        .inspect_err(|_| {
+    let target_addr = match resolve_allowed_addr(host, port, allowlist) {
+        Ok(Some(addr)) => addr,
+        Ok(None) => {
+            let _ = uds.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("all resolved IPs for {host}:{port} are in denied ranges"),
+            ));
+        }
+        Err(_) => {
             let _ = uds.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
-        })?
-        .collect();
-
-    // Find a safe address to connect to. The range filter is the
-    // anti-pivot defense (an allowlisted public hostname that
-    // resolves into a denied range must not connect); a loopback
-    // address that an entry names directly is a deliberate grant,
-    // not a pivot, so it is carved out here.
-    let safe_addr = addrs
-        .iter()
-        .find(|a| addr_allowed_for_request(host_normalized, port, a, allowlist));
-
-    let Some(&target_addr) = safe_addr else {
-        let _ = uds.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("all resolved IPs for {host}:{port} are in denied ranges"),
-        ));
+            return Ok(());
+        }
     };
 
-    let tcp = match TcpStream::connect_timeout(&target_addr, CONNECT_TIMEOUT) {
+    let mut tcp = match TcpStream::connect_timeout(&target_addr, CONNECT_TIMEOUT) {
         Ok(s) => s,
         Err(e) => {
             let _ = uds.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n");
@@ -1729,9 +1952,15 @@ fn handle_connect(mut uds: UnixStream, allowlist: &[AllowedHost]) -> io::Result<
         }
     };
 
-    uds.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+    match forward_line {
+        // Forward-GET: the origin's response IS the client's
+        // response -- no tunnel handshake line. The rest of the
+        // request is still buffered in the client socket and flows
+        // through the relay.
+        Some(line) => tcp.write_all(line)?,
+        None => uds.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?,
+    }
 
-    // Clear the handshake timeout before entering relay.
     uds.set_read_timeout(None)?;
     relay_connected(uds, tcp, IDLE_TIMEOUT)
 }
@@ -3361,6 +3590,57 @@ mod tests {
         assert!(!rule.matches("api.example.com", 8443));
         assert!(!rule.matches("other.example.com", 443));
         assert!(!rule.matches("evil-api.example.com", 443));
+    }
+
+    #[test]
+    fn absolute_uri_target_parses_forward_forms() {
+        assert_eq!(
+            absolute_uri_target("http://127.0.0.1:8081/path?q=1"),
+            Some(("127.0.0.1".into(), 8081))
+        );
+        // No port: the http default.
+        assert_eq!(
+            absolute_uri_target("http://api.example.com/"),
+            Some(("api.example.com".into(), 80))
+        );
+        // Scheme is case-insensitive.
+        assert_eq!(
+            absolute_uri_target("HTTP://api.example.com:443"),
+            Some(("api.example.com".into(), 443))
+        );
+        // Query-only target: the authority ends at '?'.
+        assert_eq!(
+            absolute_uri_target("http://api.example.com?a=1"),
+            Some(("api.example.com".into(), 80))
+        );
+        // Lowercased host.
+        assert_eq!(
+            absolute_uri_target("http://API.example.com:80"),
+            Some(("api.example.com".into(), 80))
+        );
+        // The scheme is case-insensitive in every spelling.
+        assert_eq!(
+            absolute_uri_target("hTtP://api.example.com:80"),
+            Some(("api.example.com".into(), 80))
+        );
+    }
+
+    #[test]
+    fn absolute_uri_target_rejects_non_forward_forms() {
+        // Origin-form: a client speaking directly at the proxy port.
+        assert_eq!(absolute_uri_target("/path"), None);
+        // https must arrive as CONNECT, never as a forward target.
+        assert_eq!(absolute_uri_target("https://api.example.com/"), None);
+        // Authority form.
+        assert_eq!(absolute_uri_target("api.example.com:443"), None);
+        // Userinfo can only be an attempt to confuse host parsing.
+        assert_eq!(absolute_uri_target("http://u:p@host/"), None);
+        // Degenerate authorities.
+        assert_eq!(absolute_uri_target("http:///path"), None);
+        assert_eq!(absolute_uri_target("http://host:0/"), None);
+        assert_eq!(absolute_uri_target("http://host:99999/"), None);
+        // Fragment terminates the authority too.
+        assert_eq!(absolute_uri_target("api.example.com#x"), None);
     }
 
     #[test]
