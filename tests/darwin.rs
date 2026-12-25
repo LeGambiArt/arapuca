@@ -1618,3 +1618,63 @@ fn seatbelt_descendant_file_denial_audited() {
         panic!("expected FileDenied");
     }
 }
+
+/// The Baseline + audit_network arming row: the capture is armed
+/// with emit_network when the consumer asks for network auditing on
+/// a profile that allows network, and a bind denial (the listener
+/// capability is not granted) still reports as NetworkBlocked.
+/// Historically the gate read only `!allow_network`, so this row
+/// was unreachable; no test covered it after the widening.
+#[test]
+fn seatbelt_network_denial_audited_on_baseline() {
+    if !seatbelt_denial_tests_enabled() {
+        eprintln!("skipping: ARAPUCA_TEST_SEATBELT_DENIALS=1 not set");
+        return;
+    }
+
+    let vec_sink = std::sync::Arc::new(VecSink(std::sync::Mutex::new(Vec::new())));
+    let sink: std::sync::Arc<dyn arapuca::audit::AuditSink> = std::sync::Arc::clone(&vec_sink) as _;
+    let mut cfg = audit_config("darwin-deny-audit-net-baseline", sink, false);
+    cfg.profile.seccomp_profile = arapuca::SeccompProfile::Baseline;
+    cfg.profile.audit_network = true;
+
+    let sb = new().unwrap();
+    // Baseline allows outbound; the bind is still denied because the
+    // listener capability is opt-in.
+    let mut proc = sb
+        .launch(&cfg, "/usr/bin/nc", &["-l", "127.0.0.1", "18099"])
+        .unwrap();
+    let launched_pid = proc.pid();
+    let status = proc.wait().unwrap();
+    proc.cleanup();
+
+    assert!(!status.success(), "the bind must be denied: {status:?}");
+
+    let events = vec_sink.0.lock().unwrap();
+    let blocked: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, arapuca::audit::AuditEvent::NetworkBlocked { .. }))
+        .collect();
+    assert!(
+        !blocked.is_empty(),
+        "NetworkBlocked expected on the Baseline+audit_network row; events: {:?}",
+        events.len()
+    );
+    match &blocked[0] {
+        arapuca::audit::AuditEvent::NetworkBlocked {
+            pid,
+            destination,
+            detail,
+            ..
+        } => {
+            assert_eq!(*pid, launched_pid);
+            assert_eq!(detail.as_deref(), Some("seatbelt-deny"));
+            // The denied bind names the local endpoint.
+            assert!(
+                destination.contains("18099"),
+                "destination names the bind target: {destination}"
+            );
+        }
+        _ => panic!("expected NetworkBlocked"),
+    }
+}
