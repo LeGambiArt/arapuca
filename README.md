@@ -564,6 +564,25 @@ cargo build --features vm-agent --bin arapuca-agent
 All `ARAPUCA_*` variables are stripped from the environment before
 exec — the sandboxed process cannot inspect its own configuration.
 
+#### Environment filtering
+
+Beyond the `ARAPUCA_*` prefix, the caller's environment does NOT
+reach the target: only a minimal set (HOME, TMPDIR, PATH, LANG)
+passes, plus variables explicitly forwarded with `--env KEY=VALUE`.
+Everything else the caller carries is dropped — including
+toolchain variables like `CARGO_NET_OFFLINE`, `CARGO_*`, `RUSTC*`,
+`GOSUMDB`/`GOPRIVATE`, `PIP_INDEX_URL` and their kin, which the
+filter classifies as supply-chain redirections. These cannot be
+forwarded with `--env` either: the CLI probes every `--env` through
+the same filter and refuses blocked names outright. A build tool
+inside the sandbox must use the tool's own offline spelling
+(`cargo build --offline`), or read its configuration from a file
+inside a mounted path.
+
+There is no way to widen this with a blanket flag: each variable is
+a deliberate decision about where the sandboxed process may fetch
+code from.
+
 ### Rust Library
 
 ```rust

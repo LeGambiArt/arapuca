@@ -89,6 +89,7 @@ jobs:
       - name: Darwin integration tests
         env:
           ARAPUCA_TEST_SEATBELT_DENIALS: '1'
+          ARAPUCA_TEST_REQUIRE_NODE: '1'
         run: |
           cargo test --locked --test darwin
           cargo test --locked --test macos_network_listeners
