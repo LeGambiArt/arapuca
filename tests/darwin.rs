@@ -100,13 +100,15 @@ fn seatbelt_additional_xpc_service_launches() {
     );
 }
 
-/// The name-scoped sysctl denies must override the blanket
-/// `(allow sysctl-read)`: a Seatbelt deny overriding an allow is
-/// undocumented behavior, so this pins it on-device — netstat's
-/// pcblist reads (the host socket-table dump channel) must EPERM
-/// inside the sandbox while ordinary sysctls keep working.
+/// The pcblist sysctl denials must bite end to end: netstat's
+/// socket-table dump must fail with EPERM inside the sandbox.
+/// Under the allowlist model the filterless (deny sysctl-read)
+/// enforces this; the trailing net.inet* prefix denies are defense
+/// in depth for a future allowlist widening (no allowlist entry
+/// matches that family today, so the test pins the denial, not a
+/// precedence matchup).
 #[test]
-fn seatbelt_sysctl_denies_override_blanket_allow() {
+fn seatbelt_pcblist_denials_still_bite() {
     // stderr is the asserted channel. stdout goes to /dev/null: a
     // regression that lets netstat succeed would fill the stdout
     // pipe and deadlock the child while the test drains stderr.
@@ -134,7 +136,8 @@ fn seatbelt_sysctl_denies_override_blanket_allow() {
     assert!(
         stderr.contains("Operation not permitted"),
         "pcblist sysctl reads must EPERM inside the sandbox; \
-         a silent deny means the deny-over-allow precedence broke: {stderr}"
+         a silent success means the sysctl denies stopped \
+         biting: {stderr}"
     );
     assert!(
         stderr.contains("pcblist"),
