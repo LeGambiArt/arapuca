@@ -1762,3 +1762,207 @@ setInterval(() => fs.writeFile(WATCH_DIR + "/f", "changed", () => {}), 250);
         "the FSEvents fallback failure means mach-lookup was denied: {stderr}"
     );
 }
+
+// ─── Host process observation is closed ──────────────────────────
+//
+// The profile denies sysctl-read (filterless, name allowlist after
+// it) and process-info* (self-scoped allows after it). Together
+// these close the two host-observation channels that a same-uid
+// process otherwise has on macOS: the argv/environ of any process
+// (sysctl KERN_PROCARGS2, a two-gate call that passes if either
+// sysctl-read or process-info is allowed) and the process table
+// (proc_listallpids, not gated by deny-default, so the explicit
+// deny is required). Self-inspection must keep working: git and
+// the xcrun shims abort during startup without process-info on
+// self. ARAPUCA_TEST_REQUIRE_PYTHON3 turns the silent skip into a
+// panic so CI cannot lose the oracle.
+
+fn python3_available() -> Option<PathBuf> {
+    // The CLT python3 directly, not the /usr/bin/python3 xcrun stub:
+    // the stub resolves through the selected developer dir
+    // (xcode-select/DEVELOPER_DIR), which the sandbox does not mount,
+    // so on an Xcode-selected runner it would die loading libxcrun.
+    // The gated path is the mounted path.
+    let clt = std::path::Path::new("/Library/Developer/CommandLineTools").join("usr/bin/python3");
+    if !clt.is_file() {
+        return None;
+    }
+    Some(clt)
+}
+
+#[test]
+fn host_process_observation_is_closed_inside_the_sandbox() {
+    let Some(python3) = python3_available() else {
+        if std::env::var_os("ARAPUCA_TEST_REQUIRE_PYTHON3").is_some() {
+            panic!("python3 is required for the process-observation oracle but was not found");
+        }
+        eprintln!("skipping: python3 unavailable");
+        return;
+    };
+
+    // A host process whose argv the probe must NOT be able to read.
+    // The guard kills it on every exit path, including panics in
+    // the setup unwraps between spawn and the assertions.
+    struct BaitGuard(std::process::Child);
+    impl Drop for BaitGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let bait = std::process::Command::new("/bin/sleep")
+        .arg("300")
+        .spawn()
+        .expect("spawn bait sleep");
+    let bait_pid = bait.id().to_string();
+    let _bait = BaitGuard(bait);
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe = r#"
+import ctypes, ctypes.util, os, sys
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+libc.sysctlbyname.restype = ctypes.c_int
+libc.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p,
+                             ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+                             ctypes.c_int]
+libc.proc_pidpath.restype = ctypes.c_int
+libc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+
+def procargs(pid):
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
+    buf = ctypes.create_string_buffer(65536)
+    ln = ctypes.c_size_t(ctypes.sizeof(buf))
+    ctypes.set_errno(0)
+    rc = libc.sysctl(mib, 3, buf, ctypes.byref(ln), None, 0)
+    return rc, ctypes.get_errno()
+
+def sysctlbyname(name):
+    buf = ctypes.create_string_buffer(256)
+    ln = ctypes.c_size_t(ctypes.sizeof(buf))
+    ctypes.set_errno(0)
+    rc = libc.sysctlbyname(name, buf, ctypes.byref(ln), None, 0)
+    return rc, ctypes.get_errno()
+
+bait = int(sys.argv[1])
+rc, err = procargs(bait)
+print(f"HOST_PROCARGS2 rc={rc} errno={err}")
+
+# proc_pidpath returns the path length on success, 0 on failure.
+# errno distinguishes EPERM (denied) from ESRCH (dead bait): a
+# dead bait must not satisfy the oracle.
+path = ctypes.create_string_buffer(4096)
+ctypes.set_errno(0)
+rc = libc.proc_pidpath(bait, path, ctypes.sizeof(path))
+print(f"HOST_PIDPATH rc={rc} errno={ctypes.get_errno()}")
+
+buf = ctypes.create_string_buffer(4 * 2048)
+n = libc.proc_listallpids(buf, ctypes.sizeof(buf))
+print(f"LISTALLPIDS n={n}")
+
+rc, err = procargs(os.getpid())
+print(f"SELF_PROCARGS2 rc={rc} errno={err}")
+
+# Allowlist liveness. kern.maxfiles is a real, unlisted name: it
+# must fail with EPERM, not ENOENT (a nonexistent name would pass
+# under any profile). Pins the rule order too: a reordered
+# profile fails here.
+rc, err = sysctlbyname(b"kern.version")
+print(f"KERN_VERSION rc={rc} errno={err}")
+rc, err = sysctlbyname(b"hw.ncpu")
+print(f"HW_NCPU rc={rc} errno={err}")
+rc, err = sysctlbyname(b"kern.maxfiles")
+print(f"KERN_MAXFILES rc={rc} errno={err}")
+
+# The name-addressed kern.proc deny must bite: this is the
+# defense-in-depth path for a future allowlist widening.
+rc, err = sysctlbyname(b"kern.procargs2")
+print(f"KERN_PROCARGS2_NAME rc={rc} errno={err}")
+
+# net.route allow liveness: interface enumeration (getifaddrs)
+# must keep working.
+import socket
+n = len(socket.if_nameindex())
+print(f"IF_NAMEINDEX {'OK' if n > 0 else 'EMPTY'}")
+
+# gethostuuid(2): the generic syscall gate must deny it (no
+# Seatbelt op class exists for the call; deny-default does not
+# reach it). Fails loudly if the libSystem symbol ever moves.
+ghu = libc.gethostuuid
+ghu.restype = ctypes.c_int
+ghu.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+gbuf = ctypes.create_string_buffer(16)
+class TS(ctypes.Structure):
+    _fields_ = [("sec", ctypes.c_long), ("nsec", ctypes.c_long)]
+gts = TS(1, 0)
+ctypes.set_errno(0)
+rc = ghu(gbuf, ctypes.byref(gts))
+print(f"GETHOSTUUID rc={rc} errno={ctypes.get_errno()}")
+"#;
+    let probe_path = dir.path().join("probe.py");
+    std::fs::write(&probe_path, probe).unwrap();
+
+    let output = std::process::Command::new(arapuca_bin_path())
+        .arg("run")
+        .arg("-v")
+        .arg(format!("{}:rw", dir.path().display()))
+        .arg("-v")
+        .arg("/Library/Developer/CommandLineTools:ro")
+        .arg("--")
+        .arg(&python3)
+        .arg(&probe_path)
+        .arg(&bait_pid)
+        .output()
+        .expect("run arapuca");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "probe must run inside the sandbox; stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("HOST_PROCARGS2 rc=-1 errno=1"),
+        "the argv of a host process must be unreadable (KERN_PROCARGS2 must get EPERM), got: {stdout}"
+    );
+    assert!(
+        stdout.contains("HOST_PIDPATH rc=0 errno=1"),
+        "the executable path of a host process must be unreadable (proc_pidpath must get EPERM, \
+         and a dead bait must not satisfy this via ESRCH), got: {stdout}"
+    );
+    assert!(
+        stdout.contains("LISTALLPIDS n=0"),
+        "process enumeration must return nothing inside the sandbox, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("SELF_PROCARGS2 rc=0"),
+        "self-inspection must keep working (git/xcrun depend on process-info self), got: {stdout}"
+    );
+    assert!(
+        stdout.contains("KERN_VERSION rc=0"),
+        "the sysctl allowlist must keep runtime reads working, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("HW_NCPU rc=0"),
+        "the hw.* prefix allow must keep cpu introspection working, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("KERN_MAXFILES rc=-1 errno=1"),
+        "a real sysctl outside the allowlist must fail with EPERM (not ENOENT, which would pass \
+         under any profile), got: {stdout}"
+    );
+    assert!(
+        stdout.contains("KERN_PROCARGS2_NAME rc=-1 errno=1"),
+        "the name-addressed kern.proc deny must bite (defense in depth against allowlist widening), \
+         got: {stdout}"
+    );
+    assert!(
+        stdout.contains("IF_NAMEINDEX OK"),
+        "interface enumeration (getifaddrs via net.route) must keep working inside the sandbox, \
+         got: {stdout}"
+    );
+    assert!(
+        stdout.contains("GETHOSTUUID rc=-1 errno=1"),
+        "the host platform UUID must be unreadable (gethostuuid denied via the syscall gate), \
+         got: {stdout}"
+    );
+}
