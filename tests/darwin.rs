@@ -1727,7 +1727,10 @@ const watcher = fs.watch(WATCH_DIR, (event, name) => {
   }
 });
 setTimeout(() => { console.log("WATCH_TIMEOUT"); process.exit(1); }, 10000);
-fs.writeFile(WATCH_DIR + "/f", "changed", () => {});
+// The FSEvents stream is not live the moment fs.watch returns:
+// under load the single write below can land before registration
+// and the event is lost. Rewrite until it fires.
+setInterval(() => fs.writeFile(WATCH_DIR + "/f", "changed", () => {}), 250);
 "#
     .replace("WATCH_DIR", &format!("{:?}", watch_dir));
 
