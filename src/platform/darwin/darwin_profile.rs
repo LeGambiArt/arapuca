@@ -691,26 +691,61 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
     writeln!(profile, "(allow ipc-posix-shm-read-data)").unwrap();
     writeln!(profile).unwrap();
 
-    // Sysctl read.
-    writeln!(profile, "; Sysctl").unwrap();
-    // The blanket allow keeps unknown runtime reads working; the
-    // name-filtered denies close the network-observation families
-    // (verified on-device: a Seatbelt deny overrides the blanket
-    // allow regardless of rule order, and the prefix match is a
-    // literal string match, so `net.inet` also covers `net.inet6`).
-    // `net.route` stays allowed on purpose: PF_ROUTE dumps are what
-    // getifaddrs(3) uses, and denying them breaks interface
-    // enumeration for legitimate runtimes.
-    writeln!(profile, "(allow sysctl-read)").unwrap();
+    // Sysctl read (name allowlist).
+    //
+    // The argv/environ leak (sysctl KERN_PROCARGS2 with a numeric
+    // mib) is a two-gate channel: the call passes if EITHER the
+    // sysctl-read OR the process-info check allows it, so both
+    // must be denied (verified on-device against sandbox-exec
+    // control profiles). The filterless deny below plus the
+    // process-info deny in the next section close it; the name
+    // allows keep what runtimes need readable. Seatbelt evaluates
+    // matching rules last-match-wins (verified on-device): the
+    // allows below are live only because they come after the
+    // filterless deny, and the trailing prefix denies override the
+    // allows. Keep the order: deny, allows, prefix denies.
+    //
+    // The allowlist is the empirically minimal set the common
+    // runtime stack needs (node, git, python validated end to
+    // end): `hw.*` covers cpu/memory introspection (os.cpus,
+    // totalmem), the kern names cover os.release/uname (node's
+    // os module aborts without kern.version), and `net.route` is
+    // what getifaddrs(3) uses to enumerate interfaces. Anything
+    // else a tool might read is denied -- sysctl failures are
+    // tolerated with fallbacks by everything tested so far.
+    writeln!(
+        profile,
+        "; Sysctl (name allowlist; the deny is load-bearing)"
+    )
+    .unwrap();
+    writeln!(profile, "(deny sysctl-read)").unwrap();
+    writeln!(profile, "(allow sysctl-read (sysctl-name-prefix \"hw.\"))").unwrap();
+    for name in [
+        "kern.ostype",
+        "kern.osrelease",
+        "kern.osversion",
+        "kern.version",
+        "kern.hostname",
+        "kern.boottime",
+        "kern.argmax",
+    ] {
+        writeln!(profile, "(allow sysctl-read (sysctl-name \"{name}\"))").unwrap();
+    }
+    writeln!(
+        profile,
+        "(allow sysctl-read (sysctl-name-prefix \"net.route\"))"
+    )
+    .unwrap();
+    // Defense in depth against future widening of the allowlist
+    // above: the network-observation families and the name-addressed
+    // kern.proc* path stay denied even if an allow rule matching them
+    // is ever added. The prefix match is a literal string match, so
+    // `net.inet` also covers `net.inet6`.
     for prefix in [
         "net.inet",
         "net.inet6",
         "net.local",
         "net.vsock",
-        // Name-addressed kern.proc* reads. The argv/environ leak via
-        // numeric KERN_PROCARGS2 mibs is NOT gated by sysctl-read (an
-        // OS-level limitation of current macOS, see the README); these
-        // denies only future-proof the name-addressed path.
         "kern.proc",
     ] {
         writeln!(
@@ -718,6 +753,56 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
             "(deny sysctl-read (sysctl-name-prefix \"{prefix}\"))"
         )
         .unwrap();
+    }
+    writeln!(profile).unwrap();
+
+    // gethostuuid(2) returns the host platform UUID -- a stable
+    // device identifier. The call has no Seatbelt operation class:
+    // (deny default) does not gate it, and a dedicated op does not
+    // exist (sandbox-exec rejects `(deny gethostuuid)` as an
+    // unbound variable). The generic syscall gate closes it.
+    // Nothing in the supported runtime stack uses the call
+    // (deprecated since macOS 10.12; uuid_generate and
+    // crypto.randomUUID use the kernel CSPRNG).
+    writeln!(
+        profile,
+        "(deny syscall-unix (syscall-number SYS_gethostuuid))"
+    )
+    .unwrap();
+    writeln!(profile).unwrap();
+
+    // Process info (host observation closed, self kept working).
+    //
+    // An explicit deny is required: `(deny default)` does not
+    // gate the process-info operations, so proc_listallpids and
+    // proc_pidpath enumerate every same-uid process unless denied
+    // here. Together with the sysctl deny above this closes the
+    // argv/environ channel (KERN_PROCARGS2) and the lsof/ps
+    // process table. The `(target self)` allows are load-bearing:
+    // processes must be able to read their own proc info or the
+    // xcrun shims and git abort during startup (verified
+    // on-device). `(target same-sandbox)` exists in Apple's
+    // profiles but does not take effect under sandbox-exec, so a
+    // sandboxed process cannot inspect even its own children.
+    // Consequence: lsof cannot enumerate processes inside the
+    // sandbox -- a tool that needs to find its own listening
+    // server must track the port itself.
+    writeln!(
+        profile,
+        "; Process info (host enumeration closed; self required)"
+    )
+    .unwrap();
+    writeln!(profile, "(deny process-info*)").unwrap();
+    for op in [
+        "pidinfo",
+        "pidfdinfo",
+        "setcontrol",
+        "rusage",
+        "dirtycontrol",
+        "codesignature",
+        "pidfileportinfo",
+    ] {
+        writeln!(profile, "(allow process-info-{op} (target self))").unwrap();
     }
     writeln!(profile).unwrap();
     // Write profile to file.
@@ -793,6 +878,9 @@ mod tests {
     #[test]
     fn test_generate_profile() {
         let dir = std::env::temp_dir().join("arapuca-test-profile");
+        // A leftover read-only profile.sb from a failed run would
+        // break the write below; start clean.
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
 
         let data = ProfileData {
@@ -817,11 +905,23 @@ mod tests {
         // Verify deny-default.
         assert!(content.contains("(deny default)"));
 
-        // Sysctl observation channels: the blanket allow stays (unknown
-        // runtime reads keep working) but the network-observation
-        // families are denied. `net.route` must stay allowed — it is
-        // what getifaddrs(3) uses.
-        assert!(content.contains("(allow sysctl-read)"));
+        // Sysctl: allowlist model. The filterless deny is
+        // load-bearing (it closes the numeric KERN_PROCARGS2 channel
+        // together with the process-info deny); the name allows keep
+        // the runtime stack working. `net.route` must be allowed:
+        // it is what getifaddrs(3) uses.
+        assert!(content.contains("(deny sysctl-read)"));
+        assert!(content.contains("(allow sysctl-read (sysctl-name-prefix \"hw.\"))"));
+        // kern.version is the non-obvious one: node's os module
+        // aborts during bootstrap without it.
+        assert!(content.contains("(allow sysctl-read (sysctl-name \"kern.version\"))"));
+        assert!(content.contains("(allow sysctl-read (sysctl-name \"kern.boottime\"))"));
+        assert!(
+            content.contains("(allow sysctl-read (sysctl-name-prefix \"net.route\"))"),
+            "net.route must stay readable: getifaddrs depends on it"
+        );
+        // The network-observation families stay denied even under the
+        // allowlist model (defense in depth against widening).
         for prefix in [
             "net.inet",
             "net.inet6",
@@ -833,10 +933,42 @@ mod tests {
                 "(deny sysctl-read (sysctl-name-prefix \"{prefix}\"))"
             )));
         }
+
+        // gethostuuid: the generic syscall gate must be present and
+        // load-bearing (no Seatbelt op class exists for the call).
+        assert!(content.contains("(deny syscall-unix (syscall-number SYS_gethostuuid))"));
+
+        // Process info: host enumeration closed, self allowed. The
+        // explicit deny is required (deny-default does not gate
+        // process-info ops); the (target self) allows are what keep
+        // git and the xcrun shims alive.
+        assert!(content.contains("(deny process-info*)"));
+        assert!(content.contains("(allow process-info-pidinfo (target self))"));
+        assert!(content.contains("(allow process-info-rusage (target self))"));
+        // listpids must NOT be re-allowed in any scoped form: it is
+        // the enumeration primitive itself.
+        assert!(!content.contains("process-info-listpids"));
+
+        // Rule order is last-match-wins (see the profile comment):
+        // the filterless sysctl deny precedes the name allows, which
+        // precede the defense-in-depth prefix denies; the
+        // process-info deny precedes the (target self) allows. A
+        // reorder must fail here, not in a live sandbox.
+        let pos = |needle: &str| content.find(needle).unwrap_or(usize::MAX);
         assert!(
-            !content.contains("sysctl-name-prefix \"net.route\""),
-            "net.route must stay readable: getifaddrs depends on it"
+            pos("(deny sysctl-read)") < pos("(allow sysctl-read (sysctl-name-prefix \"hw.\"))")
         );
+        // The allows are contiguous after the deny; the last one
+        // (net.route) bounds them all.
+        assert!(
+            pos("(deny sysctl-read)")
+                < pos("(allow sysctl-read (sysctl-name-prefix \"net.route\"))")
+        );
+        assert!(
+            pos("(allow sysctl-read (sysctl-name-prefix \"hw.\"))")
+                < pos("(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))")
+        );
+        assert!(pos("(deny process-info*)") < pos("(allow process-info-pidinfo (target self))"));
 
         // Root requires a broad grant for dyld bootstrap. See the policy
         // comment above; this is an unavoidable Seatbelt exception.

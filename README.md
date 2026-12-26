@@ -693,31 +693,59 @@ case.
 | Layer | Mechanism | What it prevents |
 |-------|-----------|------------------|
 | Seatbelt | sandbox-exec profile | Filesystem/network access outside allowlist |
-| Seatbelt sysctl denies | name-filtered `(deny sysctl-read)` | Host socket-table dumps (`net.inet*.pcblist`, `netstat -an`), local-socket and vsock observation |
+| Seatbelt sysctl denies | filterless `(deny sysctl-read)` + name allowlist | Host socket-table dumps (`net.inet*.pcblist`, `netstat -an`), sysctl reads outside the allowlist |
+| Seatbelt process-info deny | `(deny process-info*)` + `(target self)` allows | argv/environ and process-table reads of host processes (`KERN_PROCARGS2`, `proc_listallpids`, `lsof`/`ps`) |
 | Rlimits | POSIX limits | Large file creation, process proliferation |
 | Memory monitor | RSS polling (500ms) | Memory exhaustion (best-effort) |
 | Parent watchdog | getppid polling (2s) | Orphan processes surviving parent crash |
 | Setsid | Session detach | Signal propagation to host terminal |
 | Env stripping | Remove ARAPUCA_* | Agent inspecting its own sandbox config |
 
-**Known observation channels on macOS.** Some host information is
-visible to a sandboxed process by design of current macOS and cannot
-be closed by Seatbelt profile rules:
+**Host observation channels on macOS.** Three channels a
+same-uid process normally has are closed by the profile, at a
+cost in tool behavior:
 
-- **argv and environment of same-uid processes.** `sysctl
-  KERN_PROCARGS2` with a numeric mib and libproc enumeration sit
-  outside every `sysctl-read`/`process-info*` rule (verified against
-  control builds). Any process your uid runs — not only arapuca
-  sandboxes — is readable this way. Do not pass secrets as command
-  line arguments while untrusted code runs under arapuca.
-- **Interface and route tables.** PF_ROUTE sysctl dumps
-  (`getifaddrs(3)` uses them) remain readable; denying them breaks
-  interface enumeration for legitimate runtimes. They expose the
-  host's interface configuration, not per-process data.
+- **argv and environment of other processes** (`sysctl
+  KERN_PROCARGS2`, `proc_listallpids`, `proc_pidpath`) are denied.
+  KERN_PROCARGS2 is a two-gate call: it passes if either the
+  `sysctl-read` or the `process-info` check allows it, so the
+  profile carries a filterless `(deny sysctl-read)` backed by a
+  name allowlist (`hw.*`, seven explicit `kern.` names,
+  `net.route`), plus `(deny process-info*)` with `(target self)`
+  allows. Self-inspection keeps working: git and the xcrun
+  shims abort during startup without `process-info` on self.
+- **The host platform UUID** (`gethostuuid(2)`) is denied through
+  the generic syscall gate: the call has no Seatbelt operation
+  class, so `(deny default)` does not reach it and a dedicated
+  rule does not exist (sandbox-exec rejects `(deny gethostuuid)`
+  as an unknown operation). The call is deprecated since macOS
+  10.12; nothing in the supported runtime stack uses it.
+- **Interface and route tables** (PF_ROUTE sysctl dumps,
+  `getifaddrs(3)`) remain readable by design in both the strict
+  and network shapes: denying them breaks interface enumeration
+  for legitimate runtimes. They expose the host's interfaces and
+  routing table, not per-process data.
+- **Process existence via kqueue.** `EVFILT_PROC` registration on
+  host pids succeeds and delivers exit/fork/exec events: a
+  pid-existence and lifecycle oracle no Seatbelt rule can gate.
+  It discloses existence and lifecycle only; argv, environment,
+  and executable paths stay denied.
+- **Host identity via the allowlist.** `hw.*` discloses the device
+  model and `kern.hostname` the host name. On other macOS
+  versions `hw.*` may include identifiers (serial, UUID) absent on
+  current hardware; the prefix is allowed because runtimes read
+  many `hw.` names and an exact list would be brittle.
 
-Name-addressed `kern.proc*` sysctl reads are denied in the profile as
-depth-in-defense; the numeric-mib path above is the part that cannot
-be gated.
+The costs: sysctl reads outside the allowlist fail with EPERM, and
+the `sysctl(8)` command cannot print any value because the
+meta-ops it uses to walk the tree are denied as well; programs
+calling `sysctlbyname(3)` directly keep working. Everything
+tested tolerates denied sysctl reads with fallbacks. `lsof` and
+`ps` cannot enumerate processes inside the sandbox. A tool that
+needs to find its own listening server must track the port
+itself. Name-addressed `kern.proc*` and the `net.inet*` families
+carry explicit denies on top of the allowlist as defense in
+depth.
 
 ### Defense Layers (Windows)
 
