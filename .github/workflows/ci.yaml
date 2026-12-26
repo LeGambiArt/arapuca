@@ -50,6 +50,11 @@ jobs:
           # ownership unless it is named explicitly.
           git -c safe.directory="$PWD" diff --exit-code include/arapuca.h
 
+      # The up-to-date check above certifies text equality only; it
+      # stays green while the header is uncompilable. Compile it.
+      - name: Check the C header compiles
+        run: make check-header
+
       - name: Integration tests
         run: chmod +x scripts/run-integration-tests.sh && make test-integration
 

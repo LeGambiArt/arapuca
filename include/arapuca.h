@@ -954,7 +954,7 @@ int32_t arapuca_profile_add_loopback_endpoint(struct arapuca_ArapucaProfile *pro
  * selectors (setpriority PRIO_USER/PRIO_PGRP, ioprio_set
  * IOPRIO_WHO_USER/IOPRIO_WHO_PGRP): the caller may share its session
  * and user with the rest of the system, so who=0 selectors must not
- * reach it. The SysV IPC syscall set (shm*/sem*/msg*) is blocked
+ * reach it. The SysV IPC syscall set (shm*, sem*, msg*) is blocked
  * under Strict only — Baseline embedders keep SysV. Workloads that
  * manage child processes' resource limits through arapuca_apply will
  * EPERM those calls. On architectures without seccomp support

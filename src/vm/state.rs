@@ -208,7 +208,7 @@ pub fn read_lock_pid(name: &str) -> io::Result<Option<u32>> {
 
 /// Find the PID of the process holding the lockfile open.
 ///
-/// Scans /proc/*/fd to find which process has the lockfile fd open.
+/// Scans /proc/<pid>/fd to find which process has the lockfile fd open.
 /// This works even when krun_start_enter forks internally and the
 /// lockfile PID metadata is stale.
 fn lock_holder_pid(name: &str) -> io::Result<Option<u32>> {
