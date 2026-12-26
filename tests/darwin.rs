@@ -1678,3 +1678,84 @@ fn seatbelt_network_denial_audited_on_baseline() {
         _ => panic!("expected NetworkBlocked"),
     }
 }
+
+// ─── FSEvents mach lookup ──────────────────────────────────
+//
+// File watching goes through FSEvents, reached by a bootstrap
+// global-name lookup the profile's base allowlist grants. Without
+// the grant, node's fs.watch falls back to kqueue polling, which
+// exhausts the descriptor table and dies with EMFILE; this oracle
+// pins the grant end to end. ARAPUCA_TEST_REQUIRE_NODE turns the
+// silent skip into a panic so CI cannot lose the oracle when the
+// runner image stops shipping node.
+
+fn node_available() -> Option<PathBuf> {
+    let out = std::process::Command::new("/usr/bin/which")
+        .arg("node")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    path.is_file().then_some(path)
+}
+
+#[test]
+fn fs_watch_fires_inside_the_sandbox() {
+    let Some(node) = node_available() else {
+        if std::env::var_os("ARAPUCA_TEST_REQUIRE_NODE").is_some() {
+            panic!("node is required for the FSEvents oracle but was not found");
+        }
+        eprintln!("skipping: node unavailable");
+        return;
+    };
+    // node's binary directory holds its dylibs.
+    let node_dir = node.parent().unwrap().to_path_buf();
+
+    let dir = tempfile::tempdir().unwrap();
+    let watch_dir = dir.path().join("watched");
+    std::fs::create_dir(&watch_dir).unwrap();
+    std::fs::write(watch_dir.join("f"), "initial").unwrap();
+
+    // Self-triggering: the watcher writes the file it watches from
+    // inside the sandbox, so no external timing is needed.
+    let script = r#"
+const fs = require("fs");
+const watcher = fs.watch(WATCH_DIR, (event, name) => {
+  if (name === "f") {
+    console.log("WATCH_EVENT", event, name);
+    process.exit(0);
+  }
+});
+setTimeout(() => { console.log("WATCH_TIMEOUT"); process.exit(1); }, 10000);
+fs.writeFile(WATCH_DIR + "/f", "changed", () => {});
+"#
+    .replace("WATCH_DIR", &format!("{:?}", watch_dir));
+
+    let output = std::process::Command::new(arapuca_bin_path())
+        .arg("run")
+        .arg("-v")
+        .arg(format!("{}:rw", watch_dir.display()))
+        .arg("-v")
+        .arg(format!("{}:ro", node_dir.display()))
+        .arg("--")
+        .arg(&node)
+        .args(["-e", &script])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "fs.watch must fire inside the sandbox; stdout: {stdout} stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("WATCH_EVENT"),
+        "the watch event must arrive, got: {stdout} stderr: {stderr}"
+    );
+    // The denial shape is loud when mach-lookup is missing: the
+    // EMFILE fallback error must not appear.
+    assert!(
+        !stderr.contains("EMFILE"),
+        "the FSEvents fallback failure means mach-lookup was denied: {stderr}"
+    );
+}

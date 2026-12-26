@@ -554,7 +554,17 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
         writeln!(profile).unwrap();
     }
 
-    // Mach IPC (required for basic macOS operation).
+    // Mach IPC (named allowlist).
+    //
+    // mach-lookup is a scoping boundary: Seatbelt profiles are
+    // inherited across exec, so a denied lookup contains exec'd
+    // system binaries too, and daemons that serve any local caller
+    // (pasteboard, mds, LaunchServices) stay unreachable in the
+    // strict profile. FSEvents is in the base list because every
+    // libuv-based file watcher (node fs.watch, chokidar) reaches its
+    // daemon through this lookup; without the grant libuv falls back
+    // to kqueue polling, which exhausts the descriptor table and
+    // dies with EMFILE.
     writeln!(profile, "; Mach IPC").unwrap();
     writeln!(
         profile,
@@ -569,6 +579,11 @@ pub fn generate_profile(dir: &Path, data: &ProfileData) -> crate::Result<std::pa
     writeln!(
         profile,
         "(allow mach-lookup (global-name \"com.apple.system.notification_center\"))"
+    )
+    .unwrap();
+    writeln!(
+        profile,
+        "(allow mach-lookup (global-name \"com.apple.FSEvents\"))"
     )
     .unwrap();
     if !data.mach_lookup_services.is_empty() {
@@ -904,8 +919,10 @@ mod tests {
     fn additional_mach_lookup_services_are_opt_in() {
         let off_dir = std::env::temp_dir().join("arapuca-test-mach-services-off");
         let on_dir = std::env::temp_dir().join("arapuca-test-mach-services-on");
-        let _ = std::fs::create_dir_all(&off_dir);
-        let _ = std::fs::create_dir_all(&on_dir);
+        let _ = std::fs::remove_dir_all(&off_dir);
+        let _ = std::fs::remove_dir_all(&on_dir);
+        std::fs::create_dir_all(&off_dir).unwrap();
+        std::fs::create_dir_all(&on_dir).unwrap();
 
         let base = ProfileData {
             read_paths: vec!["/home/user/src".into()],
@@ -925,6 +942,9 @@ mod tests {
         let off = std::fs::read_to_string(generate_profile(&off_dir, &base).unwrap()).unwrap();
         let service = "(allow mach-lookup (global-name \"mul-xpc (Apple)_OpenStep\"))";
         assert!(!off.contains(service));
+        // The base allowlist rides global-name filters; FSEvents
+        // is in the base list so file watchers work in strict mode.
+        assert!(off.contains("(allow mach-lookup (global-name \"com.apple.FSEvents\"))"));
 
         let on_data = ProfileData {
             mach_lookup_services: vec!["mul-xpc (Apple)_OpenStep".into()],
@@ -1198,8 +1218,10 @@ mod tests {
         // deny-default still present.
         assert!(content.contains("(deny default)"));
 
-        // Base Mach services still present.
+        // Base Mach services still present, FSEvents among them:
+        // file watchers must work in strict mode too.
         assert!(content.contains("com.apple.system.logger"));
+        assert!(content.contains("(allow mach-lookup (global-name \"com.apple.FSEvents\"))"));
 
         // Cleanup.
         let _ = std::fs::remove_dir_all(&dir);
