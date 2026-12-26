@@ -840,7 +840,7 @@ pub(crate) struct SeccompSummary {
     /// reported as separate bool flags below.
     pub tier2_eperm_count: usize,
     /// Cross-process resource-control rules (prlimit64/setpriority/
-    /// sched_*/ioprio_set with pid argument != 0) installed: gated
+    /// sched_*, ioprio_set with pid argument != 0) installed: gated
     /// on the target sharing the host PID namespace, both tiers.
     pub cross_process_rc_blocked: bool,
     /// SysV IPC syscall set blocked (strict tier, gated on the

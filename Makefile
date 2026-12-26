@@ -1,4 +1,4 @@
-.PHONY: build release build-microvm release-microvm agent agent-release test test-unit test-integration lint fmt fmt-check clippy check ci ci-full audit header man clean static package install uninstall
+.PHONY: build release build-microvm release-microvm agent agent-release test test-unit test-integration lint fmt fmt-check clippy check ci ci-full audit header check-header man clean static package install uninstall
 
 FEATURES ?=
 PREFIX  ?= /usr/local
@@ -98,6 +98,14 @@ audit:
 
 header:
 	cbindgen --config cbindgen.toml --crate arapuca --output include/arapuca.h
+
+# Compile-check the generated C header. cbindgen copies Rust doc
+# comments into /* */ blocks verbatim, so a doc like (shm*/sem*)
+# smuggles a comment terminator into the header and every C consumer
+# fails to build. Compiling is the only reliable check: the file's
+# comment balance stays even with the hazard present.
+check-header:
+	cc -fsyntax-only -x c -include include/arapuca.h /dev/null
 
 man:
 	pandoc doc/arapuca.1.md -s -t man -o doc/arapuca.1
