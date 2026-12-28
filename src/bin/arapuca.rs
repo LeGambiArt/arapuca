@@ -131,6 +131,30 @@ fn main() {
 
 // ─── Run subcommand ───────────────────────────────────────────
 
+/// Shared validation for caller-supplied env entries, used by
+/// `--env` and `--env-file` so the two cannot drift. `context`
+/// names the source of the entries for error messages (e.g.
+/// `--env` or `--env-file 3: line 12`); the message never includes
+/// the entry's value.
+fn check_cli_env_entry(k: &str, v: &str, context: &str) -> Result<(), String> {
+    if k.is_empty() {
+        return Err(format!("{context}: key must not be empty"));
+    }
+    // Sandbox-managed keys cannot be overridden.
+    if matches!(k, "HOME" | "TMPDIR" | "PATH" | "LANG") {
+        return Err(format!(
+            "{context}: cannot override sandbox-managed var: {k}"
+        ));
+    }
+    // Reject vars that the library's filter_caller_env would silently
+    // drop — fail loud at the CLI boundary.
+    let probe = vec![(k.to_string(), v.to_string())];
+    if arapuca::env::filter_caller_env(&probe).passed.is_empty() {
+        return Err(format!("{context}: {k} is blocked (sandbox security)"));
+    }
+    Ok(())
+}
+
 /// Consume the value of a value-taking flag, rejecting a swallowed
 /// dash-prefixed token.
 ///
@@ -159,6 +183,11 @@ fn run_subcommand(args: &[String]) {
     let mut read_only_paths: Vec<PathBuf> = Vec::new();
     let mut read_write_paths: Vec<PathBuf> = Vec::new();
     let mut user_env: Vec<(String, String)> = Vec::new();
+    // Set when --env-file is seen; gates the 1024-entry merged cap so
+    // legacy --env-only callers that forward >1024 variables keep
+    // working.
+    #[cfg(unix)]
+    let mut env_file_used = false;
     let mut timeout: Option<u64> = None;
     let mut memory: Option<u64> = None;
     let mut cpus: Option<u32> = None;
@@ -214,6 +243,9 @@ fn run_subcommand(args: &[String]) {
             eprintln!("  -v /path[:ro]      allow path access (rw default, :ro read-only)");
             eprintln!("  --cwd /path        set working directory (must be within a mount)");
             eprintln!("  --env KEY=VALUE    pass environment variable");
+            eprintln!("  --env-file FD      read KEY=VALUE entries from an inherited, readable");
+            eprintln!("                     descriptor (repeatable; later entries win,");
+            eprintln!("                     including over --env)");
             eprintln!("  --timeout N        kill after N seconds");
             eprintln!("  --memory N         memory limit in MB");
             eprintln!("  --cpus N           CPU limit (percentage, 200 = 2 cores)");
@@ -319,25 +351,49 @@ fn run_subcommand(args: &[String]) {
                     std::process::exit(125);
                 });
                 if let Some((k, v)) = kv.split_once('=') {
-                    if k.is_empty() {
-                        eprintln!("arapuca run: --env key must not be empty");
-                        std::process::exit(125);
-                    }
-                    // Sandbox-managed keys cannot be overridden.
-                    if matches!(k, "HOME" | "TMPDIR" | "PATH" | "LANG") {
-                        eprintln!("arapuca run: --env cannot override sandbox-managed var: {k}");
-                        std::process::exit(125);
-                    }
-                    // Reject vars that the library's filter_caller_env
-                    // would silently drop — fail loud at the CLI boundary.
-                    let probe = vec![(k.to_string(), v.to_string())];
-                    if arapuca::env::filter_caller_env(&probe).passed.is_empty() {
-                        eprintln!("arapuca run: --env {k} is blocked (sandbox security)");
+                    if let Err(msg) = check_cli_env_entry(k, v, "--env") {
+                        eprintln!("arapuca run: {msg}");
                         std::process::exit(125);
                     }
                     user_env.push((k.to_string(), v.to_string()));
                 } else {
                     eprintln!("arapuca run: invalid --env: {kv} (expected KEY=VALUE)");
+                    std::process::exit(125);
+                }
+            }
+            "--env-file" => {
+                #[cfg(unix)]
+                {
+                    env_file_used = true;
+                    let spec = flag_value(flag_args, &mut i, "--env-file", false);
+                    let fd: i32 = spec
+                        .parse::<i64>()
+                        .ok()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .filter(|n| *n >= 0)
+                        .unwrap_or_else(|| {
+                            eprintln!(
+                                "arapuca run: --env-file requires a non-negative descriptor number, got '{spec}'"
+                            );
+                            std::process::exit(125);
+                        });
+                    let entries = arapuca::env::read_env_file(fd).unwrap_or_else(|e| {
+                        eprintln!("arapuca run: {e}");
+                        std::process::exit(125);
+                    });
+                    for entry in entries {
+                        let context = format!("--env-file {fd}: line {}", entry.line);
+                        if let Err(msg) = check_cli_env_entry(&entry.key, &entry.value, &context) {
+                            eprintln!("arapuca run: {msg}");
+                            std::process::exit(125);
+                        }
+                        user_env.push((entry.key, entry.value));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _spec = flag_value(flag_args, &mut i, "--env-file", false);
+                    eprintln!("arapuca run: --env-file is not supported on this platform");
                     std::process::exit(125);
                 }
             }
@@ -607,6 +663,29 @@ fn run_subcommand(args: &[String]) {
             }
         }
         i += 1;
+    }
+
+    // Deduplicate the caller environment, last entry wins, before
+    // anything else consumes it: `--env` and `--env-file` are
+    // processed left to right, so the last occurrence is the
+    // caller's final choice. `Config.env` documents unique keys.
+    // Done here, before the TTY `TERM` injection, so the
+    // launcher-managed entry never counts against the caller cap.
+    #[cfg(unix)]
+    let mut user_env = arapuca::env::dedupe_env_last_wins(user_env);
+    #[cfg(not(unix))]
+    let user_env = arapuca::env::dedupe_env_last_wins(user_env);
+    // The 1024-entry merged cap applies only when --env-file was
+    // used. Legacy `--env`-only callers could always pass more;
+    // the cap is part of the env-file contract, not a new limit on
+    // the old flag.
+    #[cfg(unix)]
+    if env_file_used && user_env.len() > arapuca::env::MAX_ENV_FILE_ENTRIES {
+        eprintln!(
+            "arapuca run: merged environment exceeds the {} entry limit",
+            arapuca::env::MAX_ENV_FILE_ENTRIES
+        );
+        std::process::exit(125);
     }
 
     // ── Flag validation ────────────────────────────────────────

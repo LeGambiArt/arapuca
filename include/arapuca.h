@@ -18,6 +18,25 @@
 #define arapuca_SCHEMA_VERSION 1
 
 /**
+ * Maximum bytes read from an env-file descriptor (1 MiB).
+ *
+ * Reading stops after one byte past the limit so an input exactly
+ * at the cap is accepted and one byte over is rejected.
+ */
+#define arapuca_MAX_ENV_FILE_BYTES (1024 * 1024)
+
+/**
+ * Maximum entries accepted from one env-file descriptor, and the
+ * maximum size of a merged caller environment.
+ */
+#define arapuca_MAX_ENV_FILE_ENTRIES 1024
+
+/**
+ * Maximum bytes for one key or one value read from an env file.
+ */
+#define arapuca_MAX_ENV_ENTRY_BYTES 4096
+
+/**
  * Fixed port for the proxy bridge TCP listener. The bridge runs
  * inside an isolated network namespace where port conflicts are
  * impossible. Used by both `bridge_env()` and the audit layer.
@@ -570,6 +589,36 @@ int32_t arapuca_config_add_allowed_host(struct arapuca_ArapucaConfig *cfg,
 int32_t arapuca_config_add_env(struct arapuca_ArapucaConfig *cfg,
                                const char *key,
                                const char *value);
+
+/**
+ * Add environment variables from an already-open file descriptor.
+ * Unix only.
+ *
+ * Reads `fd` at call time, to EOF, as newline-separated `KEY=VALUE`
+ * entries (see `--env-file` in the man page for the format and
+ * limits). The descriptor is duplicated before reading, so the
+ * caller keeps ownership of `fd`.
+ *
+ * Unlike the CLI `--env-file`, this does NOT reject dangerous or
+ * sandbox-managed keys itself — it follows
+ * [`arapuca_config_add_env`] semantics: entries are stored as given
+ * and the platform launcher's `filter_caller_env` drops dangerous
+ * names at launch time.
+ *
+ * Later entries win on key collision, both within the file and
+ * against entries added earlier via `arapuca_config_add_env` or a
+ * previous `arapuca_config_add_env_file`. On any error the config
+ * is left unchanged. At most 1024 entries in the merged caller
+ * environment. An empty file is a no-op. Error messages name the
+ * descriptor and line number, never the offending line.
+ *
+ * Returns 0 on success, -1 on error (call `arapuca_last_error()`).
+ *
+ * # Safety
+ * `cfg` must be a valid pointer. `fd` must be a valid descriptor
+ * number; the fd itself is duplicated, never closed.
+ */
+int32_t arapuca_config_add_env_file(struct arapuca_ArapucaConfig *cfg, int32_t fd);
 
 /**
  * Set an audit callback on a config. Requires the `serde` feature.

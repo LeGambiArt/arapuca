@@ -546,6 +546,382 @@ fn env_without_value_rejected() {
     assert_eq!(status.code(), Some(125));
 }
 
+// ─── --env-file tests ─────────────────────────────────────
+
+/// Write `contents` (one entry per element) to temp files and build a
+/// command with those descriptors inherited into the child. `fds`
+/// holds the descriptor numbers to pass to `--env-file`; the files
+/// are kept alive by the returned value.
+struct EnvFileSetup {
+    cmd: Command,
+    fds: Vec<String>,
+    _files: Vec<std::fs::File>,
+}
+
+fn env_file_setup(contents: &[&[u8]]) -> EnvFileSetup {
+    use std::io::{Seek, Write};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = Command::new(arapuca_bin());
+    cmd.arg("run");
+    let mut files = Vec::new();
+    let mut fds = Vec::new();
+    let mut raw_fds = Vec::new();
+    for c in contents {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(c).unwrap();
+        f.seek(std::io::SeekFrom::Start(0)).unwrap();
+        raw_fds.push(f.as_raw_fd());
+        fds.push(f.as_raw_fd().to_string());
+        files.push(f);
+    }
+    // SAFETY: the closure only touches the child's descriptor table.
+    unsafe {
+        cmd.pre_exec(move || {
+            for fd in &raw_fds {
+                if libc::fcntl(*fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    EnvFileSetup {
+        cmd,
+        fds,
+        _files: files,
+    }
+}
+
+#[test]
+fn env_file_passes_values() {
+    let mut setup = env_file_setup(&[b"FOO=bar\nTERM=xterm\n"]);
+    let out = setup
+        .cmd
+        .args(["--env-file", &setup.fds[0], "--", "/usr/bin/env"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "env-file launch should succeed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("FOO=bar\n"), "FOO missing: {stdout}");
+    assert!(stdout.contains("TERM=xterm\n"), "TERM missing: {stdout}");
+}
+
+#[test]
+fn env_file_repeated_later_wins() {
+    let mut setup = env_file_setup(&[b"FOO=first\n", b"FOO=second\n"]);
+    let out = setup
+        .cmd
+        .args([
+            "--env-file",
+            &setup.fds[0],
+            "--env-file",
+            &setup.fds[1],
+            "--",
+            "/usr/bin/env",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("FOO=second"), "later file wins: {stdout}");
+    assert_eq!(stdout.matches("FOO=").count(), 1, "no duplicates: {stdout}");
+}
+
+#[test]
+fn env_file_duplicate_keys_within_file_later_wins() {
+    let mut setup = env_file_setup(&[b"K=first\nK=second\n"]);
+    let out = setup
+        .cmd
+        .args(["--env-file", &setup.fds[0], "--", "/usr/bin/env"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("K=second"), "{stdout}");
+    assert_eq!(stdout.matches("K=").count(), 1);
+}
+
+#[test]
+fn env_file_and_env_flag_interleave_left_to_right() {
+    // env-file before --env: --env wins.
+    let mut setup = env_file_setup(&[b"FOO=fromfile\n"]);
+    let out = setup
+        .cmd
+        .args([
+            "--env-file",
+            &setup.fds[0],
+            "--env",
+            "FOO=fromflag",
+            "--",
+            "/usr/bin/env",
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("FOO=fromflag"));
+    // --env before env-file: env-file wins.
+    let mut setup = env_file_setup(&[b"FOO=fromfile\n"]);
+    let out = setup
+        .cmd
+        .args([
+            "--env",
+            "FOO=fromflag",
+            "--env-file",
+            &setup.fds[0],
+            "--",
+            "/usr/bin/env",
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("FOO=fromfile"));
+}
+
+#[test]
+fn env_file_value_may_contain_equals() {
+    let mut setup = env_file_setup(&[b"FOO=a=b=c\n"]);
+    let out = setup
+        .cmd
+        .args(["--env-file", &setup.fds[0], "--", "/usr/bin/env"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("FOO=a=b=c\n"));
+}
+
+#[test]
+fn env_file_empty_file_is_noop() {
+    let mut setup = env_file_setup(&[b""]);
+    let out = setup
+        .cmd
+        .args(["--env-file", &setup.fds[0], "--", "/usr/bin/env"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "empty env file should be a no-op: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn env_file_malformed_fails_closed_target_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_str = dir.path().to_str().unwrap().to_string();
+    let marker = dir.path().join("target-ran");
+    let marker_str = marker.to_str().unwrap().to_string();
+    let mut setup = env_file_setup(&[b"FOO=bar\nNOT_A_PAIR\n"]);
+    // -v grants the marker directory; without it the target could
+    // not create the marker anyway and the assertion would be
+    // vacuous.
+    let out = setup
+        .cmd
+        .args([
+            "-v",
+            &dir_str,
+            "--env-file",
+            &setup.fds[0],
+            "--",
+            "/usr/bin/touch",
+            &marker_str,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+    assert!(!marker.exists(), "target must not run on malformed input");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("line 2"), "error names the line: {stderr}");
+}
+
+#[test]
+fn env_file_valid_input_target_runs() {
+    // Positive control for the malformed case: same setup, valid
+    // file, the target runs and creates the marker.
+    let dir = tempfile::tempdir().unwrap();
+    let dir_str = dir.path().to_str().unwrap().to_string();
+    let marker = dir.path().join("target-ran");
+    let marker_str = marker.to_str().unwrap().to_string();
+    let mut setup = env_file_setup(&[b"FOO=bar\n"]);
+    let out = setup
+        .cmd
+        .args([
+            "-v",
+            &dir_str,
+            "--env-file",
+            &setup.fds[0],
+            "--",
+            "/usr/bin/touch",
+            &marker_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "target should run on valid input: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(marker.exists(), "marker proves the target executed");
+}
+
+#[test]
+fn env_file_blocked_var_rejected() {
+    let mut setup = env_file_setup(&[b"LD_PRELOAD=/evil.so\n"]);
+    let out = setup
+        .cmd
+        .args(["--env-file", &setup.fds[0], "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("LD_PRELOAD"));
+}
+
+#[test]
+fn env_file_sandbox_managed_key_rejected() {
+    let mut setup = env_file_setup(&[b"HOME=/evil\n"]);
+    let out = setup
+        .cmd
+        .args(["--env-file", &setup.fds[0], "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+}
+
+#[test]
+fn env_file_non_utf8_rejected() {
+    let mut setup = env_file_setup(&[b"K=\xff\xfe\n"]);
+    let out = setup
+        .cmd
+        .args(["--env-file", &setup.fds[0], "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+}
+
+#[test]
+fn env_file_oversize_value_rejected() {
+    let big = format!("BIG={}\n", "x".repeat(5000));
+    let mut setup = env_file_setup(&[big.as_bytes()]);
+    let out = setup
+        .cmd
+        .args(["--env-file", &setup.fds[0], "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+}
+
+#[test]
+fn env_file_bad_fd_rejected() {
+    let out = Command::new(arapuca_bin())
+        .args(["run", "--env-file", "1048576", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+}
+
+#[test]
+fn env_file_invalid_fd_string_rejected() {
+    let out = Command::new(arapuca_bin())
+        .args(["run", "--env-file", "abc", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+}
+
+#[test]
+fn env_file_merged_over_limit_rejected() {
+    // 600 + 600 unique entries across two files exceed the merged cap.
+    let big1: String = (0..600).map(|i| format!("A{i}=1\n")).collect();
+    let big2: String = (0..600).map(|i| format!("B{i}=1\n")).collect();
+    let mut setup = env_file_setup(&[big1.as_bytes(), big2.as_bytes()]);
+    let out = setup
+        .cmd
+        .args([
+            "--env-file",
+            &setup.fds[0],
+            "--env-file",
+            &setup.fds[1],
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1024"));
+}
+
+#[test]
+fn env_file_merged_overlap_deduplicated_before_cap() {
+    // 600 + 600 overlapping keys = 600 unique entries: within the cap.
+    let big1: String = (0..600).map(|i| format!("K{i}=1\n")).collect();
+    let big2: String = (0..600).map(|i| format!("K{i}=2\n")).collect();
+    let mut setup = env_file_setup(&[big1.as_bytes(), big2.as_bytes()]);
+    let out = setup
+        .cmd
+        .args([
+            "--env-file",
+            &setup.fds[0],
+            "--env-file",
+            &setup.fds[1],
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "overlap must be deduplicated before the cap: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn env_file_exactly_1024_merged_accepted() {
+    // 512 + 512 unique entries = exactly 1024: within the cap.
+    let big1: String = (0..512).map(|i| format!("A{i}=1\n")).collect();
+    let big2: String = (0..512).map(|i| format!("B{i}=1\n")).collect();
+    let mut setup = env_file_setup(&[big1.as_bytes(), big2.as_bytes()]);
+    let out = setup
+        .cmd
+        .args([
+            "--env-file",
+            &setup.fds[0],
+            "--env-file",
+            &setup.fds[1],
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "exactly 1024 entries must be accepted: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn env_over_1024_entries_without_env_file_accepted() {
+    // Legacy --env-only callers are NOT capped: the 1024-entry limit
+    // is part of the env-file contract, not a new restriction on
+    // the old flag.
+    let mut args: Vec<String> = vec!["run".to_string()];
+    for i in 0..1025 {
+        args.push("--env".to_string());
+        args.push(format!("K{i}=v"));
+    }
+    args.extend(["--".to_string(), "/bin/true".to_string()]);
+    let output = Command::new(arapuca_bin()).args(&args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "--env-only launcher forwarding >1024 vars must not regress: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 // ─── --allow-host tests ──────────────────────────────────────
 
 #[test]
