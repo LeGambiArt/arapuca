@@ -223,6 +223,11 @@ arapuca run -v /home/user/workspace -- python3 build.py
 arapuca run --env MY_TOKEN=secret --env JIRA_URL=https://jira.example.com \
   -- python3 agent.py
 
+# Pass environment variables without putting them on the command line
+# (visible in ps/proc otherwise): values come from an inherited fd
+exec 3<<<$'MY_TOKEN=secret'
+arapuca run --env-file 3 -- python3 agent.py
+
 # Resource limits and timeout
 arapuca run --memory 2048 --cpus 200 --pids 256 --timeout 600 \
   -v /home/user/project:ro \
@@ -242,7 +247,7 @@ arapuca run \
 # - Can only read default system paths + explicitly granted -v paths
 # - Can only write to its private temp dir and /dev/null (discard
 #   sink; use -v /path for more)
-# - Gets a minimal environment (HOME, TMPDIR, PATH, LANG) + --env vars
+# - Gets a minimal environment (HOME, TMPDIR, PATH, LANG) + --env/--env-file vars
 # - Is killed after --timeout seconds (SIGTERM, then SIGKILL after 5s)
 # - Cannot override sandbox-managed env vars (HOME, TMPDIR, PATH, LANG)
 # - /proc, /sys, /dev are NOT accessible by default (opt-in via -v)
@@ -255,6 +260,7 @@ arapuca run \
 | `-v /path[:ro]` | Allow path access (read-write default, `:ro` for read-only) |
 | `--cwd /path` | Set working directory (must be within a mount) |
 | `--env KEY=VALUE` | Pass environment variable |
+| `--env-file FD` | Read `KEY=VALUE` entries from an inherited, readable descriptor (keeps values off `ps`/`/proc/<pid>/cmdline`). Repeatable; later entries win, including over `--env`. Same filter as `--env`, plus file-specific caps (`KEY`/`VALUE` ≤ 4096 bytes, ≤ 1024 entries per file, ≤ 1 MiB read, ≤ 1024 entries in the merged environment). `--env` has none of these caps (unix only) |
 | `--timeout N` | Kill after N seconds |
 | `--memory N` | Memory limit in MB |
 | `--cpus N` | CPU percentage (200 = 2 cores) |
@@ -568,13 +574,17 @@ exec — the sandboxed process cannot inspect its own configuration.
 
 Beyond the `ARAPUCA_*` prefix, the caller's environment does NOT
 reach the target: only a minimal set (HOME, TMPDIR, PATH, LANG)
-passes, plus variables explicitly forwarded with `--env KEY=VALUE`.
+passes, plus variables explicitly forwarded with `--env KEY=VALUE`
+or `--env-file FD` (an inherited, readable descriptor carrying
+`KEY=VALUE` lines; later entries win, and `--env-file` values never
+appear in the process command line).
 Everything else the caller carries is dropped — including
 toolchain variables like `CARGO_NET_OFFLINE`, `CARGO_*`, `RUSTC*`,
 `GOSUMDB`/`GOPRIVATE`, `PIP_INDEX_URL` and their kin, which the
 filter classifies as supply-chain redirections. These cannot be
-forwarded with `--env` either: the CLI probes every `--env` through
-the same filter and refuses blocked names outright. A build tool
+forwarded with `--env` or `--env-file` either: the CLI probes every
+`--env`/`--env-file` entry through the same filter and refuses
+blocked names outright. A build tool
 inside the sandbox must use the tool's own offline spelling
 (`cargo build --offline`), or read its configuration from a file
 inside a mounted path.

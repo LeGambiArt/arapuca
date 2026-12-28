@@ -209,6 +209,200 @@ pub fn drop_reason(key: &str) -> Option<DropReason> {
     None
 }
 
+// ─── Env-file reading (`--env-file`) ───────────────────────────
+
+/// Maximum bytes read from an env-file descriptor (1 MiB).
+///
+/// Reading stops after one byte past the limit so an input exactly
+/// at the cap is accepted and one byte over is rejected.
+pub const MAX_ENV_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum entries accepted from one env-file descriptor, and the
+/// maximum size of a merged caller environment.
+pub const MAX_ENV_FILE_ENTRIES: usize = 1024;
+
+/// Maximum bytes for one key or one value read from an env file.
+pub const MAX_ENV_ENTRY_BYTES: usize = 4096;
+
+/// One parsed entry from an env file.
+///
+/// The line number is carried for diagnostics so callers can name
+/// the offending line without echoing its content (an env-file line
+/// may hold a secret).
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvFileEntry {
+    /// Variable name (non-empty, at most [`MAX_ENV_ENTRY_BYTES`] bytes).
+    pub key: String,
+    /// Variable value (may be empty, at most [`MAX_ENV_ENTRY_BYTES`] bytes).
+    pub value: String,
+    /// 1-based line number in the descriptor's input.
+    pub line: usize,
+}
+
+/// Error reading or parsing an env-file descriptor.
+///
+/// The display string names the descriptor and, when known, the line
+/// number. It never includes the line's content.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct EnvFileError {
+    fd: i32,
+    line: Option<usize>,
+    message: String,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for EnvFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line {
+            Some(line) => write!(f, "descriptor {}: line {}: {}", self.fd, line, self.message),
+            None => write!(f, "descriptor {}: {}", self.fd, self.message),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for EnvFileError {}
+
+#[cfg(unix)]
+fn env_file_err(fd: i32, line: Option<usize>, message: impl Into<String>) -> EnvFileError {
+    EnvFileError {
+        fd,
+        line,
+        message: message.into(),
+    }
+}
+
+/// Read and parse a `KEY=VALUE` env file from an already-open file
+/// descriptor. Unix only.
+///
+/// The descriptor is duplicated before reading, so the caller keeps
+/// ownership of `fd` (it is never closed here). The duplicate shares
+/// the file offset, so a second `read_env_file` on the same `fd`
+/// observes EOF.
+///
+/// Format: one entry per line, split on the first `=` (values may
+/// contain `=` and whitespace verbatim; nothing is trimmed). Lines
+/// may end in LF or CRLF; blank lines are skipped; there is no
+/// comment syntax. Keys and values are at most
+/// [`MAX_ENV_ENTRY_BYTES`] bytes; a file carries at most
+/// [`MAX_ENV_FILE_ENTRIES`] entries; at most [`MAX_ENV_FILE_BYTES`]
+/// bytes are read. NUL bytes and non-UTF-8 input are rejected.
+/// Errors name the descriptor and line number, never the line's
+/// content.
+#[cfg(unix)]
+pub fn read_env_file(fd: i32) -> Result<Vec<EnvFileEntry>, EnvFileError> {
+    use std::io::Read;
+    use std::os::unix::io::FromRawFd;
+
+    if fd < 0 {
+        return Err(env_file_err(fd, None, "descriptor must be non-negative"));
+    }
+    // Duplicate so the caller keeps ownership. F_DUPFD_CLOEXEC sets
+    // close-on-exec atomically with the duplicate, so the copy cannot
+    // leak into the sandboxed target through an exec race.
+    // SAFETY: fcntl on the caller-supplied descriptor; the return
+    // value is checked for -1 before use.
+    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duped < 0 {
+        let errno = std::io::Error::last_os_error();
+        return Err(env_file_err(fd, None, format!("cannot duplicate: {errno}")));
+    }
+    // SAFETY: `duped` is owned by us and closed exactly once (on drop).
+    let file = unsafe { std::fs::File::from_raw_fd(duped) };
+    let mut buf = Vec::new();
+    // One byte past the cap distinguishes "exactly at the limit" from
+    // "over it".
+    if let Err(e) = file.take(MAX_ENV_FILE_BYTES + 1).read_to_end(&mut buf) {
+        return Err(env_file_err(fd, None, format!("cannot read: {e}")));
+    }
+    if buf.len() as u64 > MAX_ENV_FILE_BYTES {
+        return Err(env_file_err(
+            fd,
+            None,
+            format!("input exceeds the {MAX_ENV_FILE_BYTES}-byte limit"),
+        ));
+    }
+    parse_env_file(fd, &buf)
+}
+
+/// Parse the bytes of an env file. Errors name the descriptor and
+/// line number (1-based) but never the line's content.
+#[cfg(unix)]
+fn parse_env_file(fd: i32, buf: &[u8]) -> Result<Vec<EnvFileEntry>, EnvFileError> {
+    let mut entries = Vec::new();
+    for (idx, raw_line) in buf.split(|&b| b == b'\n').enumerate() {
+        let line_no = idx + 1;
+        // A trailing CR is part of a CRLF line terminator. A lone CR
+        // inside the line is data.
+        let line = match raw_line.last() {
+            Some(b'\r') => &raw_line[..raw_line.len() - 1],
+            _ => raw_line,
+        };
+        // Blank lines are skipped; there is no comment syntax.
+        if line.is_empty() {
+            continue;
+        }
+        let line = std::str::from_utf8(line)
+            .map_err(|_| env_file_err(fd, Some(line_no), "line is not valid UTF-8"))?;
+        if line.contains('\0') {
+            return Err(env_file_err(fd, Some(line_no), "line contains a NUL byte"));
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| env_file_err(fd, Some(line_no), "expected KEY=VALUE (no '=' found)"))?;
+        if key.is_empty() {
+            return Err(env_file_err(fd, Some(line_no), "empty key"));
+        }
+        if key.len() > MAX_ENV_ENTRY_BYTES {
+            return Err(env_file_err(
+                fd,
+                Some(line_no),
+                format!("key exceeds the {MAX_ENV_ENTRY_BYTES}-byte limit"),
+            ));
+        }
+        if value.len() > MAX_ENV_ENTRY_BYTES {
+            return Err(env_file_err(
+                fd,
+                Some(line_no),
+                format!("value exceeds the {MAX_ENV_ENTRY_BYTES}-byte limit"),
+            ));
+        }
+        entries.push(EnvFileEntry {
+            key: key.to_string(),
+            value: value.to_string(),
+            line: line_no,
+        });
+        if entries.len() > MAX_ENV_FILE_ENTRIES {
+            return Err(env_file_err(
+                fd,
+                Some(line_no),
+                format!("more than {MAX_ENV_FILE_ENTRIES} entries"),
+            ));
+        }
+    }
+    Ok(entries)
+}
+
+/// Deduplicate environment entries, keeping the last value for each
+/// key at the position of the key's first occurrence.
+pub fn dedupe_env_last_wins(entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    use std::collections::HashMap;
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+    let mut out: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        match index.get(&key) {
+            Some(&i) => out[i].1 = value,
+            None => {
+                index.insert(key.clone(), out.len());
+                out.push((key, value));
+            }
+        }
+    }
+    out
+}
+
 /// Create a temporary directory for the sandbox.
 ///
 /// The directory is created under the system temp dir with a random
@@ -2169,6 +2363,220 @@ mod tests {
                 p.display()
             );
         }
+    }
+    // ─── env-file tests ────────────────────────────────────────
+
+    #[cfg(unix)]
+    fn env_file_entries(bytes: &[u8]) -> Result<Vec<EnvFileEntry>, EnvFileError> {
+        use std::io::{Seek, Write};
+        use std::os::unix::io::AsRawFd;
+        let mut tmp = tempfile::tempfile().expect("temp file");
+        tmp.write_all(bytes).expect("write temp file");
+        // The reader shares the duplicate's offset; rewind so it
+        // sees the content from the start.
+        tmp.seek(std::io::SeekFrom::Start(0))
+            .expect("rewind temp file");
+        read_env_file(tmp.as_raw_fd())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_basic_entries() {
+        let entries = env_file_entries(b"FOO=bar\nTERM=xterm\n").unwrap();
+        let pairs: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| (e.key.as_str(), e.value.as_str()))
+            .collect();
+        assert_eq!(pairs, [("FOO", "bar"), ("TERM", "xterm")]);
+        assert_eq!(entries[0].line, 1);
+        assert_eq!(entries[1].line, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_value_may_contain_equals_and_whitespace() {
+        let entries = env_file_entries(b"A=b=c\nB= leading and trailing \n").unwrap();
+        assert_eq!(entries[0].value, "b=c");
+        assert_eq!(entries[1].value, " leading and trailing ");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_empty_value_and_crlf() {
+        let entries = env_file_entries(b"EMPTY=\r\nA=1\r\n").unwrap();
+        assert_eq!(entries[0].value, "");
+        assert_eq!(entries[0].line, 1);
+        assert_eq!(entries[1].key, "A");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_blank_lines_skipped() {
+        let entries = env_file_entries(b"\n\r\n\nFOO=bar\n\n").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].line, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_splits_on_first_equals() {
+        let entries = env_file_entries(b"K=a=b=c").unwrap();
+        assert_eq!(entries[0].key, "K");
+        assert_eq!(entries[0].value, "a=b=c");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_rejects_missing_equals() {
+        let err = env_file_entries(b"FOO=bar\nNOT_AN_ENTRY\n").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("line 2"), "error names the line: {msg}");
+        assert!(!msg.contains("bar"), "error does not echo content: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_rejects_empty_key() {
+        let err = env_file_entries(b"=value\n").unwrap_err();
+        assert!(err.to_string().contains("line 1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_rejects_nul_bytes() {
+        let err = env_file_entries(b"KEY=va\x00lue\n").unwrap_err();
+        assert!(err.to_string().contains("NUL"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_rejects_non_utf8() {
+        let err = env_file_entries(b"KEY=\xff\xfe\n").unwrap_err();
+        assert!(err.to_string().contains("UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_key_limit() {
+        let key = "K".repeat(MAX_ENV_ENTRY_BYTES + 1);
+        let input = format!("{key}=v\n");
+        let err = env_file_entries(input.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("key exceeds"));
+        let key = "K".repeat(MAX_ENV_ENTRY_BYTES);
+        let input = format!("{key}=v\n");
+        assert!(env_file_entries(input.as_bytes()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_value_limit() {
+        let value = "v".repeat(MAX_ENV_ENTRY_BYTES + 1);
+        let input = format!("K={value}\n");
+        let err = env_file_entries(input.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("value exceeds"));
+        let value = "v".repeat(MAX_ENV_ENTRY_BYTES);
+        let input = format!("K={value}\n");
+        assert!(env_file_entries(input.as_bytes()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_entry_count_exact_limit_ok() {
+        let mut input = String::new();
+        for i in 0..MAX_ENV_FILE_ENTRIES {
+            input.push_str(&format!("K{i}=v\n"));
+        }
+        let entries = env_file_entries(input.as_bytes()).unwrap();
+        assert_eq!(entries.len(), MAX_ENV_FILE_ENTRIES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_read_size_exact_limit_ok() {
+        // 256 lines of exactly 4096 bytes = exactly 1 MiB.
+        let line = format!("K={}\n", "a".repeat(MAX_ENV_ENTRY_BYTES - 3));
+        assert_eq!(line.len(), MAX_ENV_ENTRY_BYTES);
+        let mut buf = Vec::with_capacity(MAX_ENV_FILE_BYTES as usize);
+        for _ in 0..(MAX_ENV_FILE_BYTES / MAX_ENV_ENTRY_BYTES as u64) {
+            buf.extend_from_slice(line.as_bytes());
+        }
+        assert_eq!(buf.len() as u64, MAX_ENV_FILE_BYTES);
+        let entries = env_file_entries(&buf).unwrap();
+        assert_eq!(
+            entries.len(),
+            (MAX_ENV_FILE_BYTES / MAX_ENV_ENTRY_BYTES as u64) as usize
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_entry_count_limit() {
+        let mut input = String::new();
+        for i in 0..=MAX_ENV_FILE_ENTRIES {
+            input.push_str(&format!("K{i}=v{i}\n"));
+        }
+        let err = env_file_entries(input.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("1024 entries"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_read_size_limit() {
+        // One byte over the cap fails; the exact cap is accepted.
+        let line = b"K=v\n";
+        let mut input = line.repeat(MAX_ENV_FILE_BYTES as usize / line.len() + 1);
+        input.truncate(MAX_ENV_FILE_BYTES as usize + 1);
+        // The truncation splits a line; either way the read must
+        // fail on the size cap before parsing happens.
+        let err = env_file_entries(&input).unwrap_err();
+        assert!(err.to_string().contains("1 MiB") || err.to_string().contains("1048576"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_bad_descriptor() {
+        let err = read_env_file(-1).unwrap_err();
+        assert!(err.to_string().contains("non-negative"));
+        // A descriptor that is not open: fcntl(F_DUPFD_CLOEXEC) fails.
+        let err = read_env_file(1 << 20).unwrap_err();
+        assert!(err.to_string().contains("cannot duplicate"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_file_error_never_echoes_value() {
+        let secret = "supersecrettoken123";
+        // Oversized value containing the secret.
+        let value = format!("{secret}{}", "x".repeat(MAX_ENV_ENTRY_BYTES));
+        let input = format!("K={value}\n");
+        let err = env_file_entries(input.as_bytes()).unwrap_err();
+        assert!(!err.to_string().contains(secret));
+    }
+
+    #[test]
+    fn dedupe_env_last_wins_basic() {
+        let entries = vec![
+            ("A".to_string(), "1".to_string()),
+            ("B".to_string(), "2".to_string()),
+            ("A".to_string(), "3".to_string()),
+        ];
+        let out = dedupe_env_last_wins(entries);
+        assert_eq!(
+            out,
+            vec![
+                ("A".to_string(), "3".to_string()),
+                ("B".to_string(), "2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn dedupe_env_last_wins_unique_unchanged() {
+        let entries = vec![
+            ("A".to_string(), "1".to_string()),
+            ("B".to_string(), "2".to_string()),
+        ];
+        assert_eq!(dedupe_env_last_wins(entries.clone()), entries);
     }
 }
 

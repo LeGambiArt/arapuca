@@ -922,6 +922,82 @@ pub unsafe extern "C" fn arapuca_config_add_env(
     0
 }
 
+/// Add environment variables from an already-open file descriptor.
+/// Unix only.
+///
+/// Reads `fd` at call time, to EOF, as newline-separated `KEY=VALUE`
+/// entries (see `--env-file` in the man page for the format and
+/// limits). The descriptor is duplicated before reading, so the
+/// caller keeps ownership of `fd`.
+///
+/// Unlike the CLI `--env-file`, this does NOT reject dangerous or
+/// sandbox-managed keys itself — it follows
+/// [`arapuca_config_add_env`] semantics: entries are stored as given
+/// and the platform launcher's `filter_caller_env` drops dangerous
+/// names at launch time.
+///
+/// Later entries win on key collision, both within the file and
+/// against entries added earlier via `arapuca_config_add_env` or a
+/// previous `arapuca_config_add_env_file`. On any error the config
+/// is left unchanged. At most 1024 entries in the merged caller
+/// environment. An empty file is a no-op. Error messages name the
+/// descriptor and line number, never the offending line.
+///
+/// Returns 0 on success, -1 on error (call `arapuca_last_error()`).
+///
+/// # Safety
+/// `cfg` must be a valid pointer. `fd` must be a valid descriptor
+/// number; the fd itself is duplicated, never closed.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn arapuca_config_add_env_file(cfg: *mut ArapucaConfig, fd: i32) -> i32 {
+    clear_error();
+    let Some(cfg) = (unsafe { cfg.as_mut() }) else {
+        set_error("null config pointer");
+        return -1;
+    };
+    let Some(inner) = cfg.inner.as_mut() else {
+        set_error("config already freed");
+        return -1;
+    };
+    if fd < 0 {
+        set_error("invalid fd: must be >= 0");
+        return -1;
+    }
+    let entries = match crate::env::read_env_file(fd) {
+        Ok(entries) => entries,
+        Err(e) => {
+            set_error(&e.to_string());
+            return -1;
+        }
+    };
+    if entries.is_empty() {
+        // Empty file: no-op, even if the config already holds enough
+        // entries to trip the merged cap.
+        return 0;
+    }
+    // Atomic merge: fully build and validate the merged vec before
+    // touching `inner.env`, so any error leaves the config unchanged.
+    // Later entries win, both within the file and against keys
+    // already in the config.
+    let file_entries =
+        crate::env::dedupe_env_last_wins(entries.into_iter().map(|e| (e.key, e.value)).collect());
+    let new_keys: std::collections::HashSet<&str> =
+        file_entries.iter().map(|(k, _)| k.as_str()).collect();
+    let mut merged = inner.env.clone();
+    merged.retain(|(k, _)| !new_keys.contains(k.as_str()));
+    merged.extend(file_entries);
+    if merged.len() > crate::env::MAX_ENV_FILE_ENTRIES {
+        set_error(&format!(
+            "merged environment exceeds the {} entry limit",
+            crate::env::MAX_ENV_FILE_ENTRIES
+        ));
+        return -1;
+    }
+    inner.env = merged;
+    0
+}
+
 /// Callback type for receiving audit events as JSON.
 ///
 /// # Safety contract
@@ -2676,6 +2752,169 @@ mod tests {
             assert_eq!(arapuca_config_add_env(cfg, key2.as_ptr(), val2.as_ptr()), 0);
 
             arapuca_profile_free(profile);
+            arapuca_config_free(cfg);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_add_env_file_success_and_replacement() {
+        use std::io::{Seek, Write};
+        use std::os::unix::io::AsRawFd;
+        let cfg = arapuca_config_new();
+        unsafe {
+            let k = CString::new("FOO").unwrap();
+            let v = CString::new("old").unwrap();
+            assert_eq!(arapuca_config_add_env(cfg, k.as_ptr(), v.as_ptr()), 0);
+            let mut tmp = tempfile::tempfile().unwrap();
+            tmp.write_all(b"FOO=new\nBAR=baz\n").unwrap();
+            tmp.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(arapuca_config_add_env_file(cfg, tmp.as_raw_fd()), 0);
+            let inner = (*cfg).inner.as_ref().unwrap();
+            let get = |key: &str| {
+                inner
+                    .env
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            };
+            assert_eq!(get("FOO").as_deref(), Some("new"));
+            assert_eq!(get("BAR").as_deref(), Some("baz"));
+            // Keys stay unique after the merge.
+            let mut keys: Vec<_> = inner.env.iter().map(|(k, _)| k.clone()).collect();
+            keys.sort();
+            keys.dedup();
+            assert_eq!(keys.len(), inner.env.len());
+            arapuca_config_free(cfg);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_add_env_file_invalid_fd() {
+        let cfg = arapuca_config_new();
+        unsafe {
+            assert_eq!(arapuca_config_add_env_file(cfg, -1), -1);
+            assert_eq!(arapuca_config_add_env_file(cfg, 1 << 20), -1);
+            // Failed calls leave the config unchanged.
+            assert!((*cfg).inner.as_ref().unwrap().env.is_empty());
+            // Null cfg is rejected like the other setters.
+            assert_eq!(arapuca_config_add_env_file(std::ptr::null_mut(), 0), -1);
+            arapuca_config_free(cfg);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_add_env_file_malformed_leaves_config_unchanged() {
+        use std::io::{Seek, Write};
+        use std::os::unix::io::AsRawFd;
+        let cfg = arapuca_config_new();
+        unsafe {
+            let k = CString::new("KEEP").unwrap();
+            let v = CString::new("me").unwrap();
+            assert_eq!(arapuca_config_add_env(cfg, k.as_ptr(), v.as_ptr()), 0);
+            let mut tmp = tempfile::tempfile().unwrap();
+            tmp.write_all(b"GOOD=1\nBROKEN LINE\n").unwrap();
+            tmp.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(arapuca_config_add_env_file(cfg, tmp.as_raw_fd()), -1);
+            let inner = (*cfg).inner.as_ref().unwrap();
+            assert_eq!(inner.env.len(), 1);
+            assert_eq!(inner.env[0].0, "KEEP");
+            // The error names the descriptor and line number, and
+            // never echoes the offending line's content.
+            let err = std::ffi::CStr::from_ptr(arapuca_last_error())
+                .to_string_lossy()
+                .into_owned();
+            assert!(err.contains("line 2"), "{err}");
+            assert!(!err.contains("BROKEN LINE"), "{err}");
+            arapuca_config_free(cfg);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_add_env_file_empty_is_noop() {
+        use std::io::{Seek, Write};
+        use std::os::unix::io::AsRawFd;
+        let cfg = arapuca_config_new();
+        unsafe {
+            let mut tmp = tempfile::tempfile().unwrap();
+            tmp.write_all(b"").unwrap();
+            tmp.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(arapuca_config_add_env_file(cfg, tmp.as_raw_fd()), 0);
+            assert!((*cfg).inner.as_ref().unwrap().env.is_empty());
+            arapuca_config_free(cfg);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_add_env_file_dangerous_keys_stored_verbatim() {
+        // FFI parity with arapuca_config_add_env: no policy rejection
+        // at call time. The platform launcher's filter_caller_env
+        // drops dangerous names at launch, as with add_env.
+        use std::io::{Seek, Write};
+        use std::os::unix::io::AsRawFd;
+        let cfg = arapuca_config_new();
+        unsafe {
+            let mut tmp = tempfile::tempfile().unwrap();
+            tmp.write_all(b"LD_PRELOAD=/evil.so\nHOME=/custom\n")
+                .unwrap();
+            tmp.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(arapuca_config_add_env_file(cfg, tmp.as_raw_fd()), 0);
+            let inner = (*cfg).inner.as_ref().unwrap();
+            assert_eq!(inner.env.len(), 2);
+            arapuca_config_free(cfg);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_add_env_file_merged_cap_leaves_config_unchanged() {
+        use std::io::{Seek, Write};
+        use std::os::unix::io::AsRawFd;
+        let cfg = arapuca_config_new();
+        unsafe {
+            // Pre-load 1023 entries; two new keys would push the
+            // merged environment past the 1024 cap.
+            for i in 0..1023 {
+                let k = CString::new(format!("PRE{i}")).unwrap();
+                let v = CString::new(format!("v{i}")).unwrap();
+                assert_eq!(arapuca_config_add_env(cfg, k.as_ptr(), v.as_ptr()), 0);
+            }
+            // PRE0=replaced exercises the retain path; NEW1/NEW2
+            // push the merged vec over the cap.
+            let mut tmp = tempfile::tempfile().unwrap();
+            tmp.write_all(b"PRE0=replaced\nNEW1=a\nNEW2=b\n").unwrap();
+            tmp.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(arapuca_config_add_env_file(cfg, tmp.as_raw_fd()), -1);
+            let err = std::ffi::CStr::from_ptr(arapuca_last_error())
+                .to_string_lossy()
+                .into_owned();
+            assert!(err.contains("1024"), "{err}");
+            let inner = (*cfg).inner.as_ref().unwrap();
+            assert_eq!(inner.env.len(), 1023, "config must be unchanged on error");
+            assert_eq!(inner.env[0].0, "PRE0");
+            assert_eq!(inner.env[0].1, "v0");
+            arapuca_config_free(cfg);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_add_env_file_duplicate_keys_within_file() {
+        use std::io::{Seek, Write};
+        use std::os::unix::io::AsRawFd;
+        let cfg = arapuca_config_new();
+        unsafe {
+            let mut tmp = tempfile::tempfile().unwrap();
+            tmp.write_all(b"K=first\nK=second\n").unwrap();
+            tmp.seek(std::io::SeekFrom::Start(0)).unwrap();
+            assert_eq!(arapuca_config_add_env_file(cfg, tmp.as_raw_fd()), 0);
+            let inner = (*cfg).inner.as_ref().unwrap();
+            assert_eq!(inner.env.len(), 1);
+            assert_eq!(inner.env[0].1, "second");
             arapuca_config_free(cfg);
         }
     }
